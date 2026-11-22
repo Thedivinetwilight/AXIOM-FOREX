@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta
+      name="description"
+      content="AXIOM Forex desktop trading workstation — design system and high-fidelity prototype for MT5 account verification, switching, and safe failure."
+    />
+    <title>AXIOM Forex — Trading workstation prototype</title>
+    <link rel="stylesheet" href="assets/tokens.css" />
+    <link rel="stylesheet" href="assets/components.css" />
+    <link rel="stylesheet" href="assets/pages.css" />
+    <script src="assets/data.js" defer></script>
+    <script src="assets/ui.js" defer></script>
+    <script src="assets/pages.js" defer></script>
+    <script src="assets/dialogs.js" defer></script>
+    <script src="assets/app.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to main content</a>
+
+    <div class="app">
+      <div id="sidebar-host" class="sidebar-host"></div>
+      <div class="shell">
+        <div id="topbar-host" class="topbar-host"></div>
+        <main id="main" class="main" tabindex="-1">
+          <div id="view"></div>
+        </main>
+      </div>
+    </div>
+
+    <div id="overlay-host"></div>
+    <div
+      id="live-region"
+      class="sr-only"
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+    ></div>
+
+    <noscript>
+      <div class="noscript">
+        <strong>JavaScript is required for this prototype.</strong> The
+        workstation is an interactive design prototype with no server calls and
+        no external assets. Enable JavaScript, then reload this page. No MT5
+        terminal is connected and no order can be sent.
+      </div>
+    </noscript>
+  </body>
+</html>

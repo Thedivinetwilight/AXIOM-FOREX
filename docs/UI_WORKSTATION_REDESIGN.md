@@ -1,5 +1,11 @@
 # The trading workstation — what changed, and how it was checked
 
+> **Historical note (2026-11-22).** This document records the rejected dark
+> redesign and the evidence that led to its rejection. It is kept for history,
+> not as the current direction. The current light workstation prototype lives in
+> `design/` and is specified in `design/DESIGN_SYSTEM.md` and
+> `docs/UI_WORKSTATION_PROTOTYPE.md`.
+
 This note records the second redesign pass, the LIVE workflow it exposes, the
 checks that were actually run, and the gates that are still open. It replaces
 the earlier note of the same name: that build was rejected by the operator as
