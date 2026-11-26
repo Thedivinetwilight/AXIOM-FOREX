@@ -30,16 +30,17 @@ The surface is deliberately tiny:
     Changing modes is not a trade, and nothing a preflight reports can take the
     switch away; those checks refuse orders, with their reasons, further down.
 
-Anything else is a 405/404. There is no JSON API, no generic order endpoint,
-and no background timer.  The LIVE arming actions exist only on
+Anything else is a 405/404. There is no JSON API, no generic order endpoint, no
+account switch, and no background timer.  The LIVE arming actions exist only on
 the /live route and are guarded by the live workflow and the exact typed-intent
 bridge; they are not reachable from any paper page.  A request renders the
 current state and then the process waits. Nothing polls, nothing reconnects, and
 nothing changes the mode or the account except an explicit click on the page
 that offers it.
 
-An optional password is accepted only by the explicit account-switch action,
-used once for the official MT5 login call, and never persisted or logged.
+Credentials never enter this process: the server has no field for a password,
+refuses form posts that carry one, and the terminal session it observes was
+authenticated by the user inside MetaTrader 5.
 """
 
 from __future__ import annotations
@@ -135,7 +136,11 @@ POST_ACTIONS: frozenset[str] = frozenset(
     {
         "connect",
         "disconnect",
-        "switch-account",
+        # Choosing which already-running MT5 terminal to attach to. It records the
+        # choice and connects nothing; Connect is still the only thing that opens
+        # a session, and the choice is refused while one is open.
+        "select-terminal",
+        "clear-terminal",
         "acknowledge-sign-in",
         "confirm",
         "unconfirm",
@@ -242,7 +247,6 @@ POST_ACTIONS: frozenset[str] = frozenset(
         "ax-scalper-live-stop",
         "ax-scalper-live-reconcile",
         "ax-scalper-live-reconcile-close",
-        "ax-scalper-live-reconcile-request",
         # The one-shot DEMO execution test: one real order to an account MT5
         # itself reports as DEMO, built from the broker's current terms, through
         # the same guarded live leg every strategy order uses.  It is not a
@@ -301,7 +305,6 @@ def _feedback_tone(status: int, message: str) -> str:
 CREDENTIAL_FIELDS: frozenset[str] = frozenset(
     {
         "password",
-        "switch_password",
         "passwd",
         "pwd",
         "pass",
@@ -780,7 +783,7 @@ class WorkstationApp:
             return {"available": False, "state": "UNAVAILABLE",
                     "reason": "real_only_scalper_runner_unavailable",
                     "blockers": [{"reason": "real_only_scalper_runner_unavailable",
-                                  "message": "No MT5 AX-SCALPER runner is wired here.",
+                                  "message": "No REAL-only AX-SCALPER runner is wired here.",
                                   "hint": "Launch the workstation with the explicit MT5/provider setup."}]}
         try:
             return dict(controller.view() or {})
@@ -849,6 +852,32 @@ class WorkstationApp:
         now = self.clock() if callable(self.clock) else None
         return read_paper_account(self, now=now)
 
+    def terminal_choice_view(self) -> dict[str, Any]:
+        """Every running MT5 terminal, for the chooser. A read; connects nothing.
+
+        An empty panel means this session cannot offer a choice (the simulator,
+        or a locked session with no settings): the page then simply omits the
+        control instead of describing a choice nobody can make.
+        """
+
+        session = self.wizard.session
+        reader = getattr(session, "terminal_view", None)
+        kind = str(getattr(getattr(session, "source", None), "kind", "") or "")
+        if not callable(reader) or kind != "LIVE_TERMINAL":
+            return {}
+        try:
+            view = dict(reader() or {})
+        except Exception as exc:
+            return {"errors": [{"reason": "terminal_probe_failed", "detail": type(exc).__name__}]}
+        terminals = dict(view.get("terminals") or {})
+        candidates = tuple(terminals.get("candidates") or ())
+        if not candidates and not terminals.get("errors"):
+            return {}
+        view["candidates"] = candidates
+        view["selected_key"] = str(terminals.get("selected_key") or "")
+        view["errors"] = tuple(terminals.get("errors") or ())
+        return view
+
     def _context(
         self,
         page: str,
@@ -894,6 +923,11 @@ class WorkstationApp:
                 "data": data,
                 "provider_setup": (
                     self.provider_setup_view() if page == "provider-setup" else {}
+                ),
+                # The running-terminal chooser, read (never connected) only by the
+                # page that offers it.
+                "terminal_choice": (
+                    self.terminal_choice_view() if page == "setup" else {}
                 ),
                 # The mode page shows the broker positions that stay open when LIVE
                 # is switched off, so it reads the same read-only view.
@@ -1276,7 +1310,7 @@ class WorkstationApp:
     ) -> tuple[int, str, str]:
         if action == "autopilot-live-start":
             return (HTTPStatus.CONFLICT, "/live",
-                    "The older bar-based LIVE start is disabled in this scalper-only build. Use the MT5 AX-SCALPER arm and start controls on /live.")
+                    "The older bar-based LIVE start is disabled in this scalper-only build. Use the REAL-only AX-SCALPER arm and start controls on /live.")
         if self.autopilot is None and action not in {"scalper-paper-start", "scalper-paper-observe", "scalper-paper-stop", "scalper-paper-select-symbol", "scalper-paper-acknowledge-recovery"}:
             return (
                 HTTPStatus.CONFLICT,
@@ -1484,94 +1518,76 @@ class WorkstationApp:
     def act(self, action: str, form: Mapping[str, list[str]]) -> tuple[int, str, str]:
         """Run one action. Returns ``(status, redirect_path, message)``."""
 
-        # Extract and erase the one-shot one_time before validation, dispatch,
-        # feedback or any error handling. Never put it in logs or app state.
-        one_time = None
-        secret_values = None
-        if action == "switch-account":
-            secret_values = form.get("switch_password")
-            if isinstance(secret_values, (list, tuple)) and len(secret_values) == 1:
-                one_time = str(secret_values[0])
-            if isinstance(form, dict):
-                form.pop("switch_password", None)
-            if isinstance(secret_values, list):
-                secret_values.clear()
-        try:
-            if action not in POST_ACTIONS:
-                return HTTPStatus.NOT_FOUND, "/", "unknown action"
-            if str((form.get("nonce") or [""])[0]) != self.nonce:
-                return HTTPStatus.FORBIDDEN, "/", "this form is stale; reload the page and try again"
-            if any(name in form for name in CREDENTIAL_FIELDS):
-                return HTTPStatus.BAD_REQUEST, "/setup", "this form must not carry credentials"
-            if action == "switch-account" and (secret_values is not None and one_time is None):
-                return HTTPStatus.BAD_REQUEST, "/setup", "Supply at most one optional password."
+        if action not in POST_ACTIONS:
+            return HTTPStatus.NOT_FOUND, "/", "unknown action"
+        if str((form.get("nonce") or [""])[0]) != self.nonce:
+            return HTTPStatus.FORBIDDEN, "/", "this form is stale; reload the page and try again"
+        if any(name in form for name in CREDENTIAL_FIELDS):
+            return (
+                HTTPStatus.BAD_REQUEST,
+                "/setup",
+                "this form must not carry credentials; AXIOM never accepts an MT5 password",
+            )
 
-            with self.lock:
-                try:
-                    result = (self._switch_account(form, one_time) if action == "switch-account"
-                              else self._dispatch(action, form))
-                except Exception as exc:  # never leak a stack trace into the page
-                    self._log(f"action {action} failed: {type(exc).__name__}")
-                    result = (HTTPStatus.INTERNAL_SERVER_ERROR, "/setup" if action == "switch-account" else "/",
-                              "The action failed; no account identity was verified." if action == "switch-account"
-                              else f"{action} failed ({type(exc).__name__})")
-                if one_time:
-                    result = (result[0], result[1], result[2].replace(one_time, "<redacted>"))
-                self._record_feedback(action, result)
-                return result
-        finally:
-            one_time = None
+        with self.lock:
+            try:
+                result = self._dispatch(action, form)
+            except Exception as exc:  # never leak a stack trace into the page
+                self._log(f"action {action} failed: {type(exc).__name__}")
+                result = (
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    "/",
+                    f"{action} failed ({type(exc).__name__})",
+                )
+            self._record_feedback(action, result)
+            return result
 
-    def _switch_account(self, form: Mapping[str, list[str]], one_time: str | None) -> tuple[int, str, str]:
-        allowed = {"nonce", "switch_login", "switch_login_confirm", "switch_server", "switch_server_confirm"}
-        if any(k not in allowed for k in form) or any(not isinstance(v, (list, tuple)) or len(v) != 1 for v in form.values()):
-            return HTTPStatus.BAD_REQUEST, "/setup", "The switch form is invalid. No login was attempted."
-        login = str((form.get("switch_login") or [""])[0])
-        login_confirm = str((form.get("switch_login_confirm") or [""])[0])
-        server = str((form.get("switch_server") or [""])[0])
-        server_confirm = str((form.get("switch_server_confirm") or [""])[0])
-        if (not login.isascii() or not login.isdigit() or login.startswith("0") or len(login) > 20
-                or (login.isascii() and login.isdigit() and int(login) >= 2**64)
-                or login != login_confirm or not server or server != server.strip()
-                or server != server_confirm or len(server) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in server)
-                or (one_time is not None and len(one_time) > 1024)):
-            return HTTPStatus.BAD_REQUEST, "/setup", "Enter and confirm the same valid MT5 login and server. No login was attempted."
-        controller = getattr(self.live, "scalper_autonomous", None) if self.live is not None else None
-        if controller is None or self.wizard.simulated:
-            return HTTPStatus.CONFLICT, "/setup", "The shared live MT5 adapter is unavailable. Connect it first; the simulator cannot switch accounts."
-        # The app lock serializes all UI start actions with these checks. Each
-        # worker must report an idle state; unreadable is never treated as idle.
+    def _terminal_choice_action(
+        self, action: str, form: Mapping[str, list[str]]
+    ) -> tuple[int, str, str]:
+        """Record the operator's running terminal. Connects nothing, sends nothing.
+
+        Refused while a session is open and on an ambiguous path, so a choice can
+        never move a live session -- or an order route -- to another process.
+        """
+
+        source = getattr(self.wizard.session, "source", None)
+        chooser = getattr(source, "select_terminal", None)
+        if not callable(chooser):
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "This session has no terminal to choose; the offline simulator is "
+                "running. Terminal selection applies to a real MetaTrader 5 session.",
+            )
+        if action == "clear-terminal":
+            try:
+                source.clear_terminal_choice()
+            except Exception as exc:
+                return HTTPStatus.CONFLICT, "/setup", f"Choice not cleared ({type(exc).__name__})"
+            self._log("terminal choice cleared; the configured path answers again")
+            return (
+                HTTPStatus.SEE_OTHER,
+                "/setup",
+                "Choice cleared. Connect uses the terminal path named in "
+                "mt5_settings.local.json.",
+            )
+        key = str((form.get("terminal_key") or [""])[0])
         try:
-            if self.runner is not None:
-                view = dict(self.runner.view())
-                if view.get("available") is False or view.get("running"):
-                    return HTTPStatus.CONFLICT, "/setup", "Stop the paper runner and wait until its status is readable before switching."
-            if self.autopilot is not None:
-                view = dict(self.autopilot.status())
-                if view.get("running") or str(view.get("state") or "") in {"RUNNING", "PREPARING", "STARTING", "PAUSED"}:
-                    return HTTPStatus.CONFLICT, "/setup", "Stop the paper autopilot before switching."
-            if self.catalog is not None and dict(self.catalog.paper_view()).get("running"):
-                return HTTPStatus.CONFLICT, "/setup", "Stop the catalog paper session before switching."
-            if self.scalper_paper is not None:
-                view = dict(self.scalper_paper.status())
-                if str(view.get("state") or "") in {"RUNNING", "STARTING", "PAUSED"} or view.get("recovery"):
-                    return HTTPStatus.CONFLICT, "/setup", "Stop AX-SCALPER PAPER and resolve its recovery before switching."
-        except Exception:
-            return HTTPStatus.CONFLICT, "/setup", "A runner's state is unreadable. Stop it and verify its status before switching."
-        # Even if the owner is slow or the login result is ambiguous, the old
-        # configuration must not remain confirmed while an attempt is in flight.
-        self.wizard.reset_confirmation()
-        outcome = controller.switch_account(login=int(login), server=server, password=one_time or None)
-        reason = str(outcome.get("reason") or "account_switch_refused")
-        if outcome.get("ok"):
-            # Preflight must see the verified in-process target, not the old
-            # immutable settings object; the user's settings file is untouched.
-            self.settings = self.wizard.session.source.settings
-        message = str(outcome.get("message") or "The switch could not be verified.")
-        if reason == "live_runner_action_in_progress":
-            message += " The actual account is unavailable while the request is in progress; verify the terminal and do not retry blindly."
-        self._log("account switch: " + ("verified" if outcome.get("ok") else reason))
-        return (HTTPStatus.SEE_OTHER if outcome.get("ok") else HTTPStatus.CONFLICT, "/setup", message)
+            chosen = chooser(key)
+        except Exception as exc:
+            reason = str(getattr(exc, "reason", "") or type(exc).__name__)
+            hint = str(getattr(exc, "hint", "") or "")
+            self._log(f"terminal choice refused: {reason}")
+            return HTTPStatus.CONFLICT, "/setup", f"Terminal not selected: {reason}. {hint}".strip()
+        label = str(chosen.get("label") or chosen.get("executable_path") or "")
+        self._log("terminal selected for the next Connect")
+        return (
+            HTTPStatus.SEE_OTHER,
+            "/setup",
+            f"Terminal selected: {label}. Press Connect to attach to it; nothing "
+            "was started, closed, or signed in.",
+        )
 
     def _record_feedback(
         self, action: str, result: tuple[int, str, str]
@@ -1612,7 +1628,7 @@ class WorkstationApp:
         if action.startswith("scalper-live-"):
             if action != "scalper-live-reconcile":
                 return (HTTPStatus.CONFLICT, "/live",
-                        "The one-shot LIVE intent path is disabled in this scalper-only build. Use the continuous MT5 AX-SCALPER controls on /live; existing requests may still be reconciled by their exact id.")
+                        "The one-shot LIVE intent path is disabled in this scalper-only build. Use the continuous REAL-only AX-SCALPER controls on /live; existing requests may still be reconciled by their exact id.")
             return self._scalper_live_action(action, form)
         if action.startswith("autopilot-") or action.startswith("scalper-paper-"):
             return self._autopilot_action(action, form)
@@ -1626,6 +1642,8 @@ class WorkstationApp:
             return self._strategies_action(action, form)
         if action.startswith("research-") or action == "quick-setup-save":
             return self._research_action(action, form)
+        if action in {"select-terminal", "clear-terminal"}:
+            return self._terminal_choice_action(action, form)
         if action == "connect":
             session = wizard.session
             simulated = wizard.simulated
@@ -2010,7 +2028,7 @@ class WorkstationApp:
         controller = getattr(self.live, "scalper_autonomous", None) if self.live is not None else None
         if controller is None:
             return (HTTPStatus.BAD_REQUEST, "/live",
-                    "No MT5 AX-SCALPER runner is wired into this workstation. Nothing was armed or started.")
+                    "No REAL-only AX-SCALPER runner is wired into this workstation. Nothing was armed or started.")
 
         def field(name: str) -> str:
             raw = form.get(name)
@@ -2033,8 +2051,6 @@ class WorkstationApp:
                 outcome = controller.reconcile()
             elif action == "ax-scalper-live-reconcile-close":
                 outcome = controller.reconcile_close(position_id=field("position_id"))
-            elif action == "ax-scalper-live-reconcile-request":
-                outcome = controller.reconcile_request(request_id=field("request_id"))
             else:
                 return HTTPStatus.NOT_FOUND, "/live", "Unknown AX-SCALPER LIVE action."
         except Exception as exc:
@@ -2859,7 +2875,6 @@ class _Handler(BaseHTTPRequestHandler):
         # Declared as form fields only; parse_qs keeps every value as a list and
         # never coerces types.
         form = parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True, strict_parsing=False)
-        raw = b""  # do not retain the request body while the action is running
         status, redirect_path, message = self.app.act(action, form)
         if status in (HTTPStatus.SEE_OTHER, HTTPStatus.FOUND):
             # Message travels in a header-free way: we redirect to a page that

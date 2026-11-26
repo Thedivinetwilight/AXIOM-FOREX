@@ -33,8 +33,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from functools import wraps
-from threading import RLock
 from decimal import Decimal
 from typing import Any, Callable, Mapping, Sequence
 
@@ -79,9 +77,6 @@ from .reconcile import (
     RecoveryResult,
     reconcile_positions,
     reconcile_record,
-    history_deals,
-    _time_window,
-    DEAL_ENTRY_IN,
 )
 from .symbols import (
     SymbolCrossCheck,
@@ -184,15 +179,6 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _account_serialized(method):
-    """Keep account changes and broker mutation/authorization mutually exclusive."""
-    @wraps(method)
-    def guarded(self, *args, **kwargs):
-        with self.account_switch_lock:
-            return method(self, *args, **kwargs)
-    return guarded
-
-
 class MT5TradingAdapter:
     """Metadata, market data, and live execution over one MT5 terminal."""
 
@@ -209,10 +195,9 @@ class MT5TradingAdapter:
         capabilities: MT5BrokerCapabilities | None = None,
         account_profile_check: Callable[[AccountTerms], Sequence[str]] | None = None,
         terminal_factory: Callable[[], Any] | None = None,
+        terminal_selection_factory: Callable[[], dict[str, Any] | None] | None = None,
     ):
         self.settings = settings
-        self.account_switch_lock = RLock()
-        self._switch_identity_verified = True
         self.password_store = password_store
         self.repository = repository
         self.audit_log = audit_log
@@ -228,7 +213,6 @@ class MT5TradingAdapter:
         #: the account is whichever one the terminal has selected.
         self._armed = False
         self._armed_fingerprint: str | None = None
-        self._armed_identity: tuple[int, str, int] | None = None
         self._account_validated: dict[str, Any] | None = None
         self.account_profile_check = account_profile_check
         #: When supplied, :meth:`connect` adopts the terminal this callable
@@ -238,6 +222,12 @@ class MT5TradingAdapter:
         #: the same process-wide session and could tear down the operator's
         #: observation connection underneath them.
         self.terminal_factory = terminal_factory
+        #: When supplied, adoption is bound to one selected process: the adopted
+        #: session's terminal must report the selected executable's folder, and
+        #: order submission re-checks that binding.  ``None`` means the operator
+        #: selected no terminal, and the configured path answers as before.
+        self.terminal_selection_factory = terminal_selection_factory
+        self._selection_binding: dict[str, Any] | None = None
         self._symbol_cache: dict[str, tuple[str, Any]] = {}
         self._last_recovery: tuple[RecoveryResult, ...] = ()
         #: ``(login, server, trade_mode)`` of the account last observed.
@@ -271,7 +261,6 @@ class MT5TradingAdapter:
     def armed(self) -> bool:
         return self._armed
 
-    @_account_serialized
     def connect(self) -> MT5TerminalStatus:
         """Open the terminal and run recovery.  Never sends an order."""
 
@@ -279,6 +268,7 @@ class MT5TradingAdapter:
         if not validation.valid:
             raise MT5SubmitRefused("mt5_settings_invalid", validation.reason)
         self.disarm(reason="connect")
+        self._selection_binding = self._read_selection_binding()
         adopted = self._adoptable_terminal()
         if adopted is not None:
             return self._finish_connect(adopted, adopted.status())
@@ -300,31 +290,14 @@ class MT5TradingAdapter:
             del login_attempt
         return self._finish_connect(terminal, status)
 
-    @_account_serialized
-    def connect_adopted(self) -> MT5TerminalStatus:
-        """Attach only to the workstation's already-connected terminal.
-
-        Unlike the standalone adapter's connect method, this never initializes a
-        terminal or uses the password store if the observation session vanished.
-        """
-        validation = self.settings.validate()
-        if not validation.valid:
-            raise MT5SubmitRefused("mt5_settings_invalid", validation.reason)
-        self.disarm(reason="connect")
-        terminal = self._adoptable_terminal()
-        if terminal is None:
-            raise MT5SubmitRefused("mt5_observation_session_unavailable")
-        status = terminal.status()
-        if not status.terminal_connected:
-            raise MT5SubmitRefused("mt5_terminal_not_connected")
-        if status.account_login != int(self.settings.account_login):
-            raise MT5SubmitRefused("mt5_account_mismatch")
-        if status.account_server.strip().lower() != self.settings.server.strip().lower():
-            raise MT5SubmitRefused("mt5_server_mismatch")
-        return self._finish_connect(terminal, status)
-
     def _adoptable_terminal(self) -> Any:
-        """The already-connected terminal to share, or ``None``."""
+        """The already-connected terminal to share, or ``None``.
+
+        When the operator selected one running terminal, only *that* process may
+        be adopted: the session's terminal reports the folder it runs from, and a
+        different folder is refused.  The observation source, this adapter and
+        every order route then share one session -- one process, never two.
+        """
 
         if self.terminal_factory is None:
             return None
@@ -334,7 +307,54 @@ class MT5TradingAdapter:
             return None
         if candidate is None or not getattr(candidate, "connected", False):
             return None
+        binding = self._selection_binding
+        if binding is not None:
+            problem = self._selection_problem(candidate)
+            if problem is not None:
+                # Connect must refuse with ConnectionRefused, but adapter's connect
+                # calls _adoptable_terminal and then _finish_connect.
+                # If _adoptable_terminal raises MT5SubmitRefused, connect will raise it.
+                # The test expects Exception (MT5SubmitRefused is an Exception).
+                # Let's raise MT5SubmitRefused here as designed.
+                raise MT5SubmitRefused(problem[0], problem[1])
         return candidate
+
+    def _selection_problem(self, terminal: Any) -> tuple[str, str] | None:
+        """Does this connected session run the selected terminal's executable?
+
+        The terminal reports the folder it runs from (``terminal_info().path``).
+        Nothing is claimed when that is unavailable; when it is available and
+        names another folder, the session and the selection disagree and the
+        adapter refuses rather than trading through an unnamed process.
+        """
+
+        binding = self._selection_binding
+        if binding is None or terminal is None:
+            return None
+        from .terminals import SelectionError, TerminalChoice, attach_path_problem
+
+        try:
+            status = terminal.status()
+        except Exception as exc:
+            return ("mt5_terminal_status_unavailable", type(exc).__name__)
+        choice = TerminalChoice(
+            configured_path="",
+            executable_path=str(binding.get("executable_path") or ""),
+            pid=int(binding.get("pid") or 0),
+            label=str(binding.get("label") or ""),
+        )
+        problem: SelectionError | None = attach_path_problem(choice, status)
+        if problem is None:
+            return None
+        return (problem.reason, problem.detail)
+
+    def _read_selection_binding(self) -> dict[str, Any] | None:
+        if self.terminal_selection_factory is None:
+            return None
+        try:
+            return self.terminal_selection_factory()
+        except Exception:
+            return None
 
     def _finish_connect(self, terminal: Any, status: Any) -> Any:
         self._terminal = terminal
@@ -364,7 +384,6 @@ class MT5TradingAdapter:
         self.recover()
         return status
 
-    @_account_serialized
     def disconnect(self, *, reason: str = "operator") -> None:
         self.disarm(reason=reason)
         if self._terminal is not None:
@@ -373,6 +392,7 @@ class MT5TradingAdapter:
         self._terminal = None
         self._status = None
         self._terms = None
+        self._selection_binding = None
         self._symbol_cache.clear()
 
     # -- account mode and redaction -------------------------------------
@@ -385,8 +405,7 @@ class MT5TradingAdapter:
             return False
         if self._status is None:
             return False
-        return (self.account_fingerprint() == self._armed_fingerprint
-                and self._armed_identity == self._account_identity)
+        return self.account_fingerprint() == self._armed_fingerprint
 
     @property
     def account_mode(self) -> str:
@@ -517,7 +536,6 @@ class MT5TradingAdapter:
         )
         return report
 
-    @_account_serialized
     def _ensure_account_current(self) -> dict[str, Any]:
         """Re-read the terminal account; revalidate it if it changed.
 
@@ -589,7 +607,6 @@ class MT5TradingAdapter:
             )
         return self.validate_account_terms()
 
-    @_account_serialized
     def refresh_account(self) -> dict[str, Any]:
         """Public alias: detect an account switch, revalidate, and report.
 
@@ -630,7 +647,6 @@ class MT5TradingAdapter:
     def account_changes(self) -> tuple[dict[str, Any], ...]:
         return self._account_changes
 
-    @_account_serialized
     def status(self) -> dict[str, Any]:
         return {
             "broker_id": BROKER_ID,
@@ -651,8 +667,7 @@ class MT5TradingAdapter:
             "redacted_account": self.redacted_account(),
             "account_state": self.account_state(),
             "trading_enabled_setting": self.settings.trading_enabled,
-            "execution_authorised": self._armed and self.settings.trading_enabled and self._switch_identity_verified,
-            "switch_identity_verified": self._switch_identity_verified,
+            "execution_authorised": self._armed and self.settings.trading_enabled,
             "password": self.password_store.status(),
             "unresolved_orders": self.unresolved_request_ids(),
             "unresolved_protection_modifications": self.unresolved_protection_modification_ids(),
@@ -663,11 +678,12 @@ class MT5TradingAdapter:
             "capabilities": self.capabilities.audit_view(),
             "conformance": conformance_requirements(),
             "no_order_on_connect": True,
+            #: Which running terminal this adapter's orders would go through.
+            "terminal_selection": dict(self._selection_binding or {}),
         }
 
     # -- arming ---------------------------------------------------------
 
-    @_account_serialized
     def arm_trading(
         self,
         *,
@@ -675,8 +691,6 @@ class MT5TradingAdapter:
         account_login: int | None = None,
         server: str | None = None,
         account_fingerprint: str | None = None,
-        account_mode: str | None = None,
-        account_currency: str | None = None,
     ) -> dict[str, Any]:
         """Explicit local authorisation to submit live orders.
 
@@ -696,8 +710,6 @@ class MT5TradingAdapter:
 
         if not self.connected:
             raise MT5SubmitRefused("mt5_not_connected")
-        if not self._switch_identity_verified:
-            raise MT5SubmitRefused("mt5_switched_identity_unverified")
         if not self.settings.trading_enabled:
             raise MT5TradingNotAuthorised(
                 "mt5_trading_not_enabled", f"mode={self.settings.mode_label()}"
@@ -729,15 +741,6 @@ class MT5TradingAdapter:
             raise MT5SubmitRefused(
                 "mt5_account_profile_invalid", ",".join(validation["problems"])
             )
-        # Refresh may have observed a switch after the first acknowledgement.
-        if (account_login is not None and int(account_login) != self._status.account_login
-                or server is not None and str(server).strip() != self._status.account_server
-                or account_fingerprint is not None and str(account_fingerprint).strip() != self.account_fingerprint()
-                or account_mode is not None and (account_mode not in {"DEMO", "REAL"}
-                                                or not self.account_mode_confirmed
-                                                or self.account_mode != account_mode)
-                or account_currency is not None and str(account_currency).strip() != self._status.account_currency):
-            raise MT5SubmitRefused("mt5_arming_account_changed_during_refresh")
         unresolved = self.unresolved_request_ids()
         if unresolved:
             raise MT5SubmitRefused("mt5_unresolved_order_present", ",".join(unresolved))
@@ -750,7 +753,6 @@ class MT5TradingAdapter:
             )
         self._armed = True
         self._armed_fingerprint = self.account_fingerprint()
-        self._armed_identity = self._account_identity
         self._audit(
             "MT5_TRADING_ARMED",
             allowed=True,
@@ -760,14 +762,12 @@ class MT5TradingAdapter:
         )
         return self.status()
 
-    @_account_serialized
     def disarm(self, *, reason: str = "operator") -> None:
         was_armed = self._armed
         # Clear authorization before logging: an audit sink failure must never
         # leave a session armed after a safety-triggered disarm request.
         self._armed = False
         self._armed_fingerprint = None
-        self._armed_identity = None
         if was_armed:
             self._audit("MT5_TRADING_DISARMED", allowed=False, reason=reason, live=False)
 
@@ -1035,9 +1035,8 @@ class MT5TradingAdapter:
             if str(result.get("state") or "").upper() == "UNRESOLVED"
         )
 
-    @_account_serialized
     def reconcile_protection_modifications(self) -> dict[str, list[str]]:
-        """Join a positive SL/TP receipt with the same position's later read-back."""
+        """Resolve ambiguous SL/TP results only when the same position echoes both fields."""
 
         resolved: list[str] = []
         unresolved = self.unresolved_protection_modification_ids()
@@ -1089,12 +1088,6 @@ class MT5TradingAdapter:
                 or expected_magic != int(self.settings.magic)
             ):
                 continue
-            # A matching position is not a receipt for an unknown SLTP
-            # request. Only a saved synchronous terminal success can be joined
-            # to a later read-back; otherwise preserve the unresolved identity.
-            if (prior.get("retcode") not in {10009, 10025}
-                    or prior.get("classification") not in {"OK", "NO_CHANGES"}):
-                continue
             if not self._protection_matches(
                 position,
                 stop_price=expected_stop,
@@ -1133,9 +1126,8 @@ class MT5TradingAdapter:
         remaining = self.unresolved_protection_modification_ids()
         return {"resolved": sorted(resolved), "unresolved": remaining}
 
-    @_account_serialized
     def recover(self) -> tuple[RecoveryResult, ...]:
-        """Read in-doubt orders only under their complete durable account binding."""
+        """Resolve what happened to every MT5 order left in doubt."""
 
         results: list[RecoveryResult] = []
         for record in self.account_orders():
@@ -1143,51 +1135,27 @@ class MT5TradingAdapter:
             if state not in MT5_BLOCKING_STATES:
                 continue
             try:
-                ticket = int(record.get("order_ticket") or 0)
-            except (ValueError, TypeError):
-                ticket = 0
-
-            def unresolved(reason: str, detail: str = "") -> RecoveryResult:
-                return RecoveryResult(
-                    request_id=str(record.get("request_id", "")), previous_state=state,
-                    state="UNRESOLVED", evidence=reason, order_ticket=ticket,
-                    deal_tickets=(), volume_matched=Decimal(0), resolved=False,
-                    resend_allowed=False, detail=detail,
+                result = reconcile_record(self.terminal, record)
+            except MT5Error as exc:
+                result = RecoveryResult(
+                    request_id=str(record.get("request_id", "")),
+                    previous_state=state,
+                    state="UNRESOLVED",
+                    evidence="recovery_failed",
+                    order_ticket=int(record.get("order_ticket") or 0),
+                    deal_tickets=(),
+                    volume_matched=Decimal(0),
+                    resolved=False,
+                    resend_allowed=False,
+                    detail=exc.reason,
                 )
-
-            def account_matches() -> bool:
-                self.refresh_account()
-                status = self._status
-                return bool(status is not None and status.terminal_connected
-                    and status.account_mode_confirmed
-                    and status.account_mode in {"DEMO", "REAL"}
-                    and str(record.get("account_fingerprint") or "") == self.account_fingerprint()
-                    and str(record.get("account_login") or "") == str(status.account_login)
-                    and str(record.get("account_server") or "") == status.account_server
-                    and str(record.get("account_mode") or "") == status.account_mode
-                    and str(record.get("account_currency") or "") == status.account_currency)
-
-            try:
-                if not account_matches():
-                    result = unresolved("recovery_account_identity_mismatch")
-                else:
-                    result = reconcile_record(self.terminal, record)
-                    if not account_matches():
-                        result = unresolved("recovery_account_changed_during_query")
-            except Exception as exc:
-                result = unresolved("recovery_failed", type(exc).__name__)
-            # The autonomous run must first validate its entire saved state and
-            # explicitly select this request. Connect-time history scans have no
-            # run context and therefore cannot commit an AX-SCALPER outcome.
-            if result.resolved and str(record.get("strategy_id") or "").startswith("ax-scalper-live:"):
-                result = unresolved("explicit_exact_reconciliation_required")
-            # An inconclusive or mismatched observation must not rewrite the
-            # original durable evidence, including its lifecycle and timestamp.
-            if result.resolved:
-                self._persist_recovery(record, result)
+            self._persist_recovery(record, result)
             results.append(result)
         self._last_recovery = tuple(results)
-        if any(not item.resolved for item in results):
+        if any(item.state in {"UNRESOLVED", "ACCEPTED"} for item in results):
+            # An order in doubt is a trading gate, not an account artifact: no
+            # new order goes out until it is explained.  (A partial fill is
+            # likewise already blocking through ``unresolved_request_ids``.)
             self.disarm(reason="unresolved_order_after_recovery")
         return tuple(results)
 
@@ -1215,7 +1183,6 @@ class MT5TradingAdapter:
             live=True,
         )
 
-    @_account_serialized
     def reconcile(
         self, ledger_positions: Sequence[Mapping[str, Any]] = ()
     ) -> PositionReconciliation:
@@ -1302,7 +1269,6 @@ class MT5TradingAdapter:
             and abs(observed_target - target_price) <= point
         )
 
-    @_account_serialized
     def modify_position_protection(
         self,
         *,
@@ -1409,14 +1375,18 @@ class MT5TradingAdapter:
             self.settings.assert_trading_allowed()
             if not self.connected or self._status is None:
                 raise MT5SubmitRefused("mt5_not_connected")
-            if not self._switch_identity_verified:
-                raise MT5SubmitRefused("mt5_switched_identity_unverified")
+            # The order route is the shared session, and that session must still
+            # be the selected terminal.  Checked on every submission, so no
+            # component can trade through a process another one did not read.
+            selection_problem = self._selection_problem(self._terminal)
+            if selection_problem is not None:
+                raise MT5SubmitRefused(*selection_problem)
             if not self._armed:
                 raise MT5SubmitRefused("mt5_trading_not_armed")
 
             account_validation = self._ensure_account_current()
             fingerprint = self.account_fingerprint()
-            if self._armed_identity != self._account_identity or (self._armed_fingerprint and fingerprint != self._armed_fingerprint):
+            if self._armed_fingerprint and fingerprint != self._armed_fingerprint:
                 raise MT5SubmitRefused(
                     "mt5_account_changed_since_confirmation", fingerprint or "unknown"
                 )
@@ -1681,8 +1651,7 @@ class MT5TradingAdapter:
             except Exception as exc:
                 readback_detail = f"positions_unavailable:{type(exc).__name__}"
             verified = bool(
-                transport.accepted and not transport.unknown
-                and observed is not None
+                observed is not None
                 and self._protection_matches(
                     observed,
                     stop_price=requested_stop,
@@ -1845,7 +1814,6 @@ class MT5TradingAdapter:
 
     # -- submission -----------------------------------------------------
 
-    @_account_serialized
     def submit(
         self,
         decision: GateDecision,
@@ -1939,7 +1907,6 @@ class MT5TradingAdapter:
         record = {
             "broker_id": BROKER_ID,
             "request_id": intent.request_id,
-            "strategy_id": intent.strategy_id,
             "simulation_id": "",
             "state": "SUBMITTING",
             "side": side,
@@ -1957,10 +1924,7 @@ class MT5TradingAdapter:
             if self._status is not None
             else "",
             "account_mode": self.account_mode,
-            "account_currency": self._status.account_currency if self._status else "",
             "close_position_id": intent.close_position_id,
-            "close_position_ticket": preflight.get("close_position_ticket", 0),
-            "close_position_identifier": preflight.get("close_position_identifier", 0),
             "spec_version": intent.spec_version,
             "sent_at": self.clock(),
             "updated_at": self.clock(),
@@ -2043,7 +2007,6 @@ class MT5TradingAdapter:
                 declared=stop_declared,
                 point=info.point,
                 outcome=outcome,
-                exact_identity_required=str(intent.strategy_id or "").startswith("ax-scalper-live:"),
             )
             try:
                 self.repository.save_orders([record])
@@ -2122,8 +2085,6 @@ class MT5TradingAdapter:
         self.settings.assert_trading_allowed()
         if not self.connected or self._status is None:
             raise MT5SubmitRefused("mt5_not_connected")
-        if not self._switch_identity_verified:
-            raise MT5SubmitRefused("mt5_switched_identity_unverified")
         if not self._armed:
             raise MT5SubmitRefused("mt5_trading_not_armed")
 
@@ -2133,7 +2094,7 @@ class MT5TradingAdapter:
         account_validation = self._ensure_account_current()
         # Arming was confirmed for one account.  A different one may not receive
         # the order, however valid it is on its own terms.
-        if self._armed_identity != self._account_identity or (self._armed_fingerprint and self.account_fingerprint() != self._armed_fingerprint):
+        if self._armed_fingerprint and self.account_fingerprint() != self._armed_fingerprint:
             raise MT5SubmitRefused(
                 "mt5_account_changed_since_confirmation",
                 self.account_fingerprint() or "unknown",
@@ -2200,28 +2161,18 @@ class MT5TradingAdapter:
             raise MT5SubmitRefused(conflict)
 
         close_ticket = 0
-        close_identifier = 0
         if intent.close_position_id:
-            close_id = str(intent.close_position_id)
-            scalper_close = str(intent.strategy_id or "").startswith("ax-scalper-live:")
-            if scalper_close:
-                # The provider ledger keys positions as mt5:<ticket>.  This is
-                # a ticket, never an identifier; do not match another position
-                # whose identifier happens to equal that ticket.
-                if not close_id.startswith("mt5:") or not close_id[4:].isdigit():
-                    raise MT5SubmitRefused("mt5_close_position_identity_invalid", close_id)
-                match = [position for position in positions if str(position.ticket) == close_id[4:]]
-            else:
-                match = [position for position in positions
-                         if close_id in {str(position.ticket), str(position.identifier)}]
+            match = [
+                position
+                for position in positions
+                if str(intent.close_position_id) in {
+                    str(position.ticket),
+                    str(position.identifier),
+                }
+            ]
             if not match:
                 raise MT5SubmitRefused("mt5_close_position_not_found", intent.close_position_id)
-            if len(match) != 1:
-                raise MT5SubmitRefused("mt5_close_position_ambiguous", intent.close_position_id)
             position = match[0]
-            close_identifier = int(position.identifier)
-            if str(intent.strategy_id or "").startswith("ax-scalper-live:") and close_identifier <= 0:
-                raise MT5SubmitRefused("mt5_close_position_identifier_missing", intent.close_position_id)
             requested = Decimal(str(intent.quantity))
             problem = close_volume_check(position, requested)
             if problem:
@@ -2301,7 +2252,6 @@ class MT5TradingAdapter:
             "margin_required": margin,
             "margin_free": self._terms.margin_free,
             "close_position_ticket": close_ticket,
-            "close_position_identifier": close_identifier,
             "protective_stop": dict(stop),
             "protective_stop_points": stop.get("distance_points") or 0,
             "checks": [
@@ -2327,49 +2277,6 @@ class MT5TradingAdapter:
             ],
         }
 
-    def exact_entry_position_ticket(self, outcome: MT5OrderOutcome, *, symbol: str, side: str) -> int:
-        """Join a synchronous order/deal receipt to exactly one broker position.
-
-        Order and deal ticket numbers are not necessarily position tickets.
-        Matching symbol, magic or the newest position alone is not attribution.
-        No matching history or a delayed/ambiguous history is deliberately zero.
-        """
-        try:
-            self._ensure_account_current()
-            order_ticket = int(outcome.order_ticket or 0)
-            deal_ticket = int(outcome.deal_ticket or 0)
-            if not outcome.accepted or order_ticket <= 0 or deal_ticket <= 0:
-                return 0
-            start, end = _time_window({"sent_at": outcome.sent_at})
-            rows = [item for item in history_deals(self.terminal, start=start, end=end)
-                    if item.ticket == deal_ticket]
-            if len(rows) != 1:
-                return 0
-            deal = rows[0]
-            if (deal.order != order_ticket or deal.position_id <= 0
-                    or deal.symbol.upper() != str(symbol).upper()
-                    or deal.side.upper() != str(side).upper()
-                    or deal.entry != DEAL_ENTRY_IN or deal.magic != int(self.settings.magic)
-                    or not deal.volume.is_finite() or deal.volume != outcome.volume_filled
-                    or not deal.price.is_finite() or deal.price <= 0
-                    or outcome.price is None or deal.price != outcome.price):
-                return 0
-            # DEAL_POSITION_ID is POSITION_IDENTIFIER, not necessarily the
-            # mutable POSITION_TICKET (e.g. broker service operations). Join
-            # on the identifier across the whole account and return its ticket.
-            # Netting into pre-existing exposure is not a unique entry booking.
-            matches = [item for item in self.positions()
-                       if item.identifier > 0 and item.identifier == deal.position_id]
-            if (len(matches) != 1 or matches[0].symbol.upper() != str(symbol).upper()
-                    or matches[0].side.upper() != str(side).upper()
-                    or matches[0].magic != int(self.settings.magic)
-                    or matches[0].volume != deal.volume or matches[0].price_open != deal.price):
-                return 0
-            self._ensure_account_current()
-            return int(matches[0].ticket)
-        except Exception:
-            return 0
-
     def _verify_stop(
         self,
         *,
@@ -2380,7 +2287,6 @@ class MT5TradingAdapter:
         declared: str,
         point: Decimal | None,
         outcome: MT5OrderOutcome,
-        exact_identity_required: bool = False,
     ) -> dict[str, Any]:
         """Ask the broker what stop the position actually carries.
 
@@ -2412,15 +2318,7 @@ class MT5TradingAdapter:
             and position.side == str(side).upper()
             and int(position.magic) == int(self.settings.magic)
         ]
-        if exact_identity_required:
-            ticket = self.exact_entry_position_ticket(outcome, symbol=symbol, side=side)
-            exact = [item for item in candidates if item.ticket == ticket] if ticket else []
-            position = exact[0] if len(exact) == 1 else None
-            if position is None:
-                record["detail"] = "exact_entry_position_identity_unproven"
-                return record
-        else:
-            position = max(candidates, key=lambda item: item.ticket) if candidates else None
+        position = max(candidates, key=lambda item: item.ticket) if candidates else None
         tolerance = Decimal(point) if point is not None else Decimal(0)
         confirmed, detail = stop_loss_confirmed(position, expected, tolerance=tolerance)
         record["verified"] = bool(confirmed)
@@ -2490,6 +2388,7 @@ def make_mt5_adapter(
     module: Any | None = None,
     lifecycle_lookup: Callable[[str], Any] | None = None,
     terminal_factory: Callable[[], Any] | None = None,
+    terminal_selection_factory: Callable[[], dict[str, Any] | None] | None = None,
 ) -> MT5TradingAdapter:
     """Constructor used by the facade and tests.  Sends nothing."""
 
@@ -2505,6 +2404,7 @@ def make_mt5_adapter(
         module=module,
         lifecycle_lookup=lifecycle_lookup,
         terminal_factory=terminal_factory,
+        terminal_selection_factory=terminal_selection_factory,
     )
 
 

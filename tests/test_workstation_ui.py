@@ -638,7 +638,10 @@ def test_the_post_allowlist_is_exactly_the_setup_mode_and_live_actions():
     assert POST_ACTIONS == {
         "connect",
         "disconnect",
-        "switch-account",
+        # Which already-running terminal Connect attaches to: records a choice,
+        # connects nothing, and is refused while a session is open.
+        "select-terminal",
+        "clear-terminal",
         "acknowledge-sign-in",
         "confirm",
         "unconfirm",
@@ -767,7 +770,6 @@ def test_the_post_allowlist_is_exactly_the_setup_mode_and_live_actions():
         "ax-scalper-live-stop",
         "ax-scalper-live-reconcile",
         "ax-scalper-live-reconcile-close",
-        "ax-scalper-live-reconcile-request",
         # The one-shot DEMO execution test. It sends exactly one order, only to
         # an account MT5 itself reports as DEMO, only through the same live leg
         # a strategy order uses; it cannot close, cannot arm, cannot change the
@@ -787,7 +789,7 @@ def test_the_post_allowlist_is_exactly_the_setup_mode_and_live_actions():
     }
 
 
-def test_no_generic_post_action_can_trade_arm_or_select_accounts():
+def test_no_post_action_can_trade_arm_or_switch_accounts():
     forbidden = {
         "orders",
         "order",
@@ -801,6 +803,7 @@ def test_no_generic_post_action_can_trade_arm_or_select_accounts():
         "close",
         "modify",
         "cancel",
+        "switch-account",
         "select-account",
         "login",
         "logout",
@@ -964,7 +967,7 @@ def test_account_mode_comes_from_the_terminal_with_a_matching_tone(mode, expecte
 
     html = account_page.render_account(ctx)
     assert f"Detected account mode: {mode}" in html
-    assert "explicit switch is available on Setup" in html
+    assert "never switches account" in html
 
 
 def test_an_unconfirmed_mode_is_marked_unconfirmed():

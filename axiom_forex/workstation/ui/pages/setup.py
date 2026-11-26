@@ -23,6 +23,7 @@ from ..components import (
     section,
     table,
 )
+from ..format import attr as hattr
 
 STEP_TONES = {
     "complete": ("Complete", "ok"),
@@ -52,6 +53,92 @@ def _step_actions(step: Mapping[str, Any], ctx: Any) -> str:
     return ""
 
 
+def _terminal_chooser(ctx: Any) -> str:
+    """The in-place chooser for the running terminal, or ``""`` when there is none.
+
+    One control, inside step 3: a select of the terminals the machine is running
+    plus a button that records the choice.  It is a plain POST like every other
+    control on the page, it connects nothing, and it is offered only while no
+    session is open -- the session, the live adapter and any order route share
+    one terminal, so the choice is made before Connect and never swapped under a
+    running session.
+    """
+
+    if bool(getattr(ctx.terminal, "simulated", False)):
+        return ""
+    panel = dict((ctx.extra or {}).get("terminal_choice") or {})
+    candidates = tuple(panel.get("candidates") or ())
+    if not candidates:
+        return ""
+    nonce = ctx.action_nonce
+    selected_key = str(panel.get("selected_key") or "")
+    connected = bool(getattr(ctx.terminal, "connected", False))
+    options = []
+    for item in candidates:
+        key = str(item.get("key") or "")
+        label = str(item.get("label") or item.get("folder") or "terminal")
+        folder = str(item.get("folder") or "")
+        state = str(item.get("state") or "")
+        selectable = bool(item.get("selectable"))
+        suffix = ""
+        if bool(item.get("ambiguous")):
+            suffix = " — more than one process shares this path; not selectable"
+        elif state == "not_running":
+            suffix = " — configured, not running"
+        elif state == "configured":
+            suffix = " — configured"
+        text = label + (f" ({folder})" if folder and folder not in label else "") + suffix
+        chosen = " selected" if key == selected_key else ""
+        disabled = "" if selectable else " disabled"
+        options.append(
+            f"<option value='{hattr(key)}'{chosen}{disabled}>{escape(text)}</option>"
+        )
+    selected_label = next(
+        (str(item.get("label") or "") for item in candidates if str(item.get("key")) == selected_key),
+        "",
+    )
+    state_line = (
+        f"Selected: {escape(selected_label)}. Every component uses this terminal."
+        if selected_label
+        else "No terminal chosen yet; the configured path answers."
+    )
+    errors = tuple(panel.get("errors") or ())
+    notes = "".join(
+        notice(
+            "The running terminals could not be read",
+            escape(str(item.get("detail") or item.get("reason") or "")),
+            tone="warn",
+        )
+        for item in errors
+    )
+    lead = (
+        "<p class='small muted' style='margin:0 0 6px'>AXIOM attaches only to the "
+        "terminal chosen here. Nothing is started, closed, or signed in.</p>"
+    )
+    if connected:
+        return (
+            f"{lead}<p class='small muted' style='margin:0'>{state_line} The chooser "
+            "is disabled while a session is open: press Disconnect to choose a "
+            "different running terminal.</p>" + notes
+        )
+    controls = action_form(
+        "select-terminal",
+        nonce,
+        "Use this terminal",
+        small=True,
+        fields=(
+            "<label class='small' for='terminal-key'>Running MetaTrader 5 terminal</label>"
+            f"<select id='terminal-key' name='terminal_key'>{''.join(options)}</select>"
+        ),
+    )
+    if selected_key:
+        controls += action_form("clear-terminal", nonce, "Use the configured path", small=True)
+    return (
+        f"{lead}<div class='form-row'>{controls}</div>"
+        f"<p class='small muted' style='margin:6px 0 0'>{state_line}</p>" + notes
+    )
+
+
 def _step(step: Mapping[str, Any], ctx: Any, index: int) -> str:
     status = str(step.get("status") or "pending")
     label, tone = STEP_TONES.get(status, (status, "muted"))
@@ -77,13 +164,14 @@ def _step(step: Mapping[str, Any], ctx: Any, index: int) -> str:
         else ""
     )
     actions = _step_actions(step, ctx)
+    extra = _terminal_chooser(ctx) if str(step.get("id")) == "connect" else ""
     return (
         f"<li class='step step--{escape(status)}'>"
         f"<span class='step-num' aria-hidden='true'>{int(step.get('number') or index + 1)}</span>"
         "<div class='step-body'>"
         f"<div class='step-title'><h3>{escape(str(step.get('title') or ''))}</h3>"
         f"{chip(label, tone)}</div>"
-        f"<p>{escape(str(step.get('summary') or ''))}</p>{detail}{item_table}"
+        f"<p>{escape(str(step.get('summary') or ''))}</p>{detail}{extra}{item_table}"
         + (f"<div class='actions'>{actions}</div>" if actions else "")
         + "</div></li>"
     )
@@ -129,37 +217,13 @@ def _safety(view: Mapping[str, Any]) -> str:
             ("Trading controls", fmt.text(", ".join(safety.get("trading_controls") or ()) or "none")),
             ("Execution modes", fmt.text(", ".join(safety.get("execution_modes") or ()) or "none")),
             ("Credential storage", chip("no", "ok") if safety.get("stores_credentials") is False else chip("check", "warn")),
-            ("Optional one-time password", chip("switch account only", "muted")),
+            ("Asks for the MT5 password", chip("never", "ok") if safety.get("asks_for_mt5_password") is False else chip("check", "warn")),
             (
                 "Refuses unless set",
                 fmt.text(", ".join(key.replace("_", " ") for key in off) or "nothing"),
             ),
         ]
     ) + "<ul class='check-list'>" + "".join(f"<li>{escape(str(line))}</li>" for line in lines) + "</ul>"
-
-
-def _switch_account(ctx: Any) -> str:
-    account = dict(ctx.wizard.session.account() or {})
-    details = facts([
-        ("Broker-reported type", fmt.text(account.get("mode") or "unknown")),
-        ("Server", fmt.text(account.get("server") or "unknown")),
-        ("Login", fmt.text(account.get("masked_login") or "unknown")),
-        ("Currency", fmt.text(account.get("currency") or "unknown")),
-        ("Fingerprint", fmt.text(account.get("fingerprint") or "unknown")),
-    ])
-    fields = (
-        "<label>MT5 login <input name='switch_login' inputmode='numeric' autocomplete='off' required></label>"
-        "<label>Confirm login <input name='switch_login_confirm' inputmode='numeric' autocomplete='off' required></label>"
-        "<label>Broker server <input name='switch_server' autocomplete='off' required></label>"
-        "<label>Confirm server <input name='switch_server_confirm' autocomplete='off' required></label>"
-        "<label>Password (optional, one time) <input type='password' name='switch_password' autocomplete='off'></label>"
-    )
-    return section("Switch account", details +
-        "<p>Only this explicit action logs in on the already connected terminal. "
-        "Leave the password blank to use the terminal's saved credential. It is not stored by AXIOM. "
-        "Stop all runners and resolve broker positions, orders and recoveries first. "
-        "No order is sent or changed; review and explicit Arm and Start are required again.</p>" +
-        action_form("switch-account", ctx.action_nonce, "Switch account", fields=fields), id="switch-account")
 
 
 def render_setup(ctx: Any) -> str:
@@ -197,7 +261,7 @@ def render_setup(ctx: Any) -> str:
         + "".join(_step(step, ctx, index) for index, step in enumerate(steps))
         + "</ol>"
     )
-    main = body + _switch_account(ctx) + section(
+    main = body + section(
         "The steps",
         steps_html,
         note="The highlighted control is the one that moves the step you are on.",

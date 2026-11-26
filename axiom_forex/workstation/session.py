@@ -38,6 +38,14 @@ from ..brokers.mt5.terminal import (
     MT5Terminal,
     MT5TerminalUnavailable,
 )
+from ..brokers.mt5.terminals import (
+    MT5TerminalChoiceRefused,
+    TerminalChoice,
+    attach_path_problem,
+    discovery_report,
+    normalise_terminal_path,
+    resolve as resolve_choice,
+)
 from ..config.mt5 import MT5Settings, MT5SettingsError
 
 #: States a session can be in.  The UI renders each one differently.
@@ -83,7 +91,7 @@ CONNECT_HINTS: dict[str, str] = {
         "MetaTrader 5 is signed in to a different account than the one "
         "mt5_settings.local.json names. Sign in to the configured account inside "
         "MetaTrader 5, then press Connect again. AXIOM will not accept a different "
-        "account. Connect never switches accounts."
+        "account, and it never switches accounts for you."
     ),
     "mt5_server_mismatch": (
         "The terminal is connected to a different broker server than the one "
@@ -94,6 +102,19 @@ CONNECT_HINTS: dict[str, str] = {
     "mt5_terminal_not_connected": (
         "The terminal answered but is not connected to a broker. Reconnect inside "
         "MetaTrader 5, then press Connect here again."
+    ),
+    "mt5_terminal_ambiguous": (
+        "More than one running MetaTrader 5 terminal shares the selected "
+        "executable path, and the official MetaTrader5 API selects a terminal by "
+        "path -- it cannot name which of those processes would receive an order. "
+        "AXIOM refuses instead of guessing. Close every copy but the one you "
+        "mean, then press Connect again."
+    ),
+    "mt5_terminal_path_mismatch": (
+        "The terminal session attached to a process that is not the one you "
+        "selected. Disconnect, close one of the terminals, and press Connect "
+        "again. No order may be sent until the session and the selection name "
+        "the same running terminal."
     ),
 }
 
@@ -131,6 +152,19 @@ class MT5ObservationSource:
     kind: str = "LIVE_TERMINAL"
     label: str = "MetaTrader 5 terminal"
     _terminal: MT5Terminal | None = field(default=None, init=False, repr=False)
+    #: The operator's chosen running terminal, in force until this process ends
+    #: or the operator chooses another one.  ``None`` means "the configured path".
+    _selection: TerminalChoice | None = field(default=None, init=False, repr=False)
+    _candidates: tuple[Any, ...] = field(default=(), init=False, repr=False)
+    #: The last running-terminal read, kept for the page that renders it.
+    terminals_payload: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
+    #: What the connected session reported about itself; separate from the
+    #: process list above, because one is a connection and the other is not.
+    observed_terminal: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
+    observed_terminals: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
+    #: Injected process probe (tests only).  ``None`` uses the Windows one.
+    process_lister: Any = field(default=None, repr=False)
+    title_lookup: Any = field(default=None, repr=False)
 
     def _module(self) -> Any:
         if self.module is None:
@@ -151,6 +185,13 @@ class MT5ObservationSource:
                 validation.reason,
                 "Fix the local settings document, then try again.",
             )
+        selection, selection_error = self._selection_for_connect()
+        if selection_error is not None:
+            reason, detail = selection_error
+            raise ConnectionRefused(
+                reason, detail, CONNECT_HINTS.get(reason, DEFAULT_CONNECT_HINT)
+            )
+        settings = selection.settings_for(self.settings) if selection is not None else self.settings
         try:
             module = self._module()
         except MT5ModuleUnavailable as exc:
@@ -159,9 +200,9 @@ class MT5ObservationSource:
                 exc.detail,
                 "Install the official package: py -m pip install MetaTrader5",
             ) from exc
-        terminal = MT5Terminal(self.settings, module=module, clock=self.clock)
+        terminal = MT5Terminal(settings, module=module, clock=self.clock)
         try:
-            terminal.connect()
+            status = terminal.connect()
         except MT5TerminalUnavailable as exc:
             raise ConnectionRefused(
                 exc.reason,
@@ -172,7 +213,165 @@ class MT5ObservationSource:
             raise ConnectionRefused(
                 exc.reason, exc.detail, CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT)
             ) from exc
+        if selection is not None:
+            # The terminal names the folder it runs from.  When that is not the
+            # selected terminal, this session is talking to another process, and
+            # an order routed through it could land somewhere nobody chose.
+            problem = attach_path_problem(selection, status)
+            if problem is not None:
+                terminal.disconnect()
+                raise ConnectionRefused(
+                    problem.reason,
+                    problem.detail,
+                    CONNECT_HINTS.get(problem.reason, DEFAULT_CONNECT_HINT),
+                )
+            self.observed_terminal = dict(selection.audit_view())
+        else:
+            self.observed_terminals = self.terminals()
         self._terminal = terminal
+        self._selection = selection
+
+    def _selection_for_connect(self) -> tuple[TerminalChoice | None, tuple[str, str] | None]:
+        """The selected terminal to open, or why the choice cannot be honoured.
+
+        Two refusals happen here, before ``initialize`` is ever called:
+
+        * the configured path has more than one running process and the operator
+          chose none of them -- the API cannot say which one would answer, so
+          connecting would be a guess;
+        * the operator chose one process and it is no longer running -- a
+          different terminal must not inherit a choice made about that one.
+        """
+
+        self.terminals()  # refresh the running list; a read, never a connection
+        selection = self._selection
+        if selection is None:
+            if self.configured_path_ambiguous():
+                return None, (
+                    "mt5_terminal_ambiguous",
+                    "several running terminals share the configured path",
+                )
+            return None, None
+        if not self.selected_terminal_running():
+            return None, (
+                "mt5_terminal_not_running",
+                "the selected terminal is no longer running",
+            )
+        return selection, None
+
+    def configured_path_ambiguous(self) -> bool:
+        wanted = normalise_terminal_path(self.settings.terminal_path)
+        for candidate in self._candidates:
+            if candidate.path_key == wanted:
+                return bool(candidate.ambiguous)
+        return False
+
+    def select_terminal(self, key: str) -> dict[str, Any]:
+        """Choose one running terminal, in place.  Connects nothing.
+
+        Refused while a session is open: the observation source, the live
+        adapter and every order route share the one session this object owns, so
+        the terminal is chosen before Connect and never swapped underneath them.
+        An ambiguous path is refused -- never resolved into a guess.
+        """
+
+        if self.connected:
+            raise ConnectionRefused(
+                "mt5_terminal_already_connected",
+                "disconnect before choosing a different terminal",
+                "Press Disconnect, choose the terminal, then press Connect.",
+            )
+        if self.kind != "LIVE_TERMINAL":
+            raise ConnectionRefused(
+                "mt5_terminal_choice_unavailable",
+                "this source has no terminal to choose",
+                "Terminal selection applies to a real MetaTrader 5 session only.",
+            )
+        self.terminals()
+        try:
+            choice = resolve_choice(self._candidates, key)
+        except MT5TerminalChoiceRefused as exc:
+            raise ConnectionRefused(
+                exc.reason, exc.detail, CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT)
+            ) from exc
+        if choice is None:
+            raise ConnectionRefused(
+                "mt5_terminal_not_listed",
+                "no running terminal matches that selection",
+                "Reload the Setup page and choose from the terminals listed there.",
+            )
+        self._selection = choice
+        return choice.audit_view()
+
+    def clear_terminal_choice(self) -> None:
+        """Forget the selection; the configured path answers again.  Connects nothing."""
+
+        self._selection = None
+        self.observed_terminal = {}
+        self.observed_terminals = self.terminals()
+
+    def terminals(self) -> dict[str, Any]:
+        """Every running terminal, read-only, for the chooser.
+
+        The same list is handed to the live adapter as its adoption filter, so
+        the observation session, the adapter and any order route can only ever
+        attach to the terminal that appears here and was selected.
+        """
+
+        report = discovery_report(
+            configured_path=str(self.settings.terminal_path),
+            process_lister=self.process_lister,
+            title_lookup=self.title_lookup,
+        )
+        self.terminals_payload = {
+            "candidates": [item.audit_view() for item in report["candidates"]],
+            "ambiguous_paths": list(report["ambiguous_paths"]),
+            "errors": [item.audit_view() for item in report["errors"]],
+            "configured_path": report["configured_path"],
+            "selected_key": self.selected_terminal_key(),
+        }
+        self._candidates = tuple(report["candidates"])
+        return self.terminals_payload
+
+    def selected_terminal_key(self) -> str:
+        selection = self._selection
+        if selection is None:
+            return ""
+        return f"{selection.path_key}#{int(selection.pid or 0)}"
+
+    @property
+    def selected_terminal(self) -> dict[str, Any]:
+        selection = self._selection
+        return dict(selection.audit_view()) if selection is not None else {}
+
+    def selected_terminal_running(self) -> bool:
+        selection = self._selection
+        if selection is None:
+            return True
+        for candidate in self._candidates:
+            if normalise_terminal_path(candidate.executable_path) != selection.path_key:
+                continue
+            if candidate.ambiguous:
+                return False
+            return any(int(item.pid) == int(selection.pid) for item in candidate.processes)
+        return False
+
+    def selection_binding(self) -> dict[str, Any] | None:
+        """What the live adapter needs to adopt only the selected process.
+
+        ``None`` means the operator made no choice; the configured path answers,
+        exactly as before.  Otherwise the adapter is given the selected path and
+        must refuse a session whose terminal reports another folder.
+        """
+
+        selection = self._selection
+        if selection is None:
+            return None
+        return {
+            "executable_path": selection.executable_path,
+            "pid": int(selection.pid or 0),
+            "label": selection.label,
+        }
 
     @property
     def terminal(self) -> MT5Terminal | None:
@@ -271,10 +470,15 @@ class MT5ObservationSource:
                 "connected": status.terminal_connected,
                 "trade_allowed": status.trade_allowed,
                 "tradeapi_disabled": status.tradeapi_disabled,
+                #: Which running terminal this session is attached to: the
+                #: operator's choice, and the process id the terminal reports.
+                #: No account value is added here; the account stays below.
+                "selected": dict(self.observed_terminal),
+                "pid": status.terminal_pid,
+                "path": status.path,
             },
             "account": {
                 "login": "<redacted>",
-                "masked_login": ("***" + str(status.account_login)[-4:]) if status.account_login > 0 else "unknown",
                 "fingerprint": account_fingerprint(status.account_login),
                 "server": status.account_server,
                 "company": status.company,
@@ -609,6 +813,31 @@ class ObservationSession:
             #: whether a strategy's order is simulated or routed elsewhere.
             "trading_capability": "none",
             "market_data_available": self.market_data_source() is not None,
+        }
+
+    def terminal_view(self) -> dict[str, Any]:
+        """The terminal chooser and its state, read on demand.
+
+        Kept off :meth:`view` because it reads the process table, and a page that
+        renders on every request should be able to say so at the one place that
+        shows the choice.  Nothing here connects.
+        """
+
+        # A read of the process table, never a connection.  It runs on every call
+        # so a terminal the operator opens (or closes) after the page was loaded
+        # is reflected without a restart -- and so the list this session and the
+        # live adapter act on is the list as it is now.
+        payload: dict[str, Any] = {}
+        reader = getattr(self.source, "terminals", None)
+        if callable(reader) and getattr(self.source, "kind", "") == "LIVE_TERMINAL":
+            try:
+                payload = dict(reader() or {})
+            except Exception:
+                payload = {}
+        return {
+            "terminals": payload,
+            "selected": dict(getattr(self.source, "selected_terminal", {}) or {}),
+            "choice_bound": bool(getattr(self.source, "selection_binding", lambda: None)()),
         }
 
 
