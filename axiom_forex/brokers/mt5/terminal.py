@@ -329,6 +329,11 @@ class MT5TerminalStatus:
     error_code: int
     error_text: str
     module_version: str
+    #: The process that answered, as the terminal reports it, and the folder it
+    #: runs from.  Read only to confirm the session attached to the terminal the
+    #: operator selected; neither value is a secret and neither is an account.
+    terminal_pid: int = 0
+    path: str = ""
 
     def audit_view(self) -> dict[str, Any]:
         return {
@@ -364,6 +369,8 @@ class MT5TerminalStatus:
             "error_code": self.error_code,
             "error_text": self.error_text,
             "module_version": self.module_version,
+            "terminal_pid": self.terminal_pid,
+            "path": self.path,
             "source": "mt5_terminal_info",
         }
 
@@ -384,6 +391,8 @@ class MT5Terminal:
         self.module = module
         self.clock = clock
         self._connected = False
+        #: The executable path this session asked ``initialize`` for.
+        self.selected_path = ""
 
     # -- lifecycle ------------------------------------------------------
 
@@ -414,6 +423,10 @@ class MT5Terminal:
             code, text = self._last_error()
             raise MT5TerminalUnavailable("mt5_initialize_refused", f"{code}:{text}")
         self._connected = True
+        #: What ``initialize`` was asked for.  The terminal's own answer is
+        #: compared against it by the caller, so a session that silently attached
+        #: to another running process is refused rather than trusted.
+        self.selected_path = str(self.settings.terminal_path)
         status = self.status()
         if not status.terminal_connected:
             self.disconnect()
@@ -516,6 +529,8 @@ class MT5Terminal:
             error_code=code,
             error_text=text,
             module_version=str(getattr(self.module, "__version__", "") or ""),
+            terminal_pid=int(_field(terminal, "process_id", 0) or 0),
+            path=str(_field(terminal, "path", "") or ""),
         )
 
     # -- symbols --------------------------------------------------------

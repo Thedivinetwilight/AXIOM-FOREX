@@ -312,9 +312,18 @@ def _strip(ctx: Any) -> str:
     if terminal.simulated:
         terminal_text = "simulator preview" if terminal.connected else "simulator idle"
     elif terminal.connected:
-        terminal_text = f"MT5 · {terminal.mode}"
+        # Which running terminal the session is attached to, next to the mode.
+        # The account login is never printed; the account's own fingerprint is
+        # already shown where the account is discussed.
+        chosen = str(getattr(terminal, "selected_terminal", "") or "")
+        pid = str(getattr(terminal, "terminal_pid", "") or "")
+        suffix = f" · {chosen}" if chosen else ""
+        if pid and pid not in suffix:
+            suffix += f" · pid {pid}"
+        terminal_text = f"MT5 · {terminal.mode}{suffix}"
     else:
-        terminal_text = "not connected"
+        chosen = str(getattr(terminal, "selected_terminal", "") or "")
+        terminal_text = f"not connected · {chosen} selected" if chosen else "not connected"
     account = dict((ctx.extra or {}).get("account") or {})
     quotes = [dict(item) for item in (account.get("quotes") or ())]
     if quotes:

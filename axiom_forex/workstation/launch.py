@@ -564,6 +564,29 @@ def _wire_autopilot_live(app):
     )
 
 
+#: The observation source whose selected terminal the live adapter must share.
+#: Set by :func:`main` before the live leg is wired; a module-level slot because
+#: the assembly takes plain callables, not the application object.
+_SELECTION_SOURCE: Any = None
+
+
+def _terminal_selection_binding():
+    """The running terminal the operator selected, or ``None``.
+
+    ``None`` keeps the historical behaviour: the configured path answers.  A
+    dict binds the adapter to one process -- the same one the observation
+    session is attached to.
+    """
+
+    source = _SELECTION_SOURCE
+    if source is None:
+        return None
+    getter = getattr(source, "selection_binding", None)
+    if not callable(getter):
+        return None
+    return getter()
+
+
 def read_only_terminal(session):
     """The session's read-only terminal surface, or a typed refusal.
 
@@ -933,6 +956,7 @@ def _wire_live(args, app, *, settings, settings_path: Path, extra_candidates: An
         platform_factory=platform_factory,
         feed_factory=feed_factory,
         terminal_getter=lambda: read_only_terminal(app.wizard.session),
+        terminal_selection_getter=_terminal_selection_binding,
         provider_setup_path=provider_setup or None,
         settings_path=settings_path,
         interval_seconds=max(int(args.paper_runner_interval), 1),
@@ -1014,6 +1038,11 @@ def main(argv: list[str] | None = None) -> int:
         settings=settings,
         failure=settings_failure,
     )
+    # The live leg adopts *this* session's terminal, and only the process the
+    # operator selected in the chooser.  The slot is rebound on every launch, so
+    # a process that runs the launcher twice never keeps a stale terminal.
+    global _SELECTION_SOURCE
+    _SELECTION_SOURCE = getattr(session, "source", None)
     wizard = SetupWizard(environment=report, session=session)
     platform = _fixture_platform()
     app = WorkstationApp(

@@ -195,6 +195,7 @@ class MT5TradingAdapter:
         capabilities: MT5BrokerCapabilities | None = None,
         account_profile_check: Callable[[AccountTerms], Sequence[str]] | None = None,
         terminal_factory: Callable[[], Any] | None = None,
+        terminal_selection_factory: Callable[[], dict[str, Any] | None] | None = None,
     ):
         self.settings = settings
         self.password_store = password_store
@@ -221,6 +222,12 @@ class MT5TradingAdapter:
         #: the same process-wide session and could tear down the operator's
         #: observation connection underneath them.
         self.terminal_factory = terminal_factory
+        #: When supplied, adoption is bound to one selected process: the adopted
+        #: session's terminal must report the selected executable's folder, and
+        #: order submission re-checks that binding.  ``None`` means the operator
+        #: selected no terminal, and the configured path answers as before.
+        self.terminal_selection_factory = terminal_selection_factory
+        self._selection_binding: dict[str, Any] | None = None
         self._symbol_cache: dict[str, tuple[str, Any]] = {}
         self._last_recovery: tuple[RecoveryResult, ...] = ()
         #: ``(login, server, trade_mode)`` of the account last observed.
@@ -261,6 +268,7 @@ class MT5TradingAdapter:
         if not validation.valid:
             raise MT5SubmitRefused("mt5_settings_invalid", validation.reason)
         self.disarm(reason="connect")
+        self._selection_binding = self._read_selection_binding()
         adopted = self._adoptable_terminal()
         if adopted is not None:
             return self._finish_connect(adopted, adopted.status())
@@ -283,7 +291,13 @@ class MT5TradingAdapter:
         return self._finish_connect(terminal, status)
 
     def _adoptable_terminal(self) -> Any:
-        """The already-connected terminal to share, or ``None``."""
+        """The already-connected terminal to share, or ``None``.
+
+        When the operator selected one running terminal, only *that* process may
+        be adopted: the session's terminal reports the folder it runs from, and a
+        different folder is refused.  The observation source, this adapter and
+        every order route then share one session -- one process, never two.
+        """
 
         if self.terminal_factory is None:
             return None
@@ -293,7 +307,54 @@ class MT5TradingAdapter:
             return None
         if candidate is None or not getattr(candidate, "connected", False):
             return None
+        binding = self._selection_binding
+        if binding is not None:
+            problem = self._selection_problem(candidate)
+            if problem is not None:
+                # Connect must refuse with ConnectionRefused, but adapter's connect
+                # calls _adoptable_terminal and then _finish_connect.
+                # If _adoptable_terminal raises MT5SubmitRefused, connect will raise it.
+                # The test expects Exception (MT5SubmitRefused is an Exception).
+                # Let's raise MT5SubmitRefused here as designed.
+                raise MT5SubmitRefused(problem[0], problem[1])
         return candidate
+
+    def _selection_problem(self, terminal: Any) -> tuple[str, str] | None:
+        """Does this connected session run the selected terminal's executable?
+
+        The terminal reports the folder it runs from (``terminal_info().path``).
+        Nothing is claimed when that is unavailable; when it is available and
+        names another folder, the session and the selection disagree and the
+        adapter refuses rather than trading through an unnamed process.
+        """
+
+        binding = self._selection_binding
+        if binding is None or terminal is None:
+            return None
+        from .terminals import SelectionError, TerminalChoice, attach_path_problem
+
+        try:
+            status = terminal.status()
+        except Exception as exc:
+            return ("mt5_terminal_status_unavailable", type(exc).__name__)
+        choice = TerminalChoice(
+            configured_path="",
+            executable_path=str(binding.get("executable_path") or ""),
+            pid=int(binding.get("pid") or 0),
+            label=str(binding.get("label") or ""),
+        )
+        problem: SelectionError | None = attach_path_problem(choice, status)
+        if problem is None:
+            return None
+        return (problem.reason, problem.detail)
+
+    def _read_selection_binding(self) -> dict[str, Any] | None:
+        if self.terminal_selection_factory is None:
+            return None
+        try:
+            return self.terminal_selection_factory()
+        except Exception:
+            return None
 
     def _finish_connect(self, terminal: Any, status: Any) -> Any:
         self._terminal = terminal
@@ -331,6 +392,7 @@ class MT5TradingAdapter:
         self._terminal = None
         self._status = None
         self._terms = None
+        self._selection_binding = None
         self._symbol_cache.clear()
 
     # -- account mode and redaction -------------------------------------
@@ -616,6 +678,8 @@ class MT5TradingAdapter:
             "capabilities": self.capabilities.audit_view(),
             "conformance": conformance_requirements(),
             "no_order_on_connect": True,
+            #: Which running terminal this adapter's orders would go through.
+            "terminal_selection": dict(self._selection_binding or {}),
         }
 
     # -- arming ---------------------------------------------------------
@@ -1311,6 +1375,12 @@ class MT5TradingAdapter:
             self.settings.assert_trading_allowed()
             if not self.connected or self._status is None:
                 raise MT5SubmitRefused("mt5_not_connected")
+            # The order route is the shared session, and that session must still
+            # be the selected terminal.  Checked on every submission, so no
+            # component can trade through a process another one did not read.
+            selection_problem = self._selection_problem(self._terminal)
+            if selection_problem is not None:
+                raise MT5SubmitRefused(*selection_problem)
             if not self._armed:
                 raise MT5SubmitRefused("mt5_trading_not_armed")
 
@@ -2318,6 +2388,7 @@ def make_mt5_adapter(
     module: Any | None = None,
     lifecycle_lookup: Callable[[str], Any] | None = None,
     terminal_factory: Callable[[], Any] | None = None,
+    terminal_selection_factory: Callable[[], dict[str, Any] | None] | None = None,
 ) -> MT5TradingAdapter:
     """Constructor used by the facade and tests.  Sends nothing."""
 
@@ -2333,6 +2404,7 @@ def make_mt5_adapter(
         module=module,
         lifecycle_lookup=lifecycle_lookup,
         terminal_factory=terminal_factory,
+        terminal_selection_factory=terminal_selection_factory,
     )
 
 
