@@ -196,6 +196,7 @@ def build_live_workflow(
     platform_factory: Callable[[str], Any],
     feed_factory: Callable[[Any], Any],
     terminal_getter: Callable[[], Any],
+    terminal_selection_getter: Callable[[], dict[str, Any] | None] | None = None,
     provider_setup_path: str | Path | None,
     settings_path: str | Path | None = None,
     interval_seconds: int = 60,
@@ -247,6 +248,11 @@ def build_live_workflow(
         repository=repository,
         audit_log=audit_log,
         terminal_factory=terminal_getter,
+        # The operator's chosen running terminal, if one was chosen.  The
+        # adapter adopts only that process and re-checks the binding on every
+        # submission, so an order can never go through a terminal the
+        # observation session did not read.
+        terminal_selection_factory=terminal_selection_getter,
         lifecycle_lookup=armed_strategy.for_strategy,
     )
 

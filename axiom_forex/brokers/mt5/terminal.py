@@ -15,7 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Iterable, Mapping, Sequence
+from os import name as _os_name
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from app.data.models import ForexQuote
 from app.universe.specs import CurrencyPairSpec
@@ -329,6 +330,11 @@ class MT5TerminalStatus:
     error_code: int
     error_text: str
     module_version: str
+    #: The process that answered, as the terminal reports it, and the folder it
+    #: runs from.  Read only to confirm the session attached to the terminal the
+    #: operator selected; neither value is a secret and neither is an account.
+    terminal_pid: int = 0
+    path: str = ""
 
     def audit_view(self) -> dict[str, Any]:
         return {
@@ -364,6 +370,8 @@ class MT5TerminalStatus:
             "error_code": self.error_code,
             "error_text": self.error_text,
             "module_version": self.module_version,
+            "terminal_pid": self.terminal_pid,
+            "path": self.path,
             "source": "mt5_terminal_info",
         }
 
@@ -377,13 +385,19 @@ class MT5Terminal:
         *,
         module: Any,
         clock: Any | None = None,
+        process_lister: Callable[[], Iterable[Any]] | None = None,
     ):
         if module is None:
             raise MT5ModuleUnavailable("metatrader5_module_not_supplied")
         self.settings = settings
         self.module = module
         self.clock = clock
+        #: Injected by the observation source in tests and used by the Windows
+        #: guard before initialize(). ``None`` means the native Windows probe.
+        self.process_lister = process_lister
         self._connected = False
+        #: The executable path this session asked ``initialize`` for.
+        self.selected_path = ""
 
     # -- lifecycle ------------------------------------------------------
 
@@ -391,19 +405,60 @@ class MT5Terminal:
     def connected(self) -> bool:
         return self._connected
 
+    def _require_running_terminal(self) -> None:
+        """Prove that initialize() cannot start a missing terminal.
+
+        The official API may launch a terminal when asked to initialize an absent
+        path.  AXIOM's Windows integration is intentionally already-running-only,
+        so the central terminal wrapper repeats the observation source's check.
+        On non-Windows the production MT5 integration is unsupported; leaving the
+        native probe off there preserves fake-module unit tests unless they supply
+        an explicit process list.
+        """
+
+        if self.process_lister is None and _os_name != "nt":
+            return
+        from .terminals import discovery_report, normalise_terminal_path
+
+        report = discovery_report(
+            configured_path=self.settings.terminal_path,
+            process_lister=self.process_lister,
+        )
+        errors = tuple(report.get("errors") or ())
+        if errors:
+            first = errors[0]
+            raise MT5TerminalUnavailable(
+                str(getattr(first, "reason", "") or "mt5_terminal_probe_failed"),
+                str(getattr(first, "detail", "") or ""),
+            )
+        wanted = normalise_terminal_path(self.settings.terminal_path)
+        candidate = next(
+            (
+                item
+                for item in tuple(report.get("candidates") or ())
+                if normalise_terminal_path(getattr(item, "executable_path", "")) == wanted
+            ),
+            None,
+        )
+        if candidate is None or not getattr(candidate, "processes", ()):
+            raise MT5TerminalUnavailable("mt5_terminal_not_running")
+        if bool(getattr(candidate, "ambiguous", False)):
+            raise MT5TerminalUnavailable("mt5_terminal_ambiguous")
+        if not bool(getattr(candidate, "selectable", False)):
+            raise MT5TerminalUnavailable("mt5_terminal_path_unavailable")
+
     def connect(self, *, password: str | None = None) -> MT5TerminalStatus:
-        """Open the terminal session.  Sends no order of any kind."""
+        """Open the already-running terminal session.  Sends no order of any kind."""
 
         result = self.settings.validate()
         if not result.valid:
             raise MT5TerminalUnavailable("mt5_settings_invalid", result.reason)
-        kwargs: dict[str, Any] = {"timeout": int(self.settings.timeout_ms)}
         if password:
-            # Only passed when the terminal is not already logged in; the value
-            # is used in this call and never retained.
-            kwargs["login"] = int(self.settings.account_login)
-            kwargs["password"] = password
-            kwargs["server"] = self.settings.server
+            # This integration deliberately has no sign-in path.  The terminal
+            # must be opened and signed in by the operator before AXIOM connects.
+            raise MT5TerminalUnavailable("mt5_existing_session_required")
+        self._require_running_terminal()
+        kwargs: dict[str, Any] = {"timeout": int(self.settings.timeout_ms)}
         try:
             initialized = self.module.initialize(self.settings.terminal_path, **kwargs)
         except Exception as exc:
@@ -414,6 +469,10 @@ class MT5Terminal:
             code, text = self._last_error()
             raise MT5TerminalUnavailable("mt5_initialize_refused", f"{code}:{text}")
         self._connected = True
+        #: What ``initialize`` was asked for.  The terminal's own answer is
+        #: compared against it by the caller, so a session that silently attached
+        #: to another running process is refused rather than trusted.
+        self.selected_path = str(self.settings.terminal_path)
         status = self.status()
         if not status.terminal_connected:
             self.disconnect()
@@ -516,6 +575,8 @@ class MT5Terminal:
             error_code=code,
             error_text=text,
             module_version=str(getattr(self.module, "__version__", "") or ""),
+            terminal_pid=int(_field(terminal, "process_id", 0) or 0),
+            path=str(_field(terminal, "path", "") or ""),
         )
 
     # -- symbols --------------------------------------------------------

@@ -626,17 +626,28 @@ def test_an_account_mismatch_is_visible_on_the_pages_and_never_hidden(tmp_path):
     from axiom_forex.workstation.session import MT5ObservationSource
     from tests.fake_mt5 import FakeMT5
 
-    fake = FakeMT5(account_login=55500123, account_server="SAMPLE-Broker-Demo")
     configured = MT5Settings(
         terminal_path="C:/Program Files/MetaTrader 5/terminal64.exe",
         server="SAMPLE-Broker-Demo",
         account_login=99999999,
         mode=MT5ExecutionMode.TRADING_ENABLED,
     )
+    fake = FakeMT5(
+        account_login=55500123,
+        account_server="SAMPLE-Broker-Demo",
+        terminal_path=configured.terminal_path,
+        terminal_pid=101,
+    )
     app = WorkstationApp(
         wizard=SetupWizard(
             environment=windows_report(configured),
-            session=ObservationSession(MT5ObservationSource(settings=configured, module=fake)),
+            session=ObservationSession(
+                MT5ObservationSource(
+                    settings=configured,
+                    module=fake,
+                    process_lister=lambda: [(101, configured.terminal_path)],
+                )
+            ),
         ),
         platform=None,
         settings=configured,

@@ -290,7 +290,6 @@ def test_the_observation_session_hands_paper_mode_a_data_only_quote_surface():
     from axiom_forex.workstation.session import MT5ObservationSource
     from tests.fake_mt5 import FakeMT5
 
-    fake = FakeMT5()
     settings = MT5Settings(
         terminal_path="terminal64.exe",
         server="Broker-Demo",
@@ -298,7 +297,12 @@ def test_the_observation_session_hands_paper_mode_a_data_only_quote_surface():
         mode=MT5ExecutionMode.TRADING_ENABLED,
         symbol_suffix=".pro",
     )
-    source = MT5ObservationSource(settings=settings, module=fake)
+    fake = FakeMT5(terminal_path=settings.terminal_path, terminal_pid=101)
+    source = MT5ObservationSource(
+        settings=settings,
+        module=fake,
+        process_lister=lambda: [(101, settings.terminal_path)],
+    )
     source.connect()
 
     data = source.market_data(make_quote_freshness())

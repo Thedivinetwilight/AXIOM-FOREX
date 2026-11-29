@@ -358,23 +358,11 @@ def test_connect_reuses_an_existing_session_without_the_vault():
         instance.repository.close()
 
 
-def test_connect_uses_the_vault_only_when_the_session_is_not_logged_in():
+def test_connect_never_uses_the_vault_to_log_in_a_terminal():
+    """Even an old false setting cannot make AXIOM sign in on the operator's behalf."""
+
     fake = FakeMT5()
-    original = fake.initialize
-    calls: list[dict] = []
-
-    def initialize(path, **kwargs):
-        calls.append(kwargs)
-        if "password" not in kwargs:
-            fake.account_login = 0  # not logged in yet
-        else:
-            fake.account_login = 55500123
-        return original(path, **kwargs)
-
-    fake.initialize = initialize  # type: ignore[assignment]
     vault = FakeVault()
-    # Explicitly opting out of "use the existing terminal session" is the only
-    # case in which AXIOM may log in itself, and then only from the OS vault.
     settings = mt5_settings(use_existing_session=False)
     store = MT5PasswordStore(settings=settings, vault=vault)
     store.save(PASSWORD)
@@ -390,12 +378,11 @@ def test_connect_uses_the_vault_only_when_the_session_is_not_logged_in():
         clock=lambda: AT,
     )
     try:
-        adapter.connect()
-        assert calls[-1]["password"] == PASSWORD
-        assert calls[-1]["login"] == 55500123
-        assert calls[-1]["server"] == "Broker-Demo"
-        # The password is not retained by the adapter and never audited.
-        assert PASSWORD not in json.dumps(adapter.status(), default=str)
+        with pytest.raises(MT5SubmitRefused) as exc:
+            adapter.connect()
+        assert exc.value.reason == "mt5_existing_session_required"
+        assert fake.initialize_calls == []
+        assert fake.login_calls == []
         assert PASSWORD not in json.dumps(audit.events, default=str)
     finally:
         adapter.disconnect(reason="test")

@@ -564,6 +564,24 @@ def _wire_autopilot_live(app):
     )
 
 
+def _terminal_selection_binding(source: Any) -> dict[str, Any] | None:
+    """The running terminal selected by one observation source, or ``None``.
+
+    The live assembly takes a plain callable, but its selection must still come
+    from the same source that owns the read-only terminal.  Passing the source
+    explicitly avoids retaining a selection from an earlier workstation launch.
+    """
+
+    getter = getattr(source, "selection_binding", None)
+    if not callable(getter):
+        return None
+    try:
+        binding = getter()
+    except Exception:
+        return None
+    return dict(binding) if isinstance(binding, dict) else None
+
+
 def read_only_terminal(session):
     """The session's read-only terminal surface, or a typed refusal.
 
@@ -933,6 +951,9 @@ def _wire_live(args, app, *, settings, settings_path: Path, extra_candidates: An
         platform_factory=platform_factory,
         feed_factory=feed_factory,
         terminal_getter=lambda: read_only_terminal(app.wizard.session),
+        terminal_selection_getter=lambda: _terminal_selection_binding(
+            getattr(app.wizard.session, "source", None)
+        ),
         provider_setup_path=provider_setup or None,
         settings_path=settings_path,
         interval_seconds=max(int(args.paper_runner_interval), 1),

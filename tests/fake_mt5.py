@@ -85,6 +85,12 @@ class FakeMT5:
         positions: Sequence[Mapping[str, Any]] | None = None,
         history_orders: Sequence[Mapping[str, Any]] | None = None,
         history_deals: Sequence[Mapping[str, Any]] | None = None,
+        #: The process this terminal models, as the official ``terminal_info``
+        #: reports it: the folder it runs from and its own process id.  Tests
+        #: that choose among several running terminals set these so a session's
+        #: answer can be compared with the choice.
+        terminal_path: str = "C:/Terminal/terminal64.exe",
+        terminal_pid: int = 4200,
     ):
         self.account_login = account_login
         self.account_server = account_server
@@ -112,6 +118,8 @@ class FakeMT5:
         self.positions = [dict(item) for item in (positions or [])]
         self.history_orders = [dict(item) for item in (history_orders or [])]
         self.history_deals = [dict(item) for item in (history_deals or [])]
+        self.terminal_path = str(terminal_path)
+        self.terminal_pid = int(terminal_pid)
 
         # -- scripted behaviour -----------------------------------------
         self.initialize_result = True
@@ -153,6 +161,10 @@ class FakeMT5:
             "comment": "ok",
             "margin": 100.0,
         }
+        #: Every request passed to ``order_check``.  This lets selection tests
+        #: prove an unsafe process binding is refused before either broker order
+        #: boundary is reached.
+        self.check_requests: list[dict[str, Any]] = []
         self.history_available = True
         self.last_error_value = (0, "ok")
         self.fail_symbols_get = False
@@ -203,7 +215,8 @@ class FakeMT5:
             build=4800,
             company="Broker Ltd",
             name="MetaTrader 5",
-            path="C:/Terminal/terminal64.exe",
+            path=self.terminal_path,
+            process_id=self.terminal_pid,
         )
 
     def account_info(self):
@@ -304,6 +317,7 @@ class FakeMT5:
         return (float(price_close) - float(price_open)) * float(volume) * contract * direction
 
     def order_check(self, request: Mapping[str, Any]):
+        self.check_requests.append(dict(request))
         if self.check_result is None:
             self.last_error_value = (4756, "check failed")
             return None
