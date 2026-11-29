@@ -23,6 +23,7 @@ from ..components import (
     section,
     table,
 )
+from ..format import attr as hattr
 
 STEP_TONES = {
     "complete": ("Complete", "ok"),
@@ -52,6 +53,104 @@ def _step_actions(step: Mapping[str, Any], ctx: Any) -> str:
     return ""
 
 
+def _terminal_chooser(ctx: Any) -> str:
+    """The in-place chooser for the running terminal, or ``""`` when there is none.
+
+    One control, inside step 3: a select of the terminals the machine is running
+    plus a button that records the choice.  It is a plain POST like every other
+    control on the page, it connects nothing, and it is offered only while no
+    session is open -- the session, the live adapter and any order route share
+    one terminal, so the choice is made before Connect and never swapped under a
+    running session.
+    """
+
+    if bool(getattr(ctx.terminal, "simulated", False)):
+        return ""
+    panel = dict((ctx.extra or {}).get("terminal_choice") or {})
+    candidates = tuple(panel.get("candidates") or ())
+    errors = tuple(panel.get("errors") or ())
+    notes = "".join(
+        notice(
+            "The running terminals could not be read",
+            escape(str(item.get("detail") or item.get("reason") or "")),
+            tone="warn",
+        )
+        for item in errors
+    )
+    if not candidates:
+        return notes
+    nonce = ctx.action_nonce
+    selected_key = str(panel.get("selected_key") or "")
+    connected = bool(getattr(ctx.terminal, "connected", False))
+    options = []
+    has_selectable = False
+    for item in candidates:
+        key = str(item.get("key") or "")
+        label = str(item.get("label") or item.get("folder") or "terminal")
+        folder = str(item.get("folder") or "")
+        state = str(item.get("state") or "")
+        selectable = bool(item.get("selectable"))
+        has_selectable = has_selectable or selectable
+        suffix = ""
+        if bool(item.get("ambiguous")):
+            suffix = " — more than one process shares this path; not selectable"
+        elif state == "path_unavailable" or not bool(item.get("path_known", True)):
+            suffix = " — executable path unavailable; not selectable"
+        elif state == "not_running":
+            suffix = " — configured, not running"
+        elif state == "configured":
+            suffix = " — configured"
+        text = label + (f" ({folder})" if folder and folder not in label else "") + suffix
+        chosen = " selected" if key == selected_key else ""
+        disabled = "" if selectable else " disabled"
+        options.append(
+            f"<option value='{hattr(key)}'{chosen}{disabled}>{escape(text)}</option>"
+        )
+    selected_label = next(
+        (str(item.get("label") or "") for item in candidates if str(item.get("key")) == selected_key),
+        "",
+    )
+    state_line = (
+        f"Selected: {escape(selected_label)}. Every component uses this terminal."
+        if selected_label
+        else (
+            "No terminal chosen yet. Connect uses the configured path only when "
+            "exactly one already-running terminal matches it."
+        )
+    )
+    lead = (
+        "<p class='small muted' style='margin:0 0 6px'>AXIOM attaches only to the "
+        "terminal chosen here. Nothing is started, closed, or signed in.</p>"
+    )
+    if connected:
+        return (
+            f"{lead}<p class='small muted' style='margin:0'>{state_line} The chooser "
+            "is disabled while a session is open: press Disconnect to choose a "
+            "different running terminal.</p>" + notes
+        )
+    if not has_selectable:
+        return (
+            f"{lead}<p class='small muted' style='margin:0'>{state_line} Open the "
+            "intended terminal yourself, then refresh this page.</p>" + notes
+        )
+    controls = action_form(
+        "select-terminal",
+        nonce,
+        "Use this terminal",
+        small=True,
+        fields=(
+            "<label class='small' for='terminal-key'>Running MetaTrader 5 terminal</label>"
+            f"<select id='terminal-key' name='terminal_key'>{''.join(options)}</select>"
+        ),
+    )
+    if selected_key:
+        controls += action_form("clear-terminal", nonce, "Use the configured path", small=True)
+    return (
+        f"{lead}<div class='form-row'>{controls}</div>"
+        f"<p class='small muted' style='margin:6px 0 0'>{state_line}</p>" + notes
+    )
+
+
 def _step(step: Mapping[str, Any], ctx: Any, index: int) -> str:
     status = str(step.get("status") or "pending")
     label, tone = STEP_TONES.get(status, (status, "muted"))
@@ -77,13 +176,14 @@ def _step(step: Mapping[str, Any], ctx: Any, index: int) -> str:
         else ""
     )
     actions = _step_actions(step, ctx)
+    extra = _terminal_chooser(ctx) if str(step.get("id")) == "connect" else ""
     return (
         f"<li class='step step--{escape(status)}'>"
         f"<span class='step-num' aria-hidden='true'>{int(step.get('number') or index + 1)}</span>"
         "<div class='step-body'>"
         f"<div class='step-title'><h3>{escape(str(step.get('title') or ''))}</h3>"
         f"{chip(label, tone)}</div>"
-        f"<p>{escape(str(step.get('summary') or ''))}</p>{detail}{item_table}"
+        f"<p>{escape(str(step.get('summary') or ''))}</p>{detail}{extra}{item_table}"
         + (f"<div class='actions'>{actions}</div>" if actions else "")
         + "</div></li>"
     )

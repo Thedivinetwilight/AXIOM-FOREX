@@ -150,6 +150,42 @@ CONNECT_FAILURE_HELP: dict[str, tuple[str, str]] = {
         "Press Connect in MetaTrader 5, wait for the connection indicator to turn "
         "green, then press Connect here again.",
     ),
+    "mt5_terminal_not_running": (
+        "The configured or selected MetaTrader 5 terminal is not running.",
+        "Open the intended terminal yourself, sign in there if needed, then return "
+        "to Setup and press Connect. AXIOM never starts a terminal for you.",
+    ),
+    "mt5_terminal_ambiguous": (
+        "More than one running MetaTrader 5 process shares one executable path.",
+        "The official API cannot target one of those processes by PID. Close every "
+        "copy but the intended one, refresh Setup, and press Connect again; AXIOM "
+        "will not guess which process an order would reach.",
+    ),
+    "mt5_terminal_path_unavailable": (
+        "Windows reported a terminal process but did not permit reading its executable path.",
+        "Use an account with permission to inspect the process or choose a terminal "
+        "whose executable path Windows can report. AXIOM will not target a bare image name.",
+    ),
+    "mt5_terminal_probe_failed": (
+        "AXIOM could not read the local list of running MetaTrader 5 processes.",
+        "Resolve the Windows permission issue, then refresh Setup and press Connect "
+        "again. No terminal is opened while the target cannot be proven.",
+    ),
+    "mt5_terminal_path_mismatch": (
+        "The API session attached to a terminal other than the one selected.",
+        "Disconnect, refresh the running-terminal list, and choose the intended "
+        "terminal again. AXIOM refuses before any order can be sent.",
+    ),
+    "mt5_terminal_pid_mismatch": (
+        "The API session reported a different terminal process from the one selected.",
+        "Disconnect and select the intended running terminal again. AXIOM will not "
+        "route an order when the observed process and selection disagree.",
+    ),
+    "mt5_existing_session_required": (
+        "AXIOM only adopts a MetaTrader 5 terminal the operator already opened and signed in to.",
+        "Set use_existing_session to true, open and sign in to the intended terminal "
+        "yourself, then press Connect. AXIOM never reads a password or signs in for you.",
+    ),
     "mt5_initialize_refused": (
         "MetaTrader 5 refused to start a session for this terminal path.",
         "Open MetaTrader 5 yourself, sign in, and leave it running; then press "

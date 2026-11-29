@@ -198,6 +198,12 @@ class TerminalView:
     #: ``TERMINAL_TICKS`` when a live terminal is connected (paper mode would be
     #: priced from real ticks), ``SAMPLE`` for the simulator, ``NONE`` otherwise.
     market_data: str = "NONE"
+    #: The running terminal this session is attached to, when the operator chose
+    #: one: its label and folder, never an account identifier.
+    selected_terminal: str = ""
+    #: The process id the terminal reported, so two sessions on one machine can
+    #: be told apart without revealing anything about the account.
+    terminal_pid: str = ""
 
     @property
     def data_class(self) -> str:
@@ -209,6 +215,19 @@ def read_terminal_view(session: Any) -> TerminalView:
     snapshot = view.get("snapshot", {}) or {}
     account = snapshot.get("account", {}) or {}
     terminal = snapshot.get("terminal", {}) or {}
+    selected = terminal.get("selected") or {}
+    if not selected:
+        # A disconnected session keeps the operator's choice; the connected
+        # snapshot is what carries the process id, so the label comes from the
+        # source itself.
+        source_object = getattr(session, "source", None)
+        selected = getattr(source_object, "selected_terminal", {}) if source_object else {}
+    selected_label = ""
+    if isinstance(selected, Mapping) and selected:
+        selected_label = str(selected.get("label") or "")
+        origin = str(selected.get("source") or "")
+        if origin == "configured":
+            selected_label = f"{selected_label} (configured)" if selected_label else ""
     return TerminalView(
         state=str(view.get("state", "DISCONNECTED")),
         connected=bool(view.get("connected")),
@@ -228,6 +247,8 @@ def read_terminal_view(session: Any) -> TerminalView:
         error=view.get("error"),
         connected_at=view.get("connected_at"),
         market_data=str(view.get("market_data", "NONE") or "NONE"),
+        selected_terminal=selected_label,
+        terminal_pid=str(terminal.get("pid") or "") if terminal else "",
     )
 
 

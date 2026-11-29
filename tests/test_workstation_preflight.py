@@ -253,9 +253,18 @@ def test_a_different_account_signing_in_is_surfaced_not_accepted():
     that refusal into a named blocker with the fix -- rather than losing it.
     """
 
-    fake = FakeMT5(account_login=55500123, account_server="SAMPLE-Broker-Demo")
     misconfigured = settings(account_login=99999999, server="SAMPLE-Broker-Demo")
-    source = MT5ObservationSource(settings=misconfigured, module=fake)
+    fake = FakeMT5(
+        account_login=55500123,
+        account_server="SAMPLE-Broker-Demo",
+        terminal_path=misconfigured.terminal_path,
+        terminal_pid=101,
+    )
+    source = MT5ObservationSource(
+        settings=misconfigured,
+        module=fake,
+        process_lister=lambda: [(101, misconfigured.terminal_path)],
+    )
     session = ObservationSession(source)
     view = session.connect()
 

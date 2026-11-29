@@ -638,6 +638,10 @@ def test_the_post_allowlist_is_exactly_the_setup_mode_and_live_actions():
     assert POST_ACTIONS == {
         "connect",
         "disconnect",
+        # Which already-running terminal Connect attaches to: records a choice,
+        # connects nothing, and is refused while a session is open.
+        "select-terminal",
+        "clear-terminal",
         "acknowledge-sign-in",
         "confirm",
         "unconfirm",

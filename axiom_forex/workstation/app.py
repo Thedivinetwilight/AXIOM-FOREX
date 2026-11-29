@@ -136,6 +136,11 @@ POST_ACTIONS: frozenset[str] = frozenset(
     {
         "connect",
         "disconnect",
+        # Choosing which already-running MT5 terminal to attach to. It records the
+        # choice and connects nothing; Connect is still the only thing that opens
+        # a session, and the choice is refused while one is open.
+        "select-terminal",
+        "clear-terminal",
         "acknowledge-sign-in",
         "confirm",
         "unconfirm",
@@ -847,6 +852,32 @@ class WorkstationApp:
         now = self.clock() if callable(self.clock) else None
         return read_paper_account(self, now=now)
 
+    def terminal_choice_view(self) -> dict[str, Any]:
+        """Every running MT5 terminal, for the chooser. A read; connects nothing.
+
+        An empty panel means this session cannot offer a choice (the simulator,
+        or a locked session with no settings): the page then simply omits the
+        control instead of describing a choice nobody can make.
+        """
+
+        session = self.wizard.session
+        reader = getattr(session, "terminal_view", None)
+        kind = str(getattr(getattr(session, "source", None), "kind", "") or "")
+        if not callable(reader) or kind != "LIVE_TERMINAL":
+            return {}
+        try:
+            view = dict(reader() or {})
+        except Exception as exc:
+            return {"errors": [{"reason": "terminal_probe_failed", "detail": type(exc).__name__}]}
+        terminals = dict(view.get("terminals") or {})
+        candidates = tuple(terminals.get("candidates") or ())
+        if not candidates and not terminals.get("errors"):
+            return {}
+        view["candidates"] = candidates
+        view["selected_key"] = str(terminals.get("selected_key") or "")
+        view["errors"] = tuple(terminals.get("errors") or ())
+        return view
+
     def _context(
         self,
         page: str,
@@ -892,6 +923,11 @@ class WorkstationApp:
                 "data": data,
                 "provider_setup": (
                     self.provider_setup_view() if page == "provider-setup" else {}
+                ),
+                # The running-terminal chooser, read (never connected) only by the
+                # page that offers it.
+                "terminal_choice": (
+                    self.terminal_choice_view() if page == "setup" else {}
                 ),
                 # The mode page shows the broker positions that stay open when LIVE
                 # is switched off, so it reads the same read-only view.
@@ -1506,6 +1542,56 @@ class WorkstationApp:
             self._record_feedback(action, result)
             return result
 
+    def _terminal_choice_action(
+        self, action: str, form: Mapping[str, list[str]]
+    ) -> tuple[int, str, str]:
+        """Record the operator's running terminal. Connects nothing, sends nothing.
+
+        Refused while a session is open and on an ambiguous path, so a choice can
+        never move a live session -- or an order route -- to another process.
+        """
+
+        source = getattr(self.wizard.session, "source", None)
+        chooser = getattr(source, "select_terminal", None)
+        if not callable(chooser):
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "This session has no terminal to choose; the offline simulator is "
+                "running. Terminal selection applies to a real MetaTrader 5 session.",
+            )
+        if action == "clear-terminal":
+            try:
+                source.clear_terminal_choice()
+            except Exception as exc:
+                reason = str(getattr(exc, "reason", "") or type(exc).__name__)
+                hint = str(getattr(exc, "hint", "") or "")
+                self._log(f"terminal choice not cleared: {reason}")
+                return HTTPStatus.CONFLICT, "/setup", f"Choice not cleared: {reason}. {hint}".strip()
+            self._log("terminal choice cleared; the configured path answers again")
+            return (
+                HTTPStatus.SEE_OTHER,
+                "/setup",
+                "Choice cleared. Connect uses the terminal path named in "
+                "mt5_settings.local.json.",
+            )
+        key = str((form.get("terminal_key") or [""])[0])
+        try:
+            chosen = chooser(key)
+        except Exception as exc:
+            reason = str(getattr(exc, "reason", "") or type(exc).__name__)
+            hint = str(getattr(exc, "hint", "") or "")
+            self._log(f"terminal choice refused: {reason}")
+            return HTTPStatus.CONFLICT, "/setup", f"Terminal not selected: {reason}. {hint}".strip()
+        label = str(chosen.get("label") or chosen.get("executable_path") or "")
+        self._log("terminal selected for the next Connect")
+        return (
+            HTTPStatus.SEE_OTHER,
+            "/setup",
+            f"Terminal selected: {label}. Press Connect to attach to it; nothing "
+            "was started, closed, or signed in.",
+        )
+
     def _record_feedback(
         self, action: str, result: tuple[int, str, str]
     ) -> None:
@@ -1559,6 +1645,8 @@ class WorkstationApp:
             return self._strategies_action(action, form)
         if action.startswith("research-") or action == "quick-setup-save":
             return self._research_action(action, form)
+        if action in {"select-terminal", "clear-terminal"}:
+            return self._terminal_choice_action(action, form)
         if action == "connect":
             session = wizard.session
             simulated = wizard.simulated

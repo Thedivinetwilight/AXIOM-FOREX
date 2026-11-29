@@ -433,8 +433,18 @@ def test_the_status_snapshot_cap_does_not_gate_the_catalogue():
 def live_app_from_mt5(specs: dict[str, dict]):
     """An app whose read-only source *is* the MT5 adapter, over the fake module."""
 
-    fake = FakeMT5(symbols=specs, default_symbol=False)
-    source = MT5ObservationSource(settings=mt5_settings(), module=fake)
+    settings = mt5_settings()
+    fake = FakeMT5(
+        symbols=specs,
+        default_symbol=False,
+        terminal_path=settings.terminal_path,
+        terminal_pid=101,
+    )
+    source = MT5ObservationSource(
+        settings=settings,
+        module=fake,
+        process_lister=lambda: [(101, settings.terminal_path)],
+    )
     app = app_for(live_wizard(session=ObservationSession(source)))
     app.act("connect", {"nonce": [app.nonce]})
     return app, fake
@@ -809,7 +819,17 @@ def test_the_status_snapshot_reports_the_true_symbol_count():
     from axiom_forex.workstation.session import MAX_SYMBOLS
 
     specs = {f"AA{index:04d}": full_cfd(f"AA{index:04d}") for index in range(300)}
-    source = MT5ObservationSource(settings=mt5_settings(), module=FakeMT5(symbols=specs, default_symbol=False))
+    settings = mt5_settings()
+    source = MT5ObservationSource(
+        settings=settings,
+        module=FakeMT5(
+            symbols=specs,
+            default_symbol=False,
+            terminal_path=settings.terminal_path,
+            terminal_pid=101,
+        ),
+        process_lister=lambda: [(101, settings.terminal_path)],
+    )
     session = ObservationSession(source)
     session.connect()
 

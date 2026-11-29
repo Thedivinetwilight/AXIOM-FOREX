@@ -142,10 +142,10 @@ class MT5Settings:
     #: Symbol suffix the broker appends ("EURUSD.pro" -> ".pro").  Discovered
     #: from the terminal when empty; never guessed when trading.
     symbol_suffix: str = ""
-    #: Connect to the terminal session the operator has already logged into.
-    #: When true (default) ``initialize`` is called with the path only: no
-    #: login, no password, and no vault read.  A terminal that is not logged in
-    #: is reported as such instead of being logged in automatically.
+    #: Require the terminal session the operator has already logged into.
+    #: AXIOM never supplies a login or password to MetaTrader 5. ``True`` is the
+    #: only execution-safe value; ``False`` is still parsed for backward
+    #: compatibility, but the adapter refuses it rather than attempting sign-in.
     use_existing_session: bool = True
     #: Optional declaration of the account this deployment is validated for.
     #: ``None`` means "use whichever account the terminal has selected" -- the
