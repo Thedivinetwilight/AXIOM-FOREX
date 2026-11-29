@@ -30,17 +30,21 @@ The surface is deliberately tiny:
     Changing modes is not a trade, and nothing a preflight reports can take the
     switch away; those checks refuse orders, with their reasons, further down.
 
-Anything else is a 405/404. There is no JSON API, no generic order endpoint, no
-account switch, and no background timer.  The LIVE arming actions exist only on
-the /live route and are guarded by the live workflow and the exact typed-intent
-bridge; they are not reachable from any paper page.  A request renders the
-current state and then the process waits. Nothing polls, nothing reconnects, and
-nothing changes the mode or the account except an explicit click on the page
-that offers it.
+Anything else is a 405/404. There is no JSON API, no generic order endpoint,
+and no background timer. The one `switch-configured-account` form lives beside
+the selected-terminal control in Setup: it takes only a fixed confirmation
+phrase, never account fields or a password, and can use only the account already
+declared in local settings. It refuses active workers, broker exposure, recovery
+uncertainty, and selected-process ambiguity; its outcome is accepted only after
+selected-terminal account readback. The LIVE arming actions exist only on the
+/live route and are guarded by the live workflow and the exact typed-intent
+bridge; they are not reachable from any paper page. A request renders the
+current state and then the process waits. Nothing polls or reconnects.
 
 Credentials never enter this process: the server has no field for a password,
-refuses form posts that carry one, and the terminal session it observes was
-authenticated by the user inside MetaTrader 5.
+refuses form posts that carry one, and the dedicated guarded switch reads a
+configured target credential only from the operating-system vault after its
+no-order checks pass. It never returns, logs, or displays that value.
 """
 
 from __future__ import annotations
@@ -65,6 +69,7 @@ from .mode import (
     default_mode_view,
 )
 from axiom_forex.paper_runner.accounting import write_capital
+from axiom_forex.paper_runner.live_workflow import ACCOUNT_SWITCH_CONFIRMATION_PHRASE
 
 from .paper_account import paper_root, read_paper_account
 from .preflight import LivePreflight, StrategyBinding, facts_from
@@ -127,11 +132,12 @@ GET_ROUTES: dict[str, tuple[str, str]] = {
 #:     stopping ends it and disarms.  None of them connects, signs in, changes
 #:     the mode, or picks a strategy, symbol, size, or limit.
 #:
-#: Anything that could trade, arm, switch accounts, or change broker settings is
-#: absent by construction, not by a permission check: there is no handler for it,
-#: and ``test_workstation_ui`` pins this set exactly.  Note what the mode actions
-#: do *not* do: they never connect, never arm, never submit, and never touch the
-#: account.  Switching modes cannot place an order.
+#: A generic account-switch surface remains absent by construction. The one
+#: exception is ``switch-configured-account`` below: it has no account or
+#: credential fields, targets only the configured account through the selected
+#: terminal, and is pinned by dedicated fake-MT5 safety coverage. Note what the
+#: mode actions do *not* do: they never connect, never arm, never submit, and
+#: never touch the account. Switching modes cannot place an order.
 POST_ACTIONS: frozenset[str] = frozenset(
     {
         "connect",
@@ -141,6 +147,10 @@ POST_ACTIONS: frozenset[str] = frozenset(
         # a session, and the choice is refused while one is open.
         "select-terminal",
         "clear-terminal",
+        # The only explicit account-switch route. It accepts no account fields
+        # or credentials; its target is the configured account and it is bound
+        # to the selected existing terminal.
+        "switch-configured-account",
         "acknowledge-sign-in",
         "confirm",
         "unconfirm",
@@ -876,6 +886,9 @@ class WorkstationApp:
         view["candidates"] = candidates
         view["selected_key"] = str(terminals.get("selected_key") or "")
         view["errors"] = tuple(terminals.get("errors") or ())
+        # This is a fixed confirmation phrase, not an account identifier or a
+        # credential. The switch endpoint has no target-account form fields.
+        view["switch_confirmation_phrase"] = ACCOUNT_SWITCH_CONFIRMATION_PHRASE
         return view
 
     def _context(
@@ -1592,6 +1605,138 @@ class WorkstationApp:
             "was started, closed, or signed in.",
         )
 
+    def _switch_configured_account_action(
+        self, form: Mapping[str, list[str]]
+    ) -> tuple[int, str, str]:
+        """Run the narrow no-credential account-switch action from Setup.
+
+        The target cannot be named by the form: it is the configured local
+        account. All runner checks are deliberately fail-closed; an unreadable
+        status is never interpreted as an idle worker while a terminal identity
+        could change underneath it.
+        """
+
+        allowed = {"nonce", "switch_confirmation"}
+        if set(form) - allowed or any(
+            not isinstance(values, (list, tuple)) or len(values) != 1
+            for values in form.values()
+        ):
+            return (
+                HTTPStatus.BAD_REQUEST,
+                "/setup",
+                "The account-switch form is invalid. No login was attempted.",
+            )
+        confirmation = str((form.get("switch_confirmation") or [""])[0]).strip()
+        if confirmation != ACCOUNT_SWITCH_CONFIRMATION_PHRASE:
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                f'Type "{ACCOUNT_SWITCH_CONFIRMATION_PHRASE}" exactly. No login was attempted.',
+            )
+        live = self.live
+        if live is None or self.wizard.simulated:
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "The selected-terminal account switch is unavailable in the simulator or without the shared live adapter.",
+            )
+        # The app lock serializes browser actions. Each owner-thread runner still
+        # has to report an idle/readable state before the adapter lock can start a
+        # switch; none is stopped, closed, or otherwise changed by this check.
+        try:
+            if self.runner is not None:
+                view = dict(self.runner.view() or {})
+                if view.get("available") is False or view.get("running"):
+                    return (
+                        HTTPStatus.CONFLICT,
+                        "/setup",
+                        "Stop the paper runner and wait for a readable idle status before switching accounts.",
+                    )
+            if self.autopilot is not None:
+                view = dict(self.autopilot.status() or {})
+                if view.get("running") or str(view.get("state") or "") in {
+                    "RUNNING", "PREPARING", "STARTING", "PAUSED"
+                }:
+                    return (
+                        HTTPStatus.CONFLICT,
+                        "/setup",
+                        "Stop the paper autopilot before switching accounts.",
+                    )
+            if self.catalog is not None:
+                view = dict(self.catalog.paper_view() or {})
+                if view.get("running"):
+                    return (
+                        HTTPStatus.CONFLICT,
+                        "/setup",
+                        "Stop the catalog paper session before switching accounts.",
+                    )
+            if self.scalper_paper is not None:
+                view = dict(self.scalper_paper.status() or {})
+                if (
+                    str(view.get("state") or "") in {"RUNNING", "STARTING", "PAUSED"}
+                    or view.get("recovery")
+                ):
+                    return (
+                        HTTPStatus.CONFLICT,
+                        "/setup",
+                        "Stop AX-SCALPER PAPER and resolve its recovery before switching accounts.",
+                    )
+            autonomous = self.scalper_autonomous_view()
+            if autonomous.get("available"):
+                if str(autonomous.get("state") or "") == "UNAVAILABLE":
+                    return (
+                        HTTPStatus.CONFLICT,
+                        "/setup",
+                        "The AX-SCALPER LIVE status is unreadable. Verify it is stopped before switching accounts.",
+                    )
+                if (
+                    str(autonomous.get("state") or "")
+                    in {"ARMED", "RUNNING", "PAUSED", "RECOVERY_REQUIRED"}
+                    or autonomous.get("owner_open")
+                    or autonomous.get("open_positions")
+                    or autonomous.get("pending_submission")
+                    or autonomous.get("order_sending")
+                ):
+                    return (
+                        HTTPStatus.CONFLICT,
+                        "/setup",
+                        "Stop AX-SCALPER LIVE and reconcile its managed positions or requests before switching accounts.",
+                    )
+            if self.autopilot_live is not None:
+                view = dict(self.autopilot_live.status() or {})
+                if view.get("running") or view.get("next_signal_sends_real_order"):
+                    return (
+                        HTTPStatus.CONFLICT,
+                        "/setup",
+                        "Stop the LIVE handoff session before switching accounts.",
+                    )
+        except Exception:
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "A runner status is unreadable. Stop every runner and verify its state before switching accounts.",
+            )
+
+        # Invalidate the Setup acknowledgement before the login attempt. The
+        # live controller invalidates its own mode/arm under the adapter lock.
+        self.wizard.reset_confirmation()
+        outcome = dict(live.switch_to_configured_account() or {})
+        reason = str(outcome.get("reason") or "mt5_account_switch_unverified")
+        self._log("configured account switch: " + ("verified" if outcome.get("ok") else reason))
+        if outcome.get("ok"):
+            return (
+                HTTPStatus.SEE_OTHER,
+                "/setup",
+                "Configured account verified on the selected terminal. LIVE is off; review, confirm and arm again before any order can be sent.",
+            )
+        return (
+            HTTPStatus.CONFLICT,
+            "/setup",
+            "Account switch was not verified ("
+            + reason
+            + "). LIVE remains blocked; no order was sent.",
+        )
+
     def _record_feedback(
         self, action: str, result: tuple[int, str, str]
     ) -> None:
@@ -1647,6 +1792,8 @@ class WorkstationApp:
             return self._research_action(action, form)
         if action in {"select-terminal", "clear-terminal"}:
             return self._terminal_choice_action(action, form)
+        if action == "switch-configured-account":
+            return self._switch_configured_account_action(form)
         if action == "connect":
             session = wizard.session
             simulated = wizard.simulated

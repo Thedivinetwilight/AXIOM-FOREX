@@ -90,8 +90,9 @@ class Step:
 #: What each step means, in one sentence, before any status is known.
 STEP_WHY: dict[str, str] = {
     "connect": (
-        "AXIOM reads the MetaTrader 5 terminal you already have open and signed in. "
-        "It never logs in, and it never switches the account."
+        "AXIOM normally reads the MetaTrader 5 terminal you already have open and "
+        "signed in. It never logs in on Connect; a separate guarded Setup action "
+        "can switch only the selected running terminal to the configured account."
     ),
     "symbols": (
         "Only symbols the terminal reports both currency legs for can be used. "

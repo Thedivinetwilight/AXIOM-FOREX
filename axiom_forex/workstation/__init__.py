@@ -3,9 +3,12 @@
 The workstation reads what the paper platform and an already-signed-in
 MetaTrader 5 terminal report, and it owns exactly one trading-shaped control: the
 execution mode.  Paper simulates every fill locally; live routes an approved
-order through the MetaTrader 5 execution path.  There is still no order entry, no
-arming, no account switching, and no automatic reconnection anywhere in it, and
-the mode switch itself never places an order.
+order through the MetaTrader 5 execution path. There is no generic order entry,
+arming, or account-target form, and no automatic reconnection. Setup has one
+separately confirmed exception: it can switch one selected already-running
+terminal to the account already declared in local settings, using no browser
+credential/account fields and only after worker, exposure, recovery, process,
+and post-login readback guards. The mode switch itself never places an order.
 
 Modules
 -------

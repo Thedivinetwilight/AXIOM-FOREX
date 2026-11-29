@@ -49,6 +49,9 @@ results/*
 
 # Local lock files and signed PAPER admission artifacts (contain broker-derived data)
 *.paper.lock
+# A guarded MT5 account switch may reserve a legacy AX-SCALPER run-state path
+# with this opaque local marker; it is runtime state, never source.
+*.local.json.account-scoping
 scalper_evidence/
 
 # Local MT5 configuration (never contains the password; the password lives in the OS vault)

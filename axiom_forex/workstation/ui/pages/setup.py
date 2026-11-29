@@ -122,11 +122,37 @@ def _terminal_chooser(ctx: Any) -> str:
         "<p class='small muted' style='margin:0 0 6px'>AXIOM attaches only to the "
         "terminal chosen here. Nothing is started, closed, or signed in.</p>"
     )
+    switch_phrase = str(panel.get("switch_confirmation_phrase") or "")
+    switch_control = ""
+    if switch_phrase:
+        switch_control = (
+            "<div style='margin-top:10px'>"
+            "<p class='small muted' style='margin:0 0 6px'>If this selected terminal is "
+            "signed in to the wrong account, this explicit action can use only the "
+            "account already declared in local settings. It never asks for a password, "
+            "does not close a terminal, and refuses active runners, broker exposure, "
+            "recovery uncertainty, or an ambiguous process.</p>"
+            + action_form(
+                "switch-configured-account",
+                nonce,
+                "Switch to configured account",
+                tone="danger",
+                small=True,
+                fields=(
+                    "<label class='small'>Type the confirmation phrase "
+                    f"<span class='mono'>{escape(switch_phrase)}</span>"
+                    f"<input name='switch_confirmation' autocomplete='off' required></label>"
+                ),
+            )
+            + "</div>"
+        )
     if connected:
         return (
             f"{lead}<p class='small muted' style='margin:0'>{state_line} The chooser "
             "is disabled while a session is open: press Disconnect to choose a "
-            "different running terminal.</p>" + notes
+            "different running terminal.</p>"
+            + switch_control
+            + notes
         )
     if not has_selectable:
         return (
@@ -147,7 +173,9 @@ def _terminal_chooser(ctx: Any) -> str:
         controls += action_form("clear-terminal", nonce, "Use the configured path", small=True)
     return (
         f"{lead}<div class='form-row'>{controls}</div>"
-        f"<p class='small muted' style='margin:6px 0 0'>{state_line}</p>" + notes
+        f"<p class='small muted' style='margin:6px 0 0'>{state_line}</p>"
+        + switch_control
+        + notes
     )
 
 

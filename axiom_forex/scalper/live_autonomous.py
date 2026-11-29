@@ -289,7 +289,12 @@ class AutonomousScalper:
     ) -> None:
         self.adapter = adapter
         self.mode = mode
-        self.expected_account = expected_account
+        # A recovery snapshot names the account that this run was constructed
+        # for, never whatever an adapter status happens to say at write time.
+        # The declaration is immutable for this runtime and every snapshot also
+        # proves the current terminal still agrees with it before it is written.
+        self._expected_account = expected_account
+        self._run_account_identity = self._identity_from_expected(expected_account)
         self.admitted = admitted
         self.venue = venue
         self.trader = trader
@@ -334,13 +339,95 @@ class AutonomousScalper:
 
     # -- read model ------------------------------------------------------
 
+    @property
+    def expected_account(self) -> ExpectedAccount | None:
+        """The immutable account declaration bound when this run was created."""
+
+        return self._expected_account
+
+    @staticmethod
+    def _identity_from_expected(
+        expected: ExpectedAccount | None,
+    ) -> dict[str, str] | None:
+        """Build the durable run identity only from immutable run input.
+
+        A LIVE configuration normally supplies both a login and fingerprint. The
+        login-derived fallback preserves the same binding for narrow callers that
+        declare only the login, while an incomplete declaration remains a refusal
+        rather than being filled from mutable adapter state.
+        """
+
+        if expected is None:
+            return None
+        server = str(getattr(expected, "server", "") or "").strip()
+        fingerprint = str(getattr(expected, "fingerprint", "") or "").strip()
+        if not fingerprint:
+            try:
+                login = int(getattr(expected, "login", 0) or 0)
+                if login > 0:
+                    from ..brokers.mt5.identity import account_fingerprint
+
+                    fingerprint = account_fingerprint(login)
+            except Exception:
+                fingerprint = ""
+        if not server or not fingerprint:
+            return None
+        return {"server": server, "fingerprint": fingerprint}
+
+    @staticmethod
+    def _same_run_identity(
+        declared: Mapping[str, Any] | None,
+        expected: Mapping[str, str] | None,
+    ) -> bool:
+        """Compare the strict snapshot identity without casing false positives."""
+
+        if not isinstance(declared, Mapping) or not isinstance(expected, Mapping):
+            return False
+        if set(declared) != {"server", "fingerprint"} or set(expected) != {
+            "server",
+            "fingerprint",
+        }:
+            return False
+        try:
+            declared_server = str(declared["server"] or "").strip()
+            expected_server = str(expected["server"] or "").strip()
+            declared_fingerprint = str(declared["fingerprint"] or "").strip()
+            expected_fingerprint = str(expected["fingerprint"] or "").strip()
+        except Exception:
+            return False
+        return bool(
+            declared_server
+            and expected_server
+            and declared_fingerprint
+            and expected_fingerprint
+            and declared_server.casefold() == expected_server.casefold()
+            and declared_fingerprint == expected_fingerprint
+        )
+
+    def _verified_run_account_identity(self) -> dict[str, str]:
+        """Return the fixed run identity only while the terminal still proves it."""
+
+        bound = self._run_account_identity
+        verdict = self._account()
+        observed = {
+            "server": verdict.server,
+            "fingerprint": verdict.fingerprint,
+        }
+        if (
+            bound is None
+            or not verdict.ok
+            or not self._same_run_identity(observed, bound)
+        ):
+            raise RunStateStoreError("run_account_identity_unverified")
+        return dict(bound)
+
     def _account(self) -> AccountVerdict:
         status: Mapping[str, Any] = {}
         try:
             status = dict(self.adapter.status() or {})
         except Exception:
             status = {}
-        return verify_real_account(status, self.expected_account)
+        return verify_real_account(status, self._expected_account)
 
     def _mode_name(self) -> str:
         return str(getattr(self.mode, "mode", "") or "").upper()
@@ -421,7 +508,7 @@ class AutonomousScalper:
                     "message": "The account is not the verified real-money account: "
                     + (verdict.detail or verdict.mode),
                     "hint": "Sign the terminal in to the declared real account and connect "
-                    "again. AXIOM never switches accounts by itself.",
+                    "again, or use the separately confirmed selected-terminal Setup switch.",
                 }
             )
         if self._mode_name() != LIVE or not self._live_effective():
@@ -1323,13 +1410,18 @@ class AutonomousScalper:
 
         current_account = self._account()
         stored_account = state.get("account_identity")
-        expected_account = {
+        observed_account = {
             "server": current_account.server,
             "fingerprint": current_account.fingerprint,
         }
-        if not current_account.ok:
-            problems.append("current real account is not verified")
-        if not isinstance(stored_account, Mapping) or dict(stored_account) != expected_account:
+        bound_account = self._run_account_identity
+        if (
+            bound_account is None
+            or not current_account.ok
+            or not self._same_run_identity(observed_account, bound_account)
+        ):
+            problems.append("current real account is not verified for this immutable run identity")
+        if not self._same_run_identity(stored_account, bound_account):
             problems.append("account identity differs or was not stored")
 
         stored_symbols = state.get("symbols")
@@ -1646,16 +1738,17 @@ class AutonomousScalper:
     def snapshot(self) -> dict[str, Any]:
         """Return the complete versioned state required for an exact restart."""
 
-        account = self._account()
+        # Do not let an adapter's mutable display/status state relabel durable
+        # recovery evidence. A changed or unreadable terminal account makes the
+        # persistence caller enter recovery instead of writing that account into
+        # this run's path.
+        account_identity = self._verified_run_account_identity()
         book_state = self.book.snapshot()
         return {
             "schema": RUN_STATE_SCHEMA,
             "mode": LIVE,
             "state": self.state,
-            "account_identity": {
-                "server": account.server,
-                "fingerprint": account.fingerprint,
-            },
+            "account_identity": account_identity,
             "symbols": dict(self.symbols),
             "instrument_specs": {
                 symbol: spec.audit_view() for symbol, spec in sorted(self.specs.items())

@@ -89,15 +89,33 @@ class ConnectionRefused(Exception):
 CONNECT_HINTS: dict[str, str] = {
     "mt5_account_mismatch": (
         "MetaTrader 5 is signed in to a different account than the one "
-        "mt5_settings.local.json names. Sign in to the configured account inside "
-        "MetaTrader 5, then press Connect again. AXIOM will not accept a different "
-        "account, and it never switches accounts for you."
+        "mt5_settings.local.json names. Either sign in to the configured account "
+        "inside MetaTrader 5 and press Connect again, or use the separately "
+        "confirmed Setup switch for the selected terminal. AXIOM will not accept "
+        "a different account without exact selected-terminal readback."
     ),
     "mt5_server_mismatch": (
         "The terminal is connected to a different broker server than the one "
         "mt5_settings.local.json names. Switch to an account on the configured "
         "server inside MetaTrader 5, then press Connect again -- or correct the "
         "settings document if that server is the one you meant."
+    ),
+    "mt5_account_switch_unverified": (
+        "The explicit account switch did not read back the configured identity on "
+        "the selected terminal. LIVE remains blocked. Verify the terminal and retry "
+        "only after its process is unique and all broker exposure is resolved."
+    ),
+    "mt5_account_switch_positions_open": (
+        "The selected terminal has open broker positions. AXIOM did not close or "
+        "move them; resolve them independently before attempting an account switch."
+    ),
+    "mt5_account_switch_orders_open": (
+        "The selected terminal has open broker orders. AXIOM did not cancel them; "
+        "resolve them independently before attempting an account switch."
+    ),
+    "mt5_account_switch_recovery_unresolved": (
+        "An MT5 order outcome is still unresolved in AXIOM's durable record. "
+        "Reconcile it before attempting an account switch."
     ),
     "mt5_terminal_not_connected": (
         "The terminal answered but is not connected to a broker. Reconnect inside "
@@ -277,6 +295,165 @@ class MT5ObservationSource:
             self.observed_terminals = self.terminals()
         self._terminal = terminal
         self._selection = selection
+
+    def begin_explicit_account_switch(self) -> MT5Terminal:
+        """Attach to the selected running terminal for one guarded switch attempt.
+
+        Standard :meth:`connect` never accepts a configured-account mismatch. An
+        explicit switch needs a read of that same selected terminal *before* it
+        can decide whether a login request is safe, so this narrowly scoped
+        method opens the already-running session without adopting its account.
+        It does not read a credential, call ``login``, or make the terminal
+        executable for AXIOM. The account-switch controller must complete an
+        exact target readback or abort this session.
+        """
+
+        validation = self.settings.validate()
+        if not validation.valid:
+            raise ConnectionRefused(
+                "mt5_settings_invalid",
+                validation.reason,
+                "Fix the local settings document, then try again.",
+            )
+        if self.kind != "LIVE_TERMINAL":
+            raise ConnectionRefused(
+                "mt5_account_switch_unavailable",
+                "the offline simulator has no MetaTrader 5 terminal",
+                "Choose a real already-running MetaTrader 5 terminal first.",
+            )
+        if self._terminal is not None and self._terminal.connected:
+            binding = self.selection_binding()
+            problem = str((binding or {}).get("problem") or "")
+            if problem:
+                raise ConnectionRefused(
+                    problem,
+                    str((binding or {}).get("problem_detail") or ""),
+                    CONNECT_HINTS.get(problem, DEFAULT_CONNECT_HINT),
+                )
+            return self._terminal
+
+        selection, selection_error = self._selection_for_connect()
+        if selection_error is not None:
+            reason, detail = selection_error
+            raise ConnectionRefused(
+                reason, detail, CONNECT_HINTS.get(reason, DEFAULT_CONNECT_HINT)
+            )
+        if selection is None:
+            raise ConnectionRefused(
+                "mt5_terminal_selection_required",
+                "the target terminal could not be bound to one running process",
+                "Choose one unique running terminal in Setup before switching accounts.",
+            )
+        try:
+            module = self._module()
+        except MT5ModuleUnavailable as exc:
+            raise ConnectionRefused(
+                "metatrader5_package_missing",
+                exc.detail,
+                "Install the official package: py -m pip install MetaTrader5",
+            ) from exc
+        terminal = MT5Terminal(
+            selection.settings_for(self.settings),
+            module=module,
+            clock=self.clock,
+            process_lister=self.process_lister,
+        )
+        try:
+            status = terminal.connect_for_explicit_account_switch()
+            problem = attach_path_problem(selection, status)
+            if problem is not None:
+                raise ConnectionRefused(
+                    problem.reason,
+                    problem.detail,
+                    CONNECT_HINTS.get(problem.reason, DEFAULT_CONNECT_HINT),
+                )
+        except ConnectionRefused:
+            terminal.disconnect()
+            raise
+        except MT5TerminalUnavailable as exc:
+            terminal.disconnect()
+            raise ConnectionRefused(
+                exc.reason,
+                exc.detail,
+                CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT),
+            ) from exc
+        except MT5Error as exc:
+            terminal.disconnect()
+            raise ConnectionRefused(
+                exc.reason,
+                exc.detail,
+                CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT),
+            ) from exc
+        # The source is connected only as a read-only, unverified bootstrap.
+        # It is never surfaced as a normal ObservationSession connection until
+        # ``complete_explicit_account_switch`` proves the configured target.
+        self._terminal = terminal
+        self._selection = selection
+        self.observed_terminal = dict(selection.audit_view())
+        return terminal
+
+    def complete_explicit_account_switch(self, terminal: MT5Terminal) -> Any:
+        """Accept the switch only after selected-process and target readback agree."""
+
+        if terminal is not self._terminal or not terminal.connected:
+            raise ConnectionRefused(
+                "mt5_account_switch_session_lost",
+                "the selected terminal session is no longer available",
+                "Verify the terminal and begin the explicit switch again.",
+            )
+        selection = self._selection
+        binding = self.selection_binding()
+        if selection is None or binding is None:
+            raise ConnectionRefused(
+                "mt5_terminal_selection_lost",
+                "the selected-terminal binding is unavailable",
+                "Disconnect, choose the terminal again, and retry only after it is unique.",
+            )
+        problem_reason = str(binding.get("problem") or "")
+        if problem_reason:
+            raise ConnectionRefused(
+                problem_reason,
+                str(binding.get("problem_detail") or ""),
+                CONNECT_HINTS.get(problem_reason, DEFAULT_CONNECT_HINT),
+            )
+        try:
+            status = terminal.status()
+        except MT5Error as exc:
+            raise ConnectionRefused(
+                exc.reason, exc.detail, CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT)
+            ) from exc
+        problem = attach_path_problem(selection, status)
+        if problem is not None:
+            raise ConnectionRefused(
+                problem.reason,
+                problem.detail,
+                CONNECT_HINTS.get(problem.reason, DEFAULT_CONNECT_HINT),
+            )
+        if (
+            not status.terminal_connected
+            or status.account_login != int(self.settings.account_login)
+            or status.account_server.strip().casefold() != self.settings.server.strip().casefold()
+        ):
+            raise ConnectionRefused(
+                "mt5_account_switch_unverified",
+                "the selected terminal did not read back the configured account identity",
+                "Verify the terminal account and server, then begin a new explicit switch attempt.",
+            )
+        self.observed_terminal = dict(selection.audit_view())
+        return status
+
+    def abort_explicit_account_switch(self, terminal: MT5Terminal | None = None) -> None:
+        """Release AXIOM's API session after any failed or ambiguous switch attempt."""
+
+        candidate = terminal or self._terminal
+        if candidate is not None:
+            try:
+                candidate.disconnect()
+            except Exception:
+                pass
+        if candidate is self._terminal:
+            self._terminal = None
+        self.observed_terminal = {}
 
     def _selection_for_connect(self) -> tuple[TerminalChoice | None, tuple[str, str] | None]:
         """The running terminal to open, or why no safe connection exists.
@@ -762,6 +939,49 @@ class ObservationSession:
         self.state = DISCONNECTED
         self.snapshot_data = {}
         self.disconnected_at = (self.clock or _utc_now)()
+        return self.view()
+
+    def accept_explicit_account_switch(self) -> dict[str, Any]:
+        """Publish a switch session only after its controller verified identity.
+
+        ``MT5ObservationSource.begin_explicit_account_switch`` deliberately
+        keeps its temporary terminal out of this read model.  The account-switch
+        controller calls this method only after post-login selected-process and
+        configured-account readback both passed, so paper/live consumers never
+        see an unverified target account as a normal session.
+        """
+
+        try:
+            snapshot = self.source.snapshot()
+        except Exception as exc:
+            self.state = ERROR
+            self.last_error = ConnectionRefused(
+                "mt5_account_switch_unverified", type(exc).__name__
+            )
+            self.snapshot_data = {}
+            return self.view()
+        if not snapshot.get("connected", False):
+            self.state = ERROR
+            self.last_error = ConnectionRefused("mt5_account_switch_unverified")
+            self.snapshot_data = {}
+            return self.view()
+        self.state = CONNECTED
+        self.last_error = None
+        self.connected_at = (self.clock or _utc_now)()
+        self.connect_count += 1
+        self.snapshot_data = snapshot
+        return self.view()
+
+    def fail_explicit_account_switch(self, reason: str) -> dict[str, Any]:
+        """Keep an attempted-but-unverified switch out of every execution view."""
+
+        self.state = ERROR
+        self.last_error = ConnectionRefused(
+            str(reason or "mt5_account_switch_unverified"),
+            "the selected terminal account was not verified",
+            "Verify the terminal, then explicitly reconnect or retry the guarded switch.",
+        )
+        self.snapshot_data = {}
         return self.view()
 
     def refresh(self) -> dict[str, Any]:

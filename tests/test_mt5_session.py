@@ -578,16 +578,15 @@ def test_switch_mid_run_is_refused_because_arming_was_confirmed_for_one_account(
         assert "submission_refused:mt5_account_changed_since_confirmation" in blockers
         assert report.orders_sent == 0
         assert fake.send_requests == []
-        # The switch is audited, and the arming state is kept: AXIOM never disarms
-        # behind the operator's back.  What it does do is refuse to send.
+        # The switch is audited and its redacted identity is truthful, but it
+        # immediately revokes the old arm. AXIOM never silently adopts it.
         assert adapter.account_changes
         assert adapter.account_changes[-1]["to_mode"] == "REAL"
-        assert adapter.account_changes[-1]["trading_authorisation"] == "kept"
+        assert adapter.account_changes[-1]["trading_authorisation"] == "revoked"
         assert audit.find(event_type="MT5_ACCOUNT_CHANGED")
-        # The cycle always disarms when it ends, so the flag is down here; the
-        # point is that the *switch* did not do it.  While that cycle was running,
-        # the arming still named the first account.
+        assert adapter.armed is False
         assert adapter.armed_account_matches_current is False
+        assert adapter.status()["switch_identity_verified"] is False
     finally:
         repository.close()
 
@@ -737,7 +736,7 @@ def test_time_budget_stops_the_cycle_before_submission():
 # -- account switching and redaction --------------------------------------
 
 
-def test_account_switch_is_audited_and_keeps_trading_authorisation():
+def test_account_switch_is_audited_but_revokes_trading_authorisation():
     adapter, fake, repository, audit = build_adapter()
     try:
         adapter.connect()
@@ -749,16 +748,16 @@ def test_account_switch_is_audited_and_keeps_trading_authorisation():
         fake.trade_mode = 2
         refreshed = adapter.refresh_account()
 
-        # The account is the operator's choice in MT5: a switch is audited and
-        # revalidated, never treated as a reason to disarm on its own.
-        assert adapter.armed is True
-        assert adapter.account_changes[-1]["trading_authorisation"] == "kept"
+        # The account is the operator's choice in MT5, so its redacted identity
+        # is displayed accurately. It is never silently adopted for execution.
+        assert adapter.armed is False
+        assert adapter.account_changes[-1]["trading_authorisation"] == "revoked"
         assert refreshed["account_mode"] == "REAL"
         assert refreshed["login"] == "<redacted>"
         assert refreshed["account_fingerprint"] != first
         assert adapter.account_changes[-1]["to_mode"] == "REAL"
+        assert adapter.status()["switch_identity_verified"] is False
         assert audit.find(event_type="MT5_ACCOUNT_CHANGED")
-        # The switch is not a licence to trade: nothing was sent.
         assert fake.send_requests == []
     finally:
         adapter.disconnect(reason="test")
@@ -776,6 +775,9 @@ def test_refresh_detects_a_switch_back_and_revalidates_each_account():
         assert refreshed["account_mode"] == "DEMO"
         assert [item["to_mode"] for item in adapter.account_changes] == ["DEMO", "DEMO"]
         assert adapter.validate_account_terms()["valid"] is True
+        # Returning to a familiar identity cannot silently restore authority.
+        assert adapter.status()["switch_identity_verified"] is False
+        assert adapter.armed is False
     finally:
         adapter.disconnect(reason="test")
         repository.close()

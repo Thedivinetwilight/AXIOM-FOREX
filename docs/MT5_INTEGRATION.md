@@ -166,8 +166,10 @@ It is not:
 
 ## Account selection and account mode
 
-**You choose the account in the MT5 terminal.** AXIOM reads it, never switches it,
-and never logs in by itself.
+**Normal connection uses the account already selected in the MT5 terminal.**
+Normal `connect()` never switches it and never logs in by itself. The Windows
+workstation has one deliberately narrow exception, documented below: a fixed-
+phrase configured-account switch for one selected already-running terminal.
 
 * `use_existing_session: true` (default) makes `initialize()` receive only the
   terminal path and a timeout: no login, no password, no vault read. A terminal
@@ -175,29 +177,54 @@ and never logs in by itself.
   in automatically.
 * **Account mode is information, not authorisation.** `DEMO` / `CONTEST` /
   `REAL` / `UNCONFIRMED` comes from the terminal's `trade_mode`, is shown in
-  status/CLI/reports, and is audited on every connect and switch. A `REAL`
-  account is never rejected for being real, never forces `OBSERVE_ONLY`, and
-  never causes a disarm. `UNCONFIRMED` is reported, not guessed.
+  status/CLI/reports, and is audited on every connect and identity change. A
+  `REAL` account is never rejected merely for being real and never forces
+  `OBSERVE_ONLY`; a changed account identity nevertheless revokes the prior
+  arm. `UNCONFIRMED` is reported, not guessed.
 * **Trading authorisation is separate**: `mode: TRADING_ENABLED` in the settings
   plus an explicit `arm_trading()` call. Either can be absent while an account is
   selected; neither depends on demo/real.
-* **A switch is expected behaviour, and is handled, not punished.** When the
-  terminal account changes (`refresh_account()`, and automatically before every
-  submission and at every recovery):
-  * the change is audited as `MT5_ACCOUNT_CHANGED` (mode, server, account
-    fingerprint, `trading_authorisation: kept`);
-  * the previous account's cached state is dropped — symbol resolution, account
-    validation, and the recovery view;
-  * the **new** account's own currency, leverage, margin/position accounting,
-    symbols, and execution terms are revalidated
-    (`MT5_ACCOUNT_TERMS_VALIDATED`) before any order is routed;
-  * the account is not returned to `OBSERVE_ONLY` merely because it changed.
+* **A terminal-side switch is detected but never adopted for execution.** When
+  the terminal identity changes (`refresh_account()`, and immediately before
+  every order or protection mutation):
+  * the terminal's new identity is shown only in redacted form and audited as
+    `MT5_ACCOUNT_CHANGED` with `trading_authorisation: revoked`;
+  * the previous account's cached symbol, validation, and recovery views are
+    dropped, so no old-account fact is reused;
+  * the existing arm is cleared and `switch_identity_verified` remains false;
+  * `arm_trading()`, market-order submission, and broker-side SL/TP changes
+    refuse until the operator explicitly disconnects and reconnects the same
+    selected terminal.  The normal connect identity check still requires the
+    configured login/server, so a different account is never silently adopted.
 * **No state crosses accounts.** MT5 order records carry the account
   fingerprint; unresolved-order blocking, restart recovery, and position
   reconciliation only consider the account selected right now. Another
   account's unresolved order does not block this one, and its ledger rows
   (`account_id`) are excluded from reconciliation. Positions, reservations, and
   risk state must be created per `account_id` — never reused across accounts.
+* **The guarded Setup switch is not normal Connect.** It is available only from
+  the workstation's selected-terminal Setup panel, accepts just the fixed
+  phrase `SWITCH TO CONFIGURED MT5 ACCOUNT`, and has no browser login, server,
+  account, or password field. Before it reads the vault secret or calls official
+  `login()`, it requires `use_existing_session`, a unique still-running selected
+  process/path binding, no worker ownership, no autonomous/scalper authority,
+  no open positions or pending orders, and no unresolved recovery. It never
+  launches or closes a terminal. After login, it verifies the same selected
+  process and exact configured login/server from terminal readback; any failed,
+  ambiguous, stale, or mismatched path disconnects and leaves LIVE unarmed.
+  Before the attempt, it clears plan/review/runtime state, returns the workflow
+  to PAPER, and writes a durable account-switch approval epoch. A signed
+  approval at or before that epoch is refused, including after restart. Before
+  login, the autonomous AX-SCALPER owner must also prove every legacy/scoped run
+  state is stopped, empty, and internally consistent. The successful guard
+  reserves the old account's legacy run-state path with an opaque local marker;
+  another verified account uses a deterministic opaque sibling path, with no
+  state-file move, rewrite, deletion, or adoption. That target path is bound
+  before its observation session is published, and autonomous snapshots retain
+  their immutable run-bound identity rather than relabeling durable recovery
+  state from mutable adapter status. A malformed, unresolved, or unknown journal
+  sidecar refuses the switch before vault access/login. The secret is not
+  rendered, stored in an audit payload, or accepted over HTTP.
 * **A switch is not a trading signal.** Every submission still requires a
   qualified signal, an approved + active strategy, the existing hard-risk
   decision, the account's own validated terms, broker symbol terms, and no
@@ -323,8 +350,8 @@ decision in `axiom_forex/dependencies.py`:
 | Restart recovery | `reconcile.py::reconcile_record`, `adapter.py::recover` | deal evidence, order-history states, open position, absence-of-evidence, history unavailable, paper records ignored |
 | Settings & credentials | `config/mt5.py`, `config/vault.py` | vault-only storage, refusal without a vault, mask stability, file secret rejection, CLI prompts |
 | Boundaries | `brokers/external.py` | disabled by default, still refuses a bare intent when attached |
-| Session cycle | `session.py` (`MT5SessionCycle`, `SessionPolicy`) | selected-account default, explicit `DEMO_ONLY` opt-in, unconfirmed mode reported, missing-configuration blockers, qualified-signal order, rejected decision, unknown-outcome disarm, time budget, mid-run switch with revalidation, redaction, CLI |
-| Account scope | `adapter.py::validate_account_terms/account_state` | per-account revalidation, declared currency/leverage enforcement, profile-check items, account-scoped unresolved orders and reconciliation, audited switch that keeps authorisation |
+| Session cycle | `session.py` (`MT5SessionCycle`, `SessionPolicy`) | selected-account default at Connect, explicit `DEMO_ONLY` opt-in, unconfirmed mode reported, missing-configuration blockers, qualified-signal order, rejected decision, unknown-outcome disarm, time budget, mid-run switch refusal/disarm, redaction, CLI |
+| Account scope | `adapter.py::validate_account_terms/account_state`, `scalper/account_run_state.py` | per-account revalidation, declared currency/leverage enforcement, profile-check items, account-scoped unresolved orders/reconciliation, and guarded autonomous run-state isolation without legacy-file migration |
 
 ## What cannot be verified without your MT5 account
 

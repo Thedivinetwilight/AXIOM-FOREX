@@ -382,8 +382,9 @@ def render_account(ctx: Any) -> str:
     head = page_head(
         "Account & symbols",
         "The account and the pairs it may follow",
-        "Read from the terminal that is already signed in. This page never logs in, switches "
-        "account, reads a balance, or changes the execution mode.",
+        "Read from the terminal that is already signed in. This page never logs in "
+        "or switches an account; the separately confirmed Setup switch is the only "
+        "exception. It never reads a balance or changes the execution mode.",
         badges=common.scope_badges(ctx)
         + (
             chip(f"{len(selected)} selected", "ok" if selected else "warn")

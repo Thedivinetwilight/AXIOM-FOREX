@@ -305,6 +305,7 @@ _STATE_GATED: dict[str, str] = {
     # least one discoverable running MT5 process; these fixture states have none.
     "select-terminal": "a discoverable running MetaTrader 5 terminal is available",
     "clear-terminal": "a running terminal was selected while disconnected",
+    "switch-configured-account": "a unique selected running MetaTrader 5 terminal is available while no runner owns it",
     "scalper-paper-acknowledge-recovery": "the scalper PAPER loop reported recovery",
     "scalper-paper-observe": "a scalper symbol is selected",
     "scalper-paper-select-symbol": "the scalper symbol picker is drawn",

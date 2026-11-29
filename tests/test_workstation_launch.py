@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -51,6 +52,25 @@ def no_terminal_contact(monkeypatch):
 
     monkeypatch.setattr(terminal_module, "import_mt5", tripwire)
     yield
+
+
+# ---------------------------------------------------------------------------
+# selected-terminal binding handoff
+# ---------------------------------------------------------------------------
+
+
+def test_terminal_selection_binding_preserves_a_probe_failure_as_a_refusal():
+    def unreadable():
+        raise RuntimeError("process listing unavailable")
+
+    binding = launch._terminal_selection_binding(
+        SimpleNamespace(selection_binding=unreadable)
+    )
+
+    assert binding == {
+        "problem": "mt5_terminal_probe_failed",
+        "problem_detail": "RuntimeError",
+    }
 
 
 # ---------------------------------------------------------------------------

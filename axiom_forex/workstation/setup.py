@@ -281,8 +281,9 @@ class SetupWizard:
             "is_demo": detected == "DEMO" and bool(account.get("sample", False)) is False,
             "is_real": detected == "REAL" and bool(account.get("sample", False)) is False,
             "note": (
-                "Detected from the terminal. AXIOM never switches accounts; if this is "
-                "not the account you meant, change it inside MetaTrader 5 and connect again."
+                "Detected from the terminal. If this is not the configured account, "
+                "use the guarded selected-terminal switch in Setup or change it inside "
+                "MetaTrader 5 and connect again."
             ),
         }
 
@@ -627,7 +628,10 @@ def safety_statement() -> dict[str, Any]:
         "execution_modes": ["PAPER", "LIVE"],
         "order_entry": False,
         "arming": False,
-        "account_switching": False,
+        # One explicit, selected-terminal-bound configured-account switch exists
+        # in Setup. It has no password/account input and remains unavailable
+        # until every worker, exposure, recovery and readback guard passes.
+        "account_switching": "guarded_configured_account_only",
         "auto_reconnect": False,
         "stores_credentials": False,
         "asks_for_mt5_password": False,
@@ -639,8 +643,8 @@ def safety_statement() -> dict[str, Any]:
             "In either mode an order must still pass the pre-trade gate, come from an "
             "approved active strategy, and match the account exactly.",
             "Connects only when you press Connect; disconnects only when you press Disconnect.",
-            "Never switches accounts and never logs in to MetaTrader 5 for you.",
-            "Never asks for, stores, or displays your MT5 password.",
+            "Connect never changes an account. The separate Setup switch can target only the configured account on one selected running terminal after explicit confirmation and no-exposure checks.",
+            "The switch never asks for, stores, or displays your MT5 password; it uses only the matching operating-system vault entry after every guard passes.",
             "There is no order-entry form, arming control, or cancel/modify control here.",
         ),
     }

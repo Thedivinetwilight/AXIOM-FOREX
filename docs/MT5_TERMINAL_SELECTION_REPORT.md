@@ -4,7 +4,7 @@
 
 **Base commit:** `360f950a5fb2ad227646c2fdfe252390e9981eb2`
 
-**Implementation commit:** `9b6c8d15b5f434ac28d6b1ff10266ac094767489`
+**Implementation status:** this report documents the guarded-selection and configured-account-switch work on this branch; its verification rows are updated only after the listed checks complete.
 
 **Date:** 2026-11-26
 
@@ -20,6 +20,8 @@ The implementation is intentionally fail-closed:
 - A path or reported PID mismatch after connection disconnects the API session and refuses the connection.
 - The live adapter adopts the same already-connected read-only `MT5Terminal`; it does not create a second session or fall back to another configured path.
 - Every order route (`submit` and position-protection modification) refreshes the selected process evidence before it reaches `order_check` or `order_send`. A disappeared PID, an unreadable process list, or a new same-path process is a refusal, not a rebinding.
+- A terminal-side account identity change is read back only from that same bound terminal. It revokes the old arm, marks the new identity unverified, and blocks re-arming, orders, and protection changes until an explicit disconnect/reconnect verifies the selected terminal again.
+- Before the guarded switch can read the vault or call `login()`, the autonomous AX-SCALPER owner proves every known run state is stopped, empty, schema-valid, and journal-free. A successful attempt reserves the legacy path for the source account with an opaque local marker; the target receives a separate opaque sibling path, with no legacy-state migration, rewrite, deletion, or adoption. The target path is bound before its observation session is published, and durable autonomous snapshots retain the immutable run-bound identity rather than relabeling recovery state from mutable adapter status.
 
 ## Official API Behaviour Confirmed
 
@@ -46,14 +48,17 @@ Therefore AXIOM never tries to disambiguate two MT5 processes sharing one execut
 
 Choosing a different executable path changes only the in-memory path handed to `initialize()`. It retains every other `MT5Settings` value: configured login, server, execution mode, account declarations, broker symbol/risk controls, and protective-stop settings.
 
-`MT5Terminal.connect()` still rejects a different login or server. The adapter still binds arming to the observed account fingerprint, revalidates account terms, and refuses account changes. A terminal selection can never authorize a different account or inherit account-bound strategy settings from another account.
+`MT5Terminal.connect()` still rejects a different login or server. The adapter binds arming to the observed `(login, server, trade mode)` identity as well as its redacted fingerprint. If the terminal changes identity after Connect, AXIOM records the actual redacted readback but immediately disarms and marks it unverified; it does not adopt that account for execution. A disconnect/reconnect of the selected terminal is required before a new arm, and a terminal selection can never inherit account-bound strategy settings from another account.
+
+Account refresh, arming, submission, and protection mutation share a re-entrant account lock and re-check the selected process binding. Normal Connect remains existing-session-only. Separately, Setup exposes one deliberately narrow configured-account switch: it has only a fixed confirmation phrase, no target login/server/password fields, and can proceed only when the selected terminal remains unique and running, no worker/scalper owner is active, no broker position/pending order exists, and no recovery is unresolved. Before vault access or `MT5.login()`, the autonomous owner also validates all legacy/already-scoped run-state files: each must be the known schema, stopped, empty, internally consistent, and without an unknown mutation-journal sidecar. It then atomically writes only an opaque local scope marker that reserves the legacy path for the current terminal identity; it neither moves, edits, deletes, nor adopts that legacy state. Only then does it read the existing matching vault entry and invoke official `MT5.login()` on that already-running selected path. It accepts success only after exact selected-process configured login/server readback, binds the target to a deterministic opaque sibling state path before publishing its observation session, and preserves immutable run-bound snapshot identity; ambiguity, stale process evidence, a state-isolation failure, an API failure, or mismatched readback disconnects and leaves authority revoked. Before the attempt the workflow clears its plan/review/runtime state, returns to PAPER, invalidates one-shot scalper ownership, and records a durable approval epoch so pre-switch signed approval cannot be reused after restart.
 
 ## Safety and Persistence Decisions
 
 - **No selection persistence:** terminal selection is process-bound and is not written to settings, recovery data, journals, or a new file. On restart, AXIOM reads the running process table again.
-- **No settings migration:** no operator settings, vault entries, runtime state, recovery data, or journals are read for migration or changed by this feature.
+- **No settings or vault migration:** the switch never edits settings or vault entries, and accepts no browser credential/target field.
+- **No state migration or deletion:** the guarded action reads autonomous state only to prove it is safe to leave, then writes one opaque scope marker. It never moves, rewrites, deletes, or adopts a legacy run state, recovery file, or journal; malformed/unresolved/unknown files refuse the action instead.
 - **No terminal launch:** the session and central terminal guard require a matching running process before `initialize()`.
-- **No automatic login:** AXIOM never supplies an MT5 login/password. Legacy `use_existing_session: false` still parses for backward compatibility but is refused by the adapter; no vault secret is read.
+- **No automatic login:** normal Connect never supplies an MT5 login/password. Legacy `use_existing_session: false` still parses for backward compatibility but is refused by the adapter. The one explicit fixed-phrase selected-terminal Setup switch is the only route that may read the matching vault secret and call official login, after all of its exposure, worker, recovery, and process guards pass.
 - **No process closing:** API `shutdown()` only releases AXIOM's package connection; AXIOM does not send an OS close/kill command to any MT5 process.
 - **Masked identifiers:** account login stays `<redacted>` in the UI; terminal window-title digit sequences that could be logins are masked.
 
@@ -63,35 +68,37 @@ Choosing a different executable path changes only the in-memory path handed to `
 
 - `axiom_forex/brokers/mt5/terminals.py` — Windows process discovery, candidate grouping, path normalization, masking, ambiguity/refusal handling, and selection binding types.
 - `axiom_forex/brokers/mt5/terminal.py` — selected path/PID status evidence and the central already-running guard.
-- `axiom_forex/brokers/mt5/adapter.py` — immutable selection binding, shared-terminal adoption, no fallback connection for a selected terminal, fresh process-binding rechecks on every execution route, and no automatic sign-in.
+- `axiom_forex/brokers/mt5/adapter.py` — immutable selection binding, shared-terminal adoption, no fallback connection for a selected terminal, fresh process-binding rechecks on account readback and every execution route, account-identity serialization, and the explicit guarded configured-account switch with durable approval-epoch invalidation.
 - `axiom_forex/config/mt5.py` — clarifies the existing-session-only execution requirement while retaining backward-compatible parsing.
-- `axiom_forex/paper_runner/live_assembly.py` — supplies selection binding to the live adapter.
-- `axiom_forex/workstation/session.py` — discovery/selection/connect flow, refusal hints, thread-safe fresh binding evidence for the execution worker, and terminal evidence in snapshots.
+- `axiom_forex/paper_runner/live_assembly.py`, `live_workflow.py`, and `axiom_forex/scalper/live_bridge.py` — bind the selected-terminal switch transaction to autonomous-state binding before observation publication, autonomous-owner/state-isolation checks, runtime/plan invalidation, paper-mode reset, and stale signed-approval epoch rejection.
+- `axiom_forex/scalper/account_run_state.py`, `scalper/live_autonomous.py`, and `paper_runner/scalper_live_host.py` — validate resolved legacy/scoped autonomous state before login, reserve the source account's legacy path with an opaque marker, bind a verified target to an opaque sibling path, pin each durable autonomous snapshot to immutable run identity, and refuse stopped-but-still-owned runtime handles.
+- `axiom_forex/workstation/session.py` — discovery/selection/connect flow, explicit-switch observation publication/abort, refusal hints, thread-safe fresh binding evidence for the execution worker, and terminal evidence in snapshots.
 - `axiom_forex/workstation/launch.py` — supplies the current observation source binding without global stale state.
-- `axiom_forex/workstation/app.py`, `context.py`, `ui/pages/setup.py`, and `ui/shell.py` — in-place chooser, actions, selected-terminal status display, and masked presentation.
+- `axiom_forex/workstation/app.py`, `context.py`, `ui/pages/setup.py`, and `ui/shell.py` — in-place chooser, the fixed-phrase guarded switch action, selected-terminal status display, and masked presentation.
 - `axiom_forex/workstation/preflight.py` — operator-facing explanations for terminal-selection failures.
 
 ### Automated coverage and updated fixtures
 
-- `tests/fake_mt5.py` — fake terminal path/PID controls plus `order_check` request recording.
-- `tests/test_terminal_selection.py` — new focused coverage for discovery, ambiguity, unavailable paths, masking, no-launch guards, path/PID mismatch, shared adapter identity, lost/new same-path process refusals before either broker order boundary, and the inline UI.
+- `tests/fake_mt5.py` — fake terminal path/PID controls, pending-order return controls, and a password-redacting official-login call record.
+- `tests/test_terminal_selection.py` — focused coverage for discovery, Windows path normalization, ambiguity, unavailable paths, masking, no-launch guards, path/PID mismatch, shared adapter identity, selected-terminal account-mismatch refusal, account-readback binding, lost/new same-path process refusals before either broker order boundary, and the inline UI.
+- `tests/test_mt5_account_switch.py` — success/readback, position, pending-order, unresolved-recovery, vault-read ordering, password non-disclosure, disconnect, paper invalidation, durable epoch, stopped-owner refusal, and autonomous-state binding before target-session publication entirely through `FakeMT5`.
+- `tests/test_account_run_state.py` — temporary-file-only checks for opaque source/target path routing, no legacy migration, unresolved/journal refusal, and target-identity mismatch refusal.
+- `tests/test_scalper_live_autonomous.py` — durable snapshots retain the immutable run-bound account identity and refuse terminal-account drift instead of rewriting recovery evidence.
+- `tests/test_mt5_adapter.py`, `tests/test_mt5_session.py`, `tests/test_live_workflow.py`, and `tests/test_scalper_live_bridge.py` — account identity changes revoke the prior arm, surface only redacted readback, refuse order/protection routes before broker calls, require reconnect before authority can return, and reject signed approval predating an account-switch epoch.
 - Existing MT5/workstation tests updated to give fake observation sessions an explicit running-process list and to assert existing-session-only behavior.
 
 ## Verification
 
-All verification used `tests.fake_mt5.FakeMT5`; no real terminal was contacted, switched, started, closed, or traded.
+All MT5/selection verification used `tests.fake_mt5.FakeMT5`; the focused and full suites contacted, switched, started, closed, or traded no real terminal.
 
 | Command | Result |
 | --- | --- |
-| `/tmp/venv/bin/python -m pytest -q tests/test_terminal_selection.py` | **19 passed** |
-| `/tmp/venv/bin/python -m pytest -q tests/test_terminal_selection.py tests/test_mt5_adapter.py tests/test_mt5_session.py tests/test_paper_live_data.py tests/test_symbol_coverage.py tests/test_workstation_mode.py tests/test_workstation_ui.py tests/test_workstation_redesign.py tests/test_workstation_launch.py tests/test_workstation_runner_wiring.py` | **388 passed** |
-| `/tmp/venv/bin/python -m pytest -q` | **2476 passed, 1 failed** in 590.35 s |
-| `python -m axiom_forex.workstation.launch --help` | Passed |
-| `python -m py_compile` on changed MT5/workstation modules | Passed |
+| `/tmp/venv/bin/python -m pytest -q tests/test_mt5_account_switch.py` | **21 passed in 2.33s** |
+| `/tmp/venv/bin/python -m compileall -q axiom_forex app tests` | **passed** |
+| `/tmp/venv/bin/python -m pytest -q tests/test_account_run_state.py tests/test_mt5_account_switch.py tests/test_terminal_selection.py tests/test_mt5_adapter.py tests/test_mt5_session.py tests/test_live_workflow.py tests/test_scalper_live_bridge.py tests/test_scalper_live_workstation.py tests/test_workstation_ui.py tests/test_workstation_redesign.py tests/test_workstation_preflight.py tests/test_workstation_launch.py tests/test_workstation_mode.py tests/test_audit_and_static_safety.py` | **435 passed in 19.54s** |
+| `/tmp/venv/bin/python -m pytest -q` | **2512 passed in 583.91s (9m 43s)** |
 
-The one full-suite failure is pre-existing and unrelated to terminal selection:
-
-- `tests/test_workstation_preflight.py::test_the_environment_checks_are_reported_separately` — Linux environment reports `mt5_terminal_not_found` while the test expects the non-Windows platform blocker alone. The feature does not alter that environment probe.
+The broad relevant suite includes static-safety and launcher coverage; the full suite was run after final account-state-isolation, target-publication ordering, and immutable run-identity integration.
 
 ## Remaining Limitations
 

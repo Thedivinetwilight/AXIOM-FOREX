@@ -150,7 +150,11 @@ There is no path from this page to an order. The page has four actions —
 
 ## 7. On a Windows machine with your terminal
 
-1. Sign in to your terminal (AXIOM never logs in, never switches accounts).
+1. Sign in to your terminal. Normal **Connect** never logs in or changes its
+   account. If it is on the wrong configured account, the narrowly guarded
+   **Switch to configured account** Setup control is the sole exception: it
+   requires a selected running terminal, the fixed confirmation phrase, no
+   exposure/recovery/worker state, and exact post-login readback.
 2. Start the workstation as usual and press **Connect** on Setup.
 3. Open **Quick setup**, tick your symbols, fill the five answers, save.
 4. Choose timeframes, press **Read and store that history**. Start with `1h`

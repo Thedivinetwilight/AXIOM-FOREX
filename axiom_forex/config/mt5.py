@@ -2,11 +2,11 @@
 
 Nothing here connects to a terminal.  The settings are a *local* declaration of
 which installed MT5 terminal and which account AXIOM-FOREX may use, plus the
-operator's explicit permission for live execution.  They are validated before
+operator's explicit permission for live execution. They are validated before
 any connection attempt and they never carry the password: that value lives in
-the operating-system credential vault, keyed by terminal/server/login, and the
-only operation that touches it is an explicit enter/replace/clear from the
-settings surface.
+the operating-system credential vault, keyed by terminal/server/login. Normal
+Connect never reads it. The sole runtime read is the separately confirmed,
+selected-terminal explicit account switch, after its no-exposure guards pass.
 
 The password entry name deliberately includes the login and server, so a token
 saved for one account can never be silently reused for another.
@@ -142,10 +142,11 @@ class MT5Settings:
     #: Symbol suffix the broker appends ("EURUSD.pro" -> ".pro").  Discovered
     #: from the terminal when empty; never guessed when trading.
     symbol_suffix: str = ""
-    #: Require the terminal session the operator has already logged into.
-    #: AXIOM never supplies a login or password to MetaTrader 5. ``True`` is the
-    #: only execution-safe value; ``False`` is still parsed for backward
-    #: compatibility, but the adapter refuses it rather than attempting sign-in.
+    #: Require an already-running terminal session. Normal Connect never supplies
+    #: a login or password. ``True`` is the only execution-safe value; ``False``
+    #: is still parsed for backward compatibility, but the adapter refuses it.
+    #: The sole exception is the separately confirmed selected-terminal switch,
+    #: which targets this configured identity through its matching vault entry.
     use_existing_session: bool = True
     #: Optional declaration of the account this deployment is validated for.
     #: ``None`` means "use whichever account the terminal has selected" -- the
@@ -410,11 +411,10 @@ class MT5PasswordStore:
     * the value is written to the OS vault and nowhere else;
     * there is no plaintext fallback -- an unavailable vault refuses the save
       *before* the value is even validated;
-    * nothing here returns the value: :meth:`status` reports a boolean and a
-      fixed mask, and there is deliberately no accessor that reads it back for
-      use.  The terminal login itself is performed by the MT5 terminal from its
-      own saved credentials; this setting records the operator's intent and
-      proves a credential is present.
+    * nothing here returns the value to a UI/report: :meth:`status` reports a
+      boolean and a fixed mask. The narrow :meth:`secret_for_login` accessor is
+      reserved for the separately confirmed selected-terminal account-switch
+      boundary; normal Connect relies on the terminal's existing session.
     """
 
     settings: MT5Settings
@@ -549,12 +549,13 @@ class MT5PasswordStore:
         return self.status()
 
     def secret_for_login(self) -> str:
-        """Read the password for one explicit, audited login attempt.
+        """Read the password for one explicit, audited configured-account switch.
 
-        This is the only accessor, and it is called only by the connection
-        routine after the terminal has refused to reuse an existing session.
-        The value is never returned to an interface, never included in an audit
-        payload, and never held beyond the ``initialize`` call that consumes it.
+        This is the only runtime accessor. Normal Connect never calls it; the
+        selected-terminal switch calls it only after its worker, process,
+        exposure, recovery, and durable-approval guards pass. The value is never
+        returned to an interface, included in an audit payload, or retained after
+        the single official ``login`` call that consumes it.
         """
 
         if not self.configured():

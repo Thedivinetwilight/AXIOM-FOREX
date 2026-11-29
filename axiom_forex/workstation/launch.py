@@ -577,8 +577,15 @@ def _terminal_selection_binding(source: Any) -> dict[str, Any] | None:
         return None
     try:
         binding = getter()
-    except Exception:
-        return None
+    except Exception as exc:
+        # Do not turn a failed process proof into "no selection": the adapter
+        # would otherwise be allowed to adopt a shared terminal without the
+        # selected-process check. It recognizes this explicit binding problem and
+        # refuses before any broker mutation.
+        return {
+            "problem": "mt5_terminal_probe_failed",
+            "problem_detail": type(exc).__name__,
+        }
     return dict(binding) if isinstance(binding, dict) else None
 
 

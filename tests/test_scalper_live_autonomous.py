@@ -63,6 +63,7 @@ from axiom_forex.scalper.live_autonomous import (
     AdmittedStrategy,
     AutonomousScalper,
     JsonRunStateStore,
+    RunStateStoreError,
 )
 from axiom_forex.scalper.live_venue import (
     CLOSE_QUOTE_REQUIRED,
@@ -1423,6 +1424,23 @@ def test_snapshot_preserves_the_managed_entry_request_identity(real):
 
     row = run.snapshot()["open_positions"][0]
     assert row["entry_request_id"] == "entry-request-1001"
+
+
+def test_snapshot_refuses_to_relabel_durable_state_after_account_drift(real):
+    run, _venue_instance, _ = build_run(real)
+    snapshot = run.snapshot()
+    original_identity = snapshot["account_identity"]
+
+    real["fake"].account_login = LOGIN + 99
+    real["fake"].account_server = "Other-Broker"
+    real["harness"].adapter.refresh_account()
+
+    with pytest.raises(RunStateStoreError, match="run_account_identity_unverified"):
+        run.snapshot()
+    recovered = run.recover(state=snapshot)
+    assert recovered["ok"] is False
+    assert "immutable run identity" in recovered["recovery"]["detail"]
+    assert run._run_account_identity == original_identity
 
 
 def test_recovery_refuses_a_different_account_identity(real):

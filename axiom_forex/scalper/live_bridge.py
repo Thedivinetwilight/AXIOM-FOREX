@@ -42,6 +42,10 @@ from .live_approval import (
 from .live_intent import SCHEMA_V3, IntentError, ScalperLiveIntent
 
 KIND = "AX_SCALPER_LIVE_PROPOSAL"
+#: Written by the selected-terminal explicit account-switch boundary. A signed
+#: review at or before this instant can never authorize the target account.
+ACCOUNT_SWITCH_APPROVAL_EPOCH_ID = "axiom-account-switch-approval-epoch"
+ACCOUNT_SWITCH_APPROVAL_EPOCH_KIND = "MT5_ACCOUNT_SWITCH_EPOCH"
 REVIEW_PHRASE = "REVIEW THIS EXACT LIVE PLAN"
 FRAME_ALIASES: dict[str, str] = {
     "M1": "1m", "1M": "1m", "1m": "1m", "5m": "5m", "15m": "15m",
@@ -356,6 +360,17 @@ class ScalperLiveIntentBridge:
         self._stack_prepared = bool(prepare and ready)
         self._stack_key = key if self._stack_prepared else ""
         return ""
+
+    def invalidate_account_switch(self) -> None:
+        """Release non-durable one-shot ownership at an explicit account switch.
+
+        The adapter writes the durable approval epoch; this method only drops the
+        owner-thread/planning objects that were built against the account being
+        left.  It never writes an order, retries a request, or treats a target
+        account as approved.
+        """
+
+        self._close_one_shot()
 
     def _close_one_shot(self) -> None:
         """Release the one-shot owner-thread stack after a terminal decision."""
@@ -906,6 +921,30 @@ class ScalperLiveIntentBridge:
             )
             if not approval.valid:
                 return {}, f"signed_approval_invalid:{approval.reason}"
+            # A selected-terminal explicit account-switch attempt consumes every
+            # pre-existing signed approval. The epoch is durable so a restart or
+            # a new bridge instance cannot revive a review made for the account
+            # that was left. An unreadable/malformed epoch closes this gate.
+            try:
+                epoch = self.repository.get_snapshot(ACCOUNT_SWITCH_APPROVAL_EPOCH_ID)
+                if epoch is not None:
+                    if (
+                        not isinstance(epoch, Mapping)
+                        or epoch.get("kind") != ACCOUNT_SWITCH_APPROVAL_EPOCH_KIND
+                    ):
+                        raise ValueError("invalid_switch_epoch")
+                    instant = datetime.fromisoformat(
+                        str(epoch.get("at") or "").replace("Z", "+00:00")
+                    )
+                    reviewed = datetime.fromisoformat(
+                        str(approval.reviewed_at or "").replace("Z", "+00:00")
+                    )
+                    if instant.tzinfo is None or reviewed.tzinfo is None:
+                        raise ValueError("invalid_switch_epoch_timezone")
+                    if reviewed <= instant:
+                        return {}, "signed_approval_predates_account_switch"
+            except Exception:
+                return {}, "account_switch_approval_epoch_unavailable"
         return {"intent": intent, "evidence": verdict, "identity": identity,
                 "plan": plan, "values": values}, ""
 

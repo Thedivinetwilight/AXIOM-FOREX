@@ -447,16 +447,20 @@ class MT5Terminal:
         if not bool(getattr(candidate, "selectable", False)):
             raise MT5TerminalUnavailable("mt5_terminal_path_unavailable")
 
-    def connect(self, *, password: str | None = None) -> MT5TerminalStatus:
-        """Open the already-running terminal session.  Sends no order of any kind."""
+    def _connect_existing_terminal(self) -> MT5TerminalStatus:
+        """Attach to the proven already-running process and read its identity.
+
+        This internal primitive deliberately does *not* authenticate or choose an
+        account.  ``connect()`` applies the normal configured-identity check on
+        top; the only other caller is the explicit account-switch boundary, which
+        must first read the currently selected terminal before it can safely ask
+        the official API to change anything.  Both paths retain the same
+        already-running and selected-path proof before ``initialize()``.
+        """
 
         result = self.settings.validate()
         if not result.valid:
             raise MT5TerminalUnavailable("mt5_settings_invalid", result.reason)
-        if password:
-            # This integration deliberately has no sign-in path.  The terminal
-            # must be opened and signed in by the operator before AXIOM connects.
-            raise MT5TerminalUnavailable("mt5_existing_session_required")
         self._require_running_terminal()
         kwargs: dict[str, Any] = {"timeout": int(self.settings.timeout_ms)}
         try:
@@ -477,11 +481,21 @@ class MT5Terminal:
         if not status.terminal_connected:
             self.disconnect()
             raise MT5TerminalUnavailable("mt5_terminal_not_connected")
+        return status
+
+    def connect(self, *, password: str | None = None) -> MT5TerminalStatus:
+        """Open the already-running terminal session.  Sends no order of any kind."""
+
+        if password:
+            # Normal Connect deliberately has no sign-in path.  The terminal
+            # must be opened and signed in by the operator before AXIOM connects.
+            raise MT5TerminalUnavailable("mt5_existing_session_required")
+        status = self._connect_existing_terminal()
         if status.account_login != int(self.settings.account_login):
             self.disconnect()
             raise MT5TerminalUnavailable(
                 "mt5_account_mismatch",
-                f"terminal={status.account_login} configured={self.settings.account_login}",
+                "the terminal login differs from the configured login",
             )
         if status.account_server.strip().lower() != self.settings.server.strip().lower():
             self.disconnect()
@@ -490,6 +504,17 @@ class MT5Terminal:
                 f"terminal={status.account_server} configured={self.settings.server}",
             )
         return status
+
+    def connect_for_explicit_account_switch(self) -> MT5TerminalStatus:
+        """Read a selected terminal before a guarded, explicit account switch.
+
+        This is intentionally not a general relaxed Connect mode: it neither
+        reads a credential nor calls ``login``.  The caller must prove the same
+        selected process before and after the later explicit login request, and
+        must verify the configured target identity before reporting success.
+        """
+
+        return self._connect_existing_terminal()
 
     def disconnect(self) -> None:
         if not self._connected:

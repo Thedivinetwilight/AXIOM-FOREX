@@ -39,9 +39,9 @@ import re
 from dataclasses import dataclass, replace
 from os import getpid as _getpid
 from os import name as _os_name
+from ntpath import normpath as _windows_normpath
 from os.path import basename as _basename
 from os.path import dirname as _dirname
-from os.path import normpath as _normpath
 from typing import Any, Callable, Iterable, Sequence
 
 from ...config.mt5 import MT5Settings
@@ -58,11 +58,16 @@ def normalise_terminal_path(path: Any) -> str:
     text = str(path or "").strip().strip("'\"")
     if not text:
         return ""
-    # Folded explicitly rather than through ``os.path.normcase``: the comparison
-    # must behave the same on every host, so the rule tests run under is the rule
-    # Windows applies.  Only the *comparison* is case-insensitive; the path that
-    # is passed to ``initialize`` keeps the case the operator's file has.
-    return _normpath(text.replace("\\", "/")).lower()
+    # Use the Windows path algorithm explicitly rather than the host's
+    # ``os.path`` implementation.  The test suite runs on non-Windows hosts,
+    # while the paths being compared always identify a Windows executable;
+    # ``posixpath.normpath`` and ``ntpath.normpath`` otherwise return different
+    # separator spellings for the same terminal.  The comparison key always uses
+    # forward slashes after Windows normalization, regardless of the host OS.
+    # Only the *comparison* is case-insensitive; the original path passed to
+    # ``initialize`` remains exactly as Windows reported it.
+    normalized = _windows_normpath(text.replace("/", "\\"))
+    return normalized.replace("\\", "/").lower()
 
 
 def _masked_window_title(value: Any) -> str:

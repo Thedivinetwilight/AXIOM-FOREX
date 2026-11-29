@@ -11,9 +11,9 @@ The rules these tests exist to protect:
   there and cannot be confirmed;
 * **explicit connect / disconnect** -- no rendering, polling, or timer opens a
   session, and nothing reconnects after a disconnect;
-* **POST allowlist** -- the setup actions plus the two execution-mode actions
-  exist; there is no order, arming, account-switch, or broker-settings handler
-  anywhere, and switching mode never places an order;
+* **POST allowlist** -- setup/mode actions plus one narrow configured-account
+  switch exist; there is no generic order, account-target, credential, or
+  broker-settings handler, and switching mode never places an order;
 * **secret redaction** -- no password, token, or account number reaches a page,
   a log line, or a response body.
 
@@ -642,6 +642,9 @@ def test_the_post_allowlist_is_exactly_the_setup_mode_and_live_actions():
         # connects nothing, and is refused while a session is open.
         "select-terminal",
         "clear-terminal",
+        # The one selected-terminal switch targets only the configured account,
+        # takes no account or credential fields, and is independently guarded.
+        "switch-configured-account",
         "acknowledge-sign-in",
         "confirm",
         "unconfirm",
@@ -789,7 +792,7 @@ def test_the_post_allowlist_is_exactly_the_setup_mode_and_live_actions():
     }
 
 
-def test_no_post_action_can_trade_arm_or_switch_accounts():
+def test_no_post_action_can_trade_or_accept_a_generic_account_switch_target():
     forbidden = {
         "orders",
         "order",
@@ -812,6 +815,7 @@ def test_no_post_action_can_trade_arm_or_switch_accounts():
         "market-access-token",
     }
     assert not (POST_ACTIONS & forbidden)
+    assert "switch-configured-account" in POST_ACTIONS
     assert not (set(GET_ROUTES) & {f"/{name}" for name in forbidden})
 
     app = app_for(confirmed_live_app().wizard)

@@ -83,6 +83,7 @@ class FakeMT5:
         ticks: Sequence[Mapping[str, Any]] | None = None,
         rates: Sequence[Mapping[str, Any]] | None = None,
         positions: Sequence[Mapping[str, Any]] | None = None,
+        orders: Sequence[Mapping[str, Any]] | None = None,
         history_orders: Sequence[Mapping[str, Any]] | None = None,
         history_deals: Sequence[Mapping[str, Any]] | None = None,
         #: The process this terminal models, as the official ``terminal_info``
@@ -116,6 +117,9 @@ class FakeMT5:
         self.ticks = [dict(item) for item in (ticks or [])]
         self.rates = [dict(item) for item in (rates or [])]
         self.positions = [dict(item) for item in (positions or [])]
+        #: Pending broker orders, distinct from order/deal history. Account-switch
+        #: coverage uses this to prove AXIOM refuses rather than cancelling them.
+        self.orders = [dict(item) for item in (orders or [])]
         self.history_orders = [dict(item) for item in (history_orders or [])]
         self.history_deals = [dict(item) for item in (history_deals or [])]
         self.terminal_path = str(terminal_path)
@@ -125,6 +129,10 @@ class FakeMT5:
         self.initialize_result = True
         self.initialize_calls: list[tuple[str, dict[str, Any]]] = []
         self.login_calls: list[dict[str, Any]] = []
+        #: The explicit-switch fake can model a successful API reply that either
+        #: does or does not change the terminal's subsequent account readback.
+        self.login_result = True
+        self.login_updates_identity = True
         self.shutdown_calls = 0
         self.send_requests: list[dict[str, Any]] = []
         #: Each entry is a result dict, ``None`` (module returns None), or a
@@ -144,6 +152,7 @@ class FakeMT5:
         self.protection_requests: list[dict[str, Any]] = []
         self.mirror_protection_modifications = True
         self.fail_positions_get = False
+        self.fail_orders_get = False
         self.default_send_result: Any = {
             "retcode": 10009,
             "order": 7001,
@@ -194,9 +203,21 @@ class FakeMT5:
         self.initialize_calls.append((path, dict(kwargs)))
         return self.initialize_result
 
-    def login(self, login: int, password: str | None = None, server: str | None = None) -> bool:
-        self.login_calls.append({"login": login, "server": server})
-        return True
+    def login(
+        self,
+        login: int,
+        password: str | None = None,
+        server: str | None = None,
+        timeout: int | None = None,
+    ) -> bool:
+        # Deliberately never record the password: tests assert that no secret can
+        # escape through fake call history, logs, or UI state.
+        self.login_calls.append({"login": login, "server": server, "timeout": timeout})
+        if self.login_result and self.login_updates_identity:
+            self.account_login = int(login)
+            if server is not None:
+                self.account_server = str(server)
+        return bool(self.login_result)
 
     def shutdown(self) -> None:
         self.shutdown_calls += 1
@@ -422,7 +443,10 @@ class FakeMT5:
         return tuple(rows)
 
     def orders_get(self, **kwargs: Any):
-        return ()
+        if self.fail_orders_get:
+            self.last_error_value = (4401, "orders unavailable")
+            return None
+        return tuple(_ns(**item) for item in self.orders)
 
     # -- history --------------------------------------------------------
 

@@ -145,6 +145,22 @@ CONNECT_FAILURE_HELP: dict[str, tuple[str, str]] = {
         "Disconnect and Connect again. If the server name in the document is wrong, "
         "correct the document -- AXIOM never renames it for you.",
     ),
+    "mt5_account_switch_unverified": (
+        "The explicit configured-account switch did not read back that account from "
+        "the selected terminal.",
+        "Verify the selected terminal, its account and its server, resolve broker exposure, "
+        "then explicitly reconnect or retry. LIVE remains blocked until a fresh readback.",
+    ),
+    "mt5_account_switch_positions_open": (
+        "The selected terminal has open broker positions.",
+        "Manage or close those positions independently and reconcile before switching. "
+        "AXIOM did not close or move any position.",
+    ),
+    "mt5_account_switch_orders_open": (
+        "The selected terminal has open broker orders.",
+        "Resolve those broker orders independently and reconcile before switching. "
+        "AXIOM did not cancel any order.",
+    ),
     "mt5_terminal_not_connected": (
         "The terminal answered but is not connected to a broker.",
         "Press Connect in MetaTrader 5, wait for the connection indicator to turn "
@@ -340,7 +356,12 @@ def collect_blockers(facts: PreflightFacts) -> list[LiveBlocker]:
                 category=CATEGORY_ENVIRONMENT,
                 where=WHERE_MACHINE,
             )
-        if not bool(getattr(environment, "terminal_found", True)):
+        # The terminal-path probe is Windows-specific.  On another platform its
+        # result is not evidence that an MT5 install is missing; the actionable
+        # blocker is already ``not_windows`` above.
+        if bool(getattr(environment, "is_windows", True)) and not bool(
+            getattr(environment, "terminal_found", True)
+        ):
             add(
                 "mt5_terminal_not_found",
                 "MetaTrader 5 terminal not found",

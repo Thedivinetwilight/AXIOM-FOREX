@@ -14,6 +14,7 @@ from decimal import Decimal
 import pytest
 from axiom_forex.brokers.mt5.terminals import (
     MT5TerminalChoiceRefused,
+    RunningTerminal,
     TerminalCandidate,
     TerminalChoice,
     attach_path_problem,
@@ -33,13 +34,35 @@ from axiom_forex.brokers.mt5.terminal import MT5Error
 # ---------------------------------------------------------------------------
 
 
-def test_normalise_terminal_path_is_case_insensitive():
-    assert normalise_terminal_path("C:/Program Files/MT5/terminal64.exe") == (
-        "c:/program files/mt5/terminal64.exe"
+@pytest.mark.parametrize(
+    "spelling",
+    (
+        "C:/Program Files/MT5/terminal64.exe",
+        r"c:\Program Files\MT5\terminal64.exe",
+        r"C:\\Program Files\\MT5\\.\\terminal64.exe",
+    ),
+)
+def test_normalise_terminal_path_is_windows_stable(spelling):
+    """Windows executable keys never depend on the host running the tests."""
+
+    assert normalise_terminal_path(spelling) == "c:/program files/mt5/terminal64.exe"
+
+
+def test_windows_slash_and_backslash_spellings_group_one_terminal():
+    candidates = build_candidates(
+        (
+            RunningTerminal(
+                pid=101,
+                executable_path=r"C:\MT5\terminal64.exe",
+            ),
+        ),
+        configured_path="C:/MT5/terminal64.exe",
     )
-    assert normalise_terminal_path("C:\\\\Program Files\\\\MT5\\\\terminal64.exe") == (
-        "c:/program files/mt5/terminal64.exe"
-    )
+
+    assert len(candidates) == 1
+    assert candidates[0].path_key == "c:/mt5/terminal64.exe"
+    assert candidates[0].selectable
+    assert resolve(candidates, r"c:\mt5\terminal64.exe#101").pid == 101
 
 
 def test_discover_running_terminals_filters_non_terminals():
@@ -73,10 +96,10 @@ def test_unknown_process_path_is_visible_but_not_selectable():
 def test_build_candidates_groups_and_flags_ambiguity():
     running = (
         # distinct path
-        type("RT", (), {"pid": 1, "executable_path": "C:/MT5/terminal64.exe", "path_key": "c:/mt5/terminal64.exe", "label": "MT5 1"})(),
-        # duplicate path
-        type("RT", (), {"pid": 2, "executable_path": "C:/Pepperstone/terminal64.exe", "path_key": "c:/pepperstone/terminal64.exe", "label": "MT5 2"})(),
-        type("RT", (), {"pid": 3, "executable_path": "C:/Pepperstone/terminal64.exe", "path_key": "c:/pepperstone/terminal64.exe", "label": "MT5 3"})(),
+        RunningTerminal(pid=1, executable_path="C:/MT5/terminal64.exe"),
+        # duplicate path, intentionally using the alternate Windows spelling
+        RunningTerminal(pid=2, executable_path=r"C:\Pepperstone\terminal64.exe"),
+        RunningTerminal(pid=3, executable_path="C:/Pepperstone/terminal64.exe"),
     )
     candidates = build_candidates(
         running, configured_path="C:/MT5/terminal64.exe"
@@ -278,6 +301,45 @@ def test_session_selection_reaches_adapter_binding():
     source.disconnect()
 
 
+def test_adapter_fails_closed_when_selected_process_evidence_is_unreadable():
+    """A process-table exception cannot degrade into unbound terminal adoption."""
+
+    from app.audit.log import InMemoryAuditLog
+    from axiom_forex.brokers.mt5.adapter import MT5PasswordStore, MT5TradingAdapter
+    from axiom_forex.brokers.mt5.terminal import MT5Error, MT5Terminal
+    from axiom_forex.database.repository import ForexRepository
+
+    fake = FakeMT5(terminal_path="C:/MT5/terminal64.exe", terminal_pid=101)
+    settings = MT5Settings(
+        terminal_path="C:/MT5/terminal64.exe",
+        server="Broker-Demo",
+        account_login=55500123,
+        mode=MT5ExecutionMode.TRADING_ENABLED,
+    )
+    shared = MT5Terminal(settings, module=fake)
+    shared.connect()
+    repository = ForexRepository(":memory:")
+    adapter = MT5TradingAdapter(
+        settings=settings,
+        password_store=MT5PasswordStore(settings=settings, vault=None),
+        repository=repository,
+        audit_log=InMemoryAuditLog(),
+        module=fake,
+        terminal_factory=lambda: shared,
+        terminal_selection_factory=lambda: (_ for _ in ()).throw(RuntimeError("probe")),
+    )
+    try:
+        with pytest.raises(MT5Error) as excinfo:
+            adapter.connect()
+        assert getattr(excinfo.value, "reason", "") == "mt5_terminal_probe_failed"
+        assert adapter.connected is False
+        assert fake.send_requests == []
+        assert fake.check_requests == []
+    finally:
+        shared.disconnect()
+        repository.close()
+
+
 def test_selected_session_and_live_adapter_share_one_terminal():
     """The selected observation terminal is the adapter's only execution route."""
 
@@ -326,6 +388,49 @@ def test_selected_session_and_live_adapter_share_one_terminal():
 
     adapter.disconnect()
     repo.close()
+
+
+def test_selected_terminal_account_mismatch_is_not_adopted_or_claimed():
+    """Choosing a process never bypasses the configured account identity."""
+
+    configured_path = "C:/MT5/terminal64.exe"
+    selected_path = "C:/Other Broker/terminal64.exe"
+    fake = FakeMT5(
+        account_login=44556677,
+        account_server="Other-Broker",
+        terminal_path=selected_path,
+        terminal_pid=202,
+    )
+    settings = MT5Settings(
+        terminal_path=configured_path,
+        server="Broker-Demo",
+        account_login=55500123,
+        mode=MT5ExecutionMode.TRADING_ENABLED,
+    )
+    source = MT5ObservationSource(
+        settings=settings,
+        module=fake,
+        process_lister=lambda: [(101, configured_path), (202, selected_path)],
+    )
+    selected_key = next(
+        item["key"]
+        for item in source.terminals()["candidates"]
+        if item["executable_path"] == selected_path
+    )
+    source.select_terminal(selected_key)
+
+    with pytest.raises(Exception) as exc:
+        source.connect()
+
+    assert getattr(exc.value, "reason", "") == "mt5_account_mismatch"
+    assert str(settings.account_login) not in getattr(exc.value, "detail", "")
+    assert str(fake.account_login) not in getattr(exc.value, "detail", "")
+    assert fake.initialize_calls == [(selected_path, {"timeout": settings.timeout_ms})]
+    assert fake.shutdown_calls == 1
+    assert fake.login_calls == []
+    assert fake.send_requests == []
+    assert source.terminal is None
+    assert source.snapshot() == {"connected": False}
 
 
 def test_session_selection_clear_restores_configured():
@@ -457,6 +562,124 @@ def test_adapter_does_not_fallback_to_a_new_terminal_for_a_selection():
     assert exc.value.reason == "mt5_selected_terminal_not_connected"
     assert fake.initialize_calls == []
     repo.close()
+
+
+def test_adapter_reports_changed_server_but_never_adopts_it_for_execution():
+    """A same-login server change is still a different account identity."""
+
+    from app.audit.log import InMemoryAuditLog
+    from axiom_forex.brokers.mt5.adapter import MT5PasswordStore, MT5TradingAdapter
+    from axiom_forex.database.repository import ForexRepository
+
+    settings = MT5Settings(
+        terminal_path="C:/MT5/terminal64.exe",
+        server="Broker-Demo",
+        account_login=55500123,
+        mode=MT5ExecutionMode.TRADING_ENABLED,
+    )
+    fake = FakeMT5(
+        terminal_path=settings.terminal_path,
+        terminal_pid=101,
+        account_login=settings.account_login,
+        account_server=settings.server,
+    )
+    source = MT5ObservationSource(
+        settings=settings,
+        module=fake,
+        process_lister=lambda: [(101, settings.terminal_path)],
+    )
+    source.connect()
+    repo = ForexRepository(":memory:")
+    adapter = MT5TradingAdapter(
+        settings=settings,
+        password_store=MT5PasswordStore(settings=settings, vault=None),
+        repository=repo,
+        audit_log=InMemoryAuditLog(),
+        module=fake,
+        terminal_factory=lambda: source.terminal,
+        terminal_selection_factory=source.selection_binding,
+    )
+    adapter.connect()
+    adapter.arm_trading(confirm="ENABLE LIVE TRADING")
+    assert adapter.armed
+
+    # Model the operator changing the account in the terminal itself.  AXIOM
+    # reads the new identity but cannot route an order to it or re-arm it.
+    fake.account_server = "Broker-Other"
+    reported = adapter.refresh_account()
+
+    assert reported["server"] == "Broker-Other"
+    assert adapter.armed is False
+    assert adapter.status()["switch_identity_verified"] is False
+    assert adapter.status()["execution_authorised"] is False
+    with pytest.raises(MT5Error) as exc:
+        adapter.arm_trading(confirm="ENABLE LIVE TRADING")
+    assert exc.value.reason == "mt5_switched_identity_unverified"
+    assert fake.login_calls == []
+    assert fake.send_requests == []
+
+    adapter.disconnect()
+    repo.close()
+
+
+def test_account_refresh_refuses_lost_selected_process_binding():
+    """Account readback cannot silently continue after the selected path is ambiguous."""
+
+    from app.audit.log import InMemoryAuditLog
+    from axiom_forex.brokers.mt5.adapter import MT5PasswordStore, MT5TradingAdapter
+    from axiom_forex.database.repository import ForexRepository
+
+    settings = MT5Settings(
+        terminal_path="C:/MT5/terminal64.exe",
+        server="Broker-Demo",
+        account_login=55500123,
+        mode=MT5ExecutionMode.TRADING_ENABLED,
+    )
+    rows = [(101, settings.terminal_path)]
+    fake = FakeMT5(
+        terminal_path=settings.terminal_path,
+        terminal_pid=101,
+        account_login=settings.account_login,
+        account_server=settings.server,
+    )
+    source = MT5ObservationSource(
+        settings=settings,
+        module=fake,
+        process_lister=lambda: rows,
+    )
+    source.select_terminal(source.terminals()["candidates"][0]["key"])
+    source.connect()
+    repo = ForexRepository(":memory:")
+    adapter = MT5TradingAdapter(
+        settings=settings,
+        password_store=MT5PasswordStore(settings=settings, vault=None),
+        repository=repo,
+        audit_log=InMemoryAuditLog(),
+        module=fake,
+        terminal_factory=lambda: source.terminal,
+        terminal_selection_factory=source.selection_binding,
+    )
+    try:
+        adapter.connect()
+        adapter.arm_trading(confirm="ENABLE LIVE TRADING")
+        rows.append((202, settings.terminal_path))
+
+        with pytest.raises(MT5Error) as exc:
+            adapter.refresh_account()
+
+        assert exc.value.reason == "mt5_terminal_ambiguous"
+        # The old local arm remains visible for audit, but it is never reported
+        # as executable while the selected process cannot be proven.
+        status = adapter.status()
+        assert status["armed"] is True
+        assert status["armed_account_matches_current"] is False
+        assert status["execution_authorised"] is False
+        assert status["terminal_selection_problem"]["reason"] == "mt5_terminal_ambiguous"
+        assert fake.login_calls == []
+        assert fake.send_requests == []
+    finally:
+        adapter.disconnect()
+        repo.close()
 
 
 def test_adapter_refuses_new_same_path_process_before_submit():
@@ -653,6 +876,23 @@ def test_setup_page_renders_chooser_and_actions():
     assert "more than one process shares" in page_html
     assert "select-terminal" in page_html
     assert "clear-terminal" not in page_html  # nothing selected yet
+    assert "Switch to configured account" in page_html
+    assert "switch_confirmation" in page_html
+    assert "switch_login" not in page_html
+    assert "switch_password" not in page_html
+
+    # The control carries only a fixed phrase. With no live controller wired,
+    # it cannot fall back to a terminal login or expose a credential field.
+    status, _location, message = app.act(
+        "switch-configured-account",
+        {
+            "nonce": [app.nonce],
+            "switch_confirmation": ["SWITCH TO CONFIGURED MT5 ACCOUNT"],
+        },
+    )
+    assert status == 409
+    assert "unavailable" in message.lower()
+    assert fake.login_calls == []
 
     payload = source.terminals()
     # select the unambiguous terminal

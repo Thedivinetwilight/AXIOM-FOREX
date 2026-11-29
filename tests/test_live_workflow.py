@@ -674,8 +674,11 @@ def test_a_switch_after_arming_refuses_the_order_it_was_armed_for(live, fake, te
     # The operator changes account in the terminal behind AXIOM's back.
     fake.account_login = 99900001
     live.adapter.refresh_account()
-    assert live.adapter.armed is True, "a switch is the operator's act; it does not disarm"
+    # The displayed account is refreshed truthfully, but no existing authority
+    # can carry across an unverified terminal-side account change.
+    assert live.adapter.armed is False
     assert live.adapter.status()["armed_account_matches_current"] is False
+    assert live.adapter.status()["switch_identity_verified"] is False
 
 
 def _page_app(live_controller, qualification):
