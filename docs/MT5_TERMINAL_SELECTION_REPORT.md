@@ -83,9 +83,9 @@ All verification used `tests.fake_mt5.FakeMT5`; no real terminal was contacted, 
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest -q tests/test_terminal_selection.py` | **18 passed** |
-| `python -m pytest -q tests/test_mt5_adapter.py tests/test_mt5_session.py tests/test_paper_live_data.py tests/test_symbol_coverage.py` | **194 passed** |
-| `python -m pytest -q` | **2475 passed, 1 failed** in 557.29 s |
+| `/tmp/venv/bin/python -m pytest -q tests/test_terminal_selection.py` | **19 passed** |
+| `/tmp/venv/bin/python -m pytest -q tests/test_terminal_selection.py tests/test_mt5_adapter.py tests/test_mt5_session.py tests/test_paper_live_data.py tests/test_symbol_coverage.py tests/test_workstation_mode.py tests/test_workstation_ui.py tests/test_workstation_redesign.py tests/test_workstation_launch.py tests/test_workstation_runner_wiring.py` | **388 passed** |
+| `/tmp/venv/bin/python -m pytest -q` | **2476 passed, 1 failed** in 590.35 s |
 | `python -m axiom_forex.workstation.launch --help` | Passed |
 | `python -m py_compile` on changed MT5/workstation modules | Passed |
 
