@@ -30,6 +30,11 @@ render whatever a terminal said.
 
 from __future__ import annotations
 
+#: Marker stamped onto every served AXIOM surface.  It is deliberately a stable
+#: product-facing identifier rather than a CSS implementation detail: route-level
+#: checks use it to prove a screen belongs to the shared Signal Grid system.
+DESIGN_SYSTEM_VERSION = "signal-grid-v2"
+
 STYLES = """
 :root{
   color-scheme:dark;
@@ -158,7 +163,7 @@ hr{border:0;border-top:1px solid var(--line);margin:var(--s4) 0}
 .col--aside{position:sticky;top:88px;gap:var(--s3);align-self:start}
 
 /* ----------------------------------------------------------- command deck */
-.deck{background:linear-gradient(180deg,var(--surface-2),var(--surface));
+.deck{background:var(--surface);
   border:1px solid var(--line-2);border-top:2px solid var(--line-strong);
   border-radius:var(--r-md);box-shadow:var(--shadow);overflow:hidden}
 .deck--live{border-top-color:var(--live-accent)}
@@ -645,9 +650,154 @@ fieldset.field>legend{font-size:11.5px;font-weight:600;color:var(--ink-2);paddin
   *{transition-duration:.01ms!important;animation-duration:.01ms!important}
   .spinner{animation:none;border-top-color:var(--line-strong)}
 }
+
+/* ================================================================ Signal Grid
+   Signal Grid is the current workstation surface. Existing semantic component
+   markup deliberately resolves through this one layer, so every route inherits
+   the same chrome, planes, controls and responsive rhythm without client-side
+   code or a second template. The version is stamped into each document by
+   shell.document(). */
+html[data-design-system="signal-grid-v2"]{
+  background:
+    radial-gradient(circle at 8% -10%,rgba(79,131,232,.16),transparent 31rem),
+    radial-gradient(circle at 98% 0,rgba(240,106,114,.09),transparent 25rem),
+    var(--rail);
+}
+body.app-frame{
+  min-height:100vh;
+  background:
+    linear-gradient(90deg,rgba(79,131,232,.025) 1px,transparent 1px) 0 0/32px 32px,
+    linear-gradient(rgba(79,131,232,.02) 1px,transparent 1px) 0 0/32px 32px,
+    var(--paper);
+}
+body.app-frame::before{
+  content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;
+  background:linear-gradient(180deg,rgba(255,255,255,.018),transparent 16rem);
+}
+
+/* The navigation is now a compact instrument console: identity on the left,
+   decisions in the middle, and the small set of session actions on the right. */
+.rail{
+  background:linear-gradient(100deg,#04080d 0%,#07111b 48%,#080c14 100%);
+  border-bottom:1px solid rgba(89,125,157,.42);
+  box-shadow:0 12px 28px rgba(0,0,0,.22),0 1px 0 rgba(255,255,255,.035) inset;
+}
+.rail-in{min-height:56px;gap:var(--s3)}
+.brand{position:relative;padding:7px 12px 7px 14px;gap:9px;border-left:2px solid var(--paper-accent)}
+.brand::before{content:"";position:absolute;left:-2px;top:8px;bottom:8px;width:2px;background:var(--paper-accent);box-shadow:0 0 13px var(--paper-accent)}
+.brand-mark{font-size:11px;letter-spacing:.2em}
+.brand-name{font-size:9.5px;letter-spacing:.12em}
+.rail-nav{gap:3px}
+.rail-nav a{min-height:32px;padding:5px 11px;border:1px solid transparent;color:var(--ink-3);letter-spacing:.01em}
+.rail-nav a:hover{border-color:var(--line-2);background:rgba(79,131,232,.09);color:var(--ink)}
+.rail-nav a[aria-current="page"]{border-color:rgba(79,131,232,.36);background:linear-gradient(180deg,rgba(79,131,232,.18),rgba(79,131,232,.06));box-shadow:inset 0 -2px 0 var(--paper-accent),0 0 0 1px rgba(79,131,232,.05)}
+.rail-nav a[aria-current="page"][data-lane="live"]{border-color:rgba(240,106,114,.36);background:linear-gradient(180deg,rgba(240,106,114,.17),rgba(240,106,114,.05));box-shadow:inset 0 -2px 0 var(--live-accent)}
+.rail-sep{height:24px;background:linear-gradient(180deg,transparent,var(--line-strong),transparent)}
+.rail-more>summary{min-height:32px;border:1px solid transparent}
+.rail-more>summary:hover,.rail-more[open]>summary{border-color:var(--line-2);background:rgba(79,131,232,.08)}
+.rail-more--current>summary{border-color:rgba(79,131,232,.3);background:rgba(79,131,232,.08)}
+.rail-more-panel{top:calc(100% + 8px);border-color:rgba(89,125,157,.52);background:linear-gradient(145deg,#101d29,#0a121a);box-shadow:0 24px 54px -24px #000,0 1px 0 rgba(255,255,255,.045) inset}
+.rail-end .btn{border-color:rgba(89,125,157,.48);background:rgba(255,255,255,.025)}
+
+/* The status strip is a thin telemetry tape, visually distinct from page
+   content.  Its words remain the primary carrier for lane and risk state. */
+.strip{top:56px;background:rgba(7,16,25,.94);backdrop-filter:blur(14px);border-bottom-color:rgba(89,125,157,.3)}
+.strip-in{min-height:34px;gap:5px var(--s4)}
+.strip-fact{padding:1px 0}
+.strip-fact:not(:first-child){padding-left:var(--s3);border-left:1px solid rgba(89,125,157,.25)}
+.lane{padding:3px 10px;border-radius:var(--r-xs);letter-spacing:.13em;box-shadow:0 1px 0 rgba(255,255,255,.04) inset}
+
+/* A page is a work plane, rather than a stack of unrelated cards. */
+.shell{padding-top:var(--s5);position:relative}
+.shell::before{content:"";position:absolute;top:0;left:var(--s5);right:var(--s5);height:1px;background:linear-gradient(90deg,transparent,var(--line-strong),transparent)}
+.page-head{position:relative;padding:var(--s3) 0 var(--s4);margin-bottom:var(--s5);border-bottom:1px solid rgba(89,125,157,.36)}
+.page-head::after{content:"";position:absolute;bottom:-1px;left:0;width:76px;height:2px;background:linear-gradient(90deg,var(--paper-accent),#8fb4ff);box-shadow:0 0 16px rgba(79,131,232,.65)}
+.page-head-main{gap:5px}
+.page-head .lede{max-width:104ch;color:var(--ink-2)}
+.kicker{color:var(--paper-accent-ink);letter-spacing:.16em}
+.page-actions{padding:4px;border:1px solid rgba(89,125,157,.27);border-radius:var(--r-md);background:rgba(9,18,27,.56)}
+.layout{gap:var(--s5)}
+.col{gap:var(--s5)}
+.col--aside{top:102px;gap:var(--s4)}
+
+/* Sections now use a ruled report surface with a signal edge.  The consistent
+   edge makes data-heavy pages scan as one system, while their headings remain
+   native h2 landmarks and not decorative card titles. */
+.section{position:relative;border-color:rgba(89,125,157,.38);border-radius:9px;background:linear-gradient(145deg,rgba(17,28,39,.94),rgba(10,17,25,.94));box-shadow:0 12px 28px -24px #000,0 1px 0 rgba(255,255,255,.035) inset}
+.section::before{content:"";position:absolute;top:12px;bottom:12px;left:0;width:2px;background:linear-gradient(180deg,transparent,var(--paper-accent),transparent);opacity:.8}
+.section--plain{background:transparent;border-color:transparent;box-shadow:none}
+.section--plain::before{display:none}
+.section-head{position:relative;padding:11px var(--s4) 10px;background:linear-gradient(90deg,rgba(79,131,232,.08),rgba(255,255,255,.012) 42%,transparent);border-bottom-color:rgba(89,125,157,.28)}
+.section-title .h h2{letter-spacing:.015em}
+.section-note{max-width:100ch}
+.section-body{padding:var(--s4)}
+.section-foot{background:rgba(0,0,0,.1);border-top-color:rgba(89,125,157,.22)}
+
+/* Command decks are a single raised control plane; a lane-specific signal line
+   differentiates PAPER, LIVE, warnings and healthy local checks without adding
+   duplicate decorative wording to the semantic heading. */
+.deck{border-color:rgba(89,125,157,.46);border-top-width:1px;border-radius:10px;background:linear-gradient(120deg,rgba(16,30,44,.98),rgba(9,16,24,.98));box-shadow:0 18px 38px -27px #000,0 1px 0 rgba(255,255,255,.05) inset}
+.deck::before{content:"";display:block;height:3px;background:linear-gradient(90deg,var(--line-strong),transparent 48%)}
+.deck--paper{border-left:3px solid var(--paper-accent);border-top-color:rgba(79,131,232,.55)}
+.deck--paper::before{background:linear-gradient(90deg,var(--paper-accent),transparent 48%)}
+.deck--live{border-left:3px solid var(--live-accent);border-top-color:rgba(240,106,114,.6)}
+.deck--live::before{background:linear-gradient(90deg,var(--live-accent),transparent 48%)}
+.deck--warn{border-left:3px solid var(--warn)}
+.deck--warn::before{background:linear-gradient(90deg,var(--warn),transparent 48%)}
+.deck--ok{border-left:3px solid var(--ok)}
+.deck--ok::before{background:linear-gradient(90deg,var(--ok),transparent 48%)}
+.deck-head{padding:11px var(--s4)}
+.deck-title h2{letter-spacing:.01em}
+.deck-readouts{background:rgba(3,9,14,.55);border-top-color:rgba(89,125,157,.25)}
+.ro{padding:10px var(--s4);border-right-color:rgba(89,125,157,.22)}
+.ro .v{font-size:19px}
+.deck-body{border-top-color:rgba(89,125,157,.25);padding:var(--s4)}
+.deck-foot{border-top-color:rgba(89,125,157,.22);background:rgba(0,0,0,.1)}
+
+/* Facts, figures and tables retain the same semantic markup, with a calmer
+   hierarchy and clearer row boundaries for an operator scanning quickly. */
+.facts dt,.facts dd{border-top-color:rgba(89,125,157,.19)}
+.facts dt{color:var(--ink-4);text-transform:uppercase;font-size:10px;letter-spacing:.075em}
+.stats,.kpi{border-color:rgba(89,125,157,.38);border-radius:9px;background:linear-gradient(100deg,rgba(15,27,39,.94),rgba(10,17,25,.94))}
+.stat,.kpi>div{border-right-color:rgba(89,125,157,.23)}
+.stat{padding:11px var(--s4)}
+.stat .v{font-size:21px}
+.kpi .v{font-size:16px}
+.table caption{padding:8px var(--s4);background:rgba(0,0,0,.12)}
+.table th,.table td{border-bottom-color:rgba(89,125,157,.22)}
+.table thead th{background:linear-gradient(180deg,#182838,#111d29);border-bottom-color:rgba(89,125,157,.42)}
+.table tbody tr:nth-child(even) td{background:rgba(255,255,255,.012)}
+tbody tr:hover td{background:rgba(79,131,232,.075)}
+
+/* Inputs and actions are deliberately tactile but retain native focus and
+   plain form POST behaviour.  The visual system does not introduce scripts. */
+.btn{border-color:rgba(89,125,157,.48);border-radius:4px;background:linear-gradient(180deg,rgba(31,47,62,.88),rgba(16,27,38,.88));box-shadow:0 1px 0 rgba(255,255,255,.055) inset,0 2px 6px rgba(0,0,0,.18)}
+.btn--ghost{background:rgba(255,255,255,.015)}
+.btn--primary{box-shadow:0 1px 0 rgba(255,255,255,.2) inset,0 0 14px rgba(79,131,232,.24)}
+.btn--danger{box-shadow:0 1px 0 rgba(255,255,255,.16) inset,0 0 14px rgba(240,106,114,.18)}
+.field input,.field select,.field textarea{border-color:rgba(89,125,157,.45);background:rgba(4,12,19,.73);box-shadow:0 1px 0 rgba(255,255,255,.025) inset}
+.field input:focus,.field select:focus,.field textarea:focus{box-shadow:0 0 0 3px rgba(143,180,255,.2)}
+.notice{border-color:rgba(89,125,157,.42);box-shadow:0 1px 0 rgba(255,255,255,.025) inset}
+.fold,.disclosure,.advanced{border-color:rgba(89,125,157,.34);background:linear-gradient(145deg,rgba(13,24,34,.95),rgba(9,16,23,.95))}
+.fold>summary,.disclosure>summary{background:rgba(79,131,232,.055)}
+
+@media (max-width:860px){
+  .rail-in{min-height:48px}
+  .strip{top:auto}
+  .col--aside{top:auto}
+}
+@media (max-width:620px){
+  .shell::before{left:var(--s3);right:var(--s3)}
+  .page-head{margin-bottom:var(--s4)}
+  .page-actions{border-left:0;border-right:0;border-radius:0;background:transparent}
+  .section::before{top:8px;bottom:8px}
+  .section-head{padding-left:var(--s3)}
+}
+
 @media print{
   .rail,.strip,.page-actions,.skip,.anchor-nav{display:none}
-  body{background:#fff;color:#111}
+  html[data-design-system="signal-grid-v2"],body,body.app-frame{background:#fff;color:#111}
+  body.app-frame::before{display:none}
   .section{border-color:#bbb;break-inside:avoid}
 }
 """

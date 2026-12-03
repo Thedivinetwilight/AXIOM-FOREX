@@ -3,7 +3,9 @@
 This guide describes the continuous REAL-only runner on `/live`. It never
 accepts a DEMO account. It uses the workstation's already-connected MT5 session
 and existing guarded adapter; it does not connect, switch accounts, or send on
-page load.
+page load. Normal Connect never changes the terminal account. The only exception
+is the Windows Setup page's separately guarded fixed-phrase **Switch to
+configured account** action, described in the MT5 integration guide.
 
 ## Current readiness
 
@@ -18,7 +20,9 @@ claim.
 
 The currently reported terminal account is DEMO. This lane will refuse it. Sign
 in to the intended REAL account in MetaTrader 5 yourself and confirm the server
-and account before using the runner. AXIOM does not switch accounts.
+and account before using the runner. Normal AXIOM Connect does not switch
+accounts; the single guarded Setup exception cannot proceed while this runner or
+its durable recovery state is open.
 
 ## Local LIVE configuration
 
@@ -126,6 +130,23 @@ positions unless you have verified their broker-side protection and accepted
 that local trailing/time management will stop until the exact state is
 recovered. Shutdown disarms new submissions, never flattens, and preserves the
 durable run-state file.
+
+## Guarded account switches and durable run state
+
+Do not use the Setup account-switch action while this owner is armed, running,
+paused, recovering, or still retains a stopped runtime handle; stop, reconcile,
+close, and restart the workstation first. Before the action can read the vault
+or call MT5 login, AXIOM verifies every known autonomous run-state file is the
+current schema, stopped, empty, internally consistent, and has no unknown
+journal sidecar. It then writes only an opaque local marker reserving the legacy
+run-state path for the current account. A verified target account uses a separate
+opaque sibling path. AXIOM binds that target path before it publishes the
+verified observation session, and every autonomous snapshot retains its immutable
+run-bound account identity; a changed terminal identity refuses persistence
+instead of relabeling recovery evidence. AXIOM never moves, rewrites, deletes,
+or adopts the legacy state, and malformed or unresolved state refuses the switch.
+A failed attempt keeps the marker, disconnects AXIOM's MT5 API session, and still
+requires a fresh Connect/review/arm before this runner can act.
 
 ## Updating and launching on Windows
 

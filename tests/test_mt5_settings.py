@@ -242,7 +242,12 @@ def test_spaced_server_matches_only_the_same_server_at_the_terminal():
     assert status.account_server == "Broker Name - Live"
     assert declared.server == "Broker Name - Live"
 
-    for reported in ("Broker-Name-Live", "Broker Name Live", "Broker Name - Live 2"):
+    for reported in (
+        "Broker-Name-Live",
+        "Broker Name Live",
+        "Broker Name - Live 2",
+        "broker name - live",
+    ):
         mismatched = MT5Terminal(
             declared, module=FakeMT5(account_server=reported)
         )

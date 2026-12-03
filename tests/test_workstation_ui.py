@@ -11,9 +11,9 @@ The rules these tests exist to protect:
   there and cannot be confirmed;
 * **explicit connect / disconnect** -- no rendering, polling, or timer opens a
   session, and nothing reconnects after a disconnect;
-* **POST allowlist** -- the setup actions plus the two execution-mode actions
-  exist; there is no order, arming, account-switch, or broker-settings handler
-  anywhere, and switching mode never places an order;
+* **POST allowlist** -- setup/mode actions plus one narrow configured-account
+  switch exist; there is no generic order, account-target, credential, or
+  broker-settings handler, and switching mode never places an order;
 * **secret redaction** -- no password, token, or account number reaches a page,
   a log line, or a response body.
 
@@ -638,7 +638,13 @@ def test_the_post_allowlist_is_exactly_the_setup_mode_and_live_actions():
     assert POST_ACTIONS == {
         "connect",
         "disconnect",
-        "acknowledge-sign-in",
+        # Which already-running terminal Connect attaches to: records a choice,
+        # connects nothing, and is refused while a session is open.
+        "select-terminal",
+        "clear-terminal",
+        # The one selected-terminal switch targets only the configured account,
+        # takes no account or credential fields, and is independently guarded.
+        "switch-configured-account",
         "confirm",
         "unconfirm",
         "symbols",
@@ -785,7 +791,7 @@ def test_the_post_allowlist_is_exactly_the_setup_mode_and_live_actions():
     }
 
 
-def test_no_post_action_can_trade_arm_or_switch_accounts():
+def test_no_post_action_can_trade_or_accept_a_generic_account_switch_target():
     forbidden = {
         "orders",
         "order",
@@ -808,6 +814,7 @@ def test_no_post_action_can_trade_arm_or_switch_accounts():
         "market-access-token",
     }
     assert not (POST_ACTIONS & forbidden)
+    assert "switch-configured-account" in POST_ACTIONS
     assert not (set(GET_ROUTES) & {f"/{name}" for name in forbidden})
 
     app = app_for(confirmed_live_app().wizard)
@@ -1026,7 +1033,7 @@ def test_connecting_state_is_rendered_with_a_status_role():
     assert "Connecting" in html
 
 
-def test_error_state_names_the_reason_and_offers_an_explicit_retry():
+def test_error_state_names_the_reason_and_routes_retry_to_connection_setup():
     ctx = build_context(
         platform=None, wizard=simulated_wizard(), page="overview", title="Overview", action_nonce="nonce"
     )
@@ -1041,7 +1048,8 @@ def test_error_state_names_the_reason_and_offers_an_explicit_retry():
     html = overview_page.render_overview(errored)
     assert "terminal_unavailable" in html
     assert "Open MetaTrader 5 first." in html
-    assert "Try again" in html
+    assert "Open connection setup" in html
+    assert "href='/setup'" in html
 
 
 def test_locked_session_reports_a_reason_instead_of_inventing_one():

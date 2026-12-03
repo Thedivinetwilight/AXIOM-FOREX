@@ -196,6 +196,7 @@ def build_live_workflow(
     platform_factory: Callable[[str], Any],
     feed_factory: Callable[[Any], Any],
     terminal_getter: Callable[[], Any],
+    terminal_selection_getter: Callable[[], dict[str, Any] | None] | None = None,
     provider_setup_path: str | Path | None,
     settings_path: str | Path | None = None,
     interval_seconds: int = 60,
@@ -247,6 +248,11 @@ def build_live_workflow(
         repository=repository,
         audit_log=audit_log,
         terminal_factory=terminal_getter,
+        # The operator's chosen running terminal, if one was chosen.  The
+        # adapter adopts only that process and re-checks the binding on every
+        # submission, so an order can never go through a terminal the
+        # observation session did not read.
+        terminal_selection_factory=terminal_selection_getter,
         lifecycle_lookup=armed_strategy.for_strategy,
     )
 
@@ -318,6 +324,170 @@ def build_live_workflow(
         live_interval_seconds=int(interval_seconds or 0),
         settings_path=settings_path,
     )
+
+    def switch_selected_terminal_to_configured_account(
+        invalidate_runtime: Callable[[], None],
+    ) -> Mapping[str, Any]:
+        """Bridge the one explicit switch to the shared observation session.
+
+        The browser never sees a credential or target account input. This closure
+        obtains only the terminal process the Setup source already selected,
+        invokes the adapter's serialized switch, and publishes a session only
+        after exact post-login readback. Any failure releases AXIOM's API session
+        and leaves the workstation in an error/unconfirmed state.
+        """
+
+        if market_session is None:
+            return {"ok": False, "reason": "mt5_account_switch_unavailable"}
+        source = getattr(market_session, "source", None)
+        begin = getattr(source, "begin_explicit_account_switch", None)
+        complete = getattr(source, "complete_explicit_account_switch", None)
+        abort = getattr(source, "abort_explicit_account_switch", None)
+        accept = getattr(market_session, "accept_explicit_account_switch", None)
+        fail = getattr(market_session, "fail_explicit_account_switch", None)
+        if not all(callable(item) for item in (begin, complete, abort, accept, fail)):
+            return {"ok": False, "reason": "mt5_account_switch_unavailable"}
+        was_connected = bool(getattr(market_session, "connected", False))
+
+        def prepare_autonomous_account_state(status: Any) -> Mapping[str, Any]:
+            """Reserve the old autonomous state path before MT5 login.
+
+            The autonomous host owns the on-disk run state, so the adapter gets
+            only a narrow callback rather than a file path or browser input. A
+            wired but unreadable host is a hard refusal; silently skipping it
+            could let a new account inherit legacy recovery state.
+            """
+
+            autonomous = getattr(live, "scalper_autonomous", None)
+            if autonomous is None:
+                return {"ok": True, "reason": "no_autonomous_run_state"}
+            prepare = getattr(autonomous, "prepare_account_switch", None)
+            if not callable(prepare):
+                raise RuntimeError("autonomous_state_isolation_unavailable")
+            result = prepare(status)
+            if not isinstance(result, Mapping) or result.get("ok") is not True:
+                raise RuntimeError("autonomous_state_isolation_refused")
+            return result
+
+        def complete_autonomous_account_state() -> Mapping[str, Any]:
+            autonomous = getattr(live, "scalper_autonomous", None)
+            if autonomous is None:
+                return {"ok": True, "reason": "no_autonomous_run_state"}
+            complete_state = getattr(autonomous, "complete_account_switch", None)
+            if not callable(complete_state):
+                raise RuntimeError("autonomous_state_isolation_unavailable")
+            result = complete_state()
+            if not isinstance(result, Mapping) or result.get("ok") is not True:
+                raise RuntimeError("autonomous_state_isolation_refused")
+            return result
+
+        def abort_autonomous_account_state() -> None:
+            autonomous = getattr(live, "scalper_autonomous", None)
+            abort_state = getattr(autonomous, "abort_account_switch", None)
+            if not callable(abort_state):
+                return
+            try:
+                abort_state()
+            except Exception:
+                # The adapter/session are already disconnected on this path.
+                # Keep that fail-closed result instead of masking it with a
+                # best-effort owner-thread cleanup failure.
+                pass
+
+        # Reuse an existing observation handle when present. It is already bound
+        # to the selected process; opening a second official MT5 connection would
+        # add no proof and could detach that binding. ``begin`` returns the same
+        # handle in this case, or creates the guarded bootstrap when disconnected.
+        terminal = None
+        state_prepared = False
+        try:
+            terminal = begin()
+            # This owner-thread preflight runs before the adapter takes its
+            # account-switch lock. Calling into an owner thread while that lock
+            # is held could deadlock behind an already-queued arm/start action.
+            # The pending latch it sets blocks any later autonomous arm/start
+            # until this switch completes or aborts.
+            before = terminal.status()
+            prepare_autonomous_account_state(before)
+            state_prepared = True
+            outcome = dict(
+                adapter.switch_to_configured_account(
+                    terminal,
+                    verify_selected_target=complete,
+                    invalidate_runtime=invalidate_runtime,
+                )
+                or {}
+            )
+        except Exception as exc:
+            reason = str(getattr(exc, "reason", "") or "")
+            if not reason:
+                reason = (
+                    "mt5_account_switch_unverified"
+                    if state_prepared
+                    else "mt5_account_switch_state_isolation_unavailable"
+                )
+            outcome = {
+                "ok": False,
+                "reason": reason,
+            }
+        if outcome.get("ok"):
+            try:
+                # The adapter has already proven the selected terminal and exact
+                # configured account, but the observation session is deliberately
+                # still unpublished. Bind the account-scoped autonomous state
+                # first so no consumer can observe a connected target account
+                # during the small interval in which its durable state is not
+                # yet proven isolated.
+                complete_autonomous_account_state()
+            except Exception:
+                try:
+                    adapter.disconnect(reason="account_switch_state_isolation_failed")
+                except Exception:
+                    pass
+                try:
+                    abort(terminal)
+                except Exception:
+                    pass
+                abort_autonomous_account_state()
+                fail("mt5_account_switch_state_isolation_unavailable")
+                return {
+                    "ok": False,
+                    "reason": "mt5_account_switch_state_isolation_unavailable",
+                }
+            try:
+                session_view = dict(accept() or {})
+            except Exception:
+                session_view = {}
+            if session_view.get("connected"):
+                return outcome
+            try:
+                adapter.disconnect(reason="account_switch_publish_failed")
+            except Exception:
+                pass
+            try:
+                abort(terminal)
+            except Exception:
+                pass
+            abort_autonomous_account_state()
+            fail("mt5_account_switch_unverified")
+            return {"ok": False, "reason": "mt5_account_switch_unverified"}
+        # A no-op requested while already safely connected must not tear down the
+        # existing verified session. Every other attempted/ambiguous switch is
+        # disconnected here, including vault/readback failure after invalidation.
+        if not (was_connected and outcome.get("reason") == "mt5_account_switch_not_needed"):
+            try:
+                adapter.disconnect(reason="explicit_account_switch_refused")
+            except Exception:
+                pass
+            try:
+                abort(terminal)
+            except Exception:
+                pass
+            abort_autonomous_account_state()
+            fail(str(outcome.get("reason") or "mt5_account_switch_unverified"))
+        return outcome
+
+    live.account_switcher = switch_selected_terminal_to_configured_account
 
     approval_path = (
         Path(scalper_approval_path)

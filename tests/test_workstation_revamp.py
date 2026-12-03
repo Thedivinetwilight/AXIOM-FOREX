@@ -1252,18 +1252,21 @@ def test_the_live_banner_says_a_state_and_not_a_colour(tmp_path):
     assert ">warn</span>" not in html
 
 
-def test_the_setup_page_counts_its_own_steps(tmp_path):
-    """It said "Seven plain steps" above a list of six."""
+def test_the_setup_page_leads_with_the_explicit_connection_workflow(tmp_path):
+    """Setup no longer claims a generic counted checklist it does not render."""
 
     from tests.test_workstation_ui import app_for, simulated_wizard
 
     html = app_for(simulated_wizard()).page("/setup")[1]
     text = _text(html)
 
-    assert "6 plain steps" in text
+    assert "MetaTrader 5 connection setup" in text
+    assert "Running MetaTrader 5 terminals" in text
+    assert "Connection profile" in text
+    assert "simulator has no MetaTrader 5 sign-in" in text
+    assert "Machine readiness" in text
+    assert "6 plain steps" not in text
     assert "Seven plain steps" not in text
-    # The count it prints is the count it renders.
-    assert "0 of 6 steps complete" in text
 
 
 def test_an_outstanding_condition_is_named_with_the_step_that_clears_it():
@@ -1525,7 +1528,7 @@ def test_every_home_page_note_names_the_control_it_is_about(tmp_path):
     items = re.findall(r"<li><strong>(.*?)</strong> (.*?)</li>", html, re.S)
     assert items, html
     labels = [re.sub(r"<[^>]+>", "", label) for label, _sentence in items]
-    assert any("Connect" in label for label in labels)
+    assert any("Open MT5 connection setup" in label for label in labels)
     assert any(label.startswith("Start paper trading") for label in labels)
     # The reason is inside the Start item, not loose in a shared paragraph.
     start = [sentence for label, sentence in items if label.startswith("Start paper trading")]

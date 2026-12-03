@@ -90,8 +90,9 @@ class Step:
 #: What each step means, in one sentence, before any status is known.
 STEP_WHY: dict[str, str] = {
     "connect": (
-        "AXIOM reads the MetaTrader 5 terminal you already have open and signed in. "
-        "It never logs in, and it never switches the account."
+        "Setup lists installed and running MetaTrader 5 terminals separately, binds "
+        "one explicit running process, and verifies server plus masked account after "
+        "a local sign-in request. Connection does not choose PAPER/LIVE or arm anything."
     ),
     "symbols": (
         "Only symbols the terminal reports both currency legs for can be used. "
@@ -511,9 +512,9 @@ def build(
                     status="CONNECTION REFUSED",
                     detail=f"{reason}{' — ' + hint if hint else ''}",
                     blockers=(f"{reason}",) if not hint else (),
-                    action_kind="form",
-                    action_target="connect",
-                    action_label="Try again",
+                    action_kind="link",
+                    action_target="/setup",
+                    action_label="Open connection setup",
                     links=(("Setup steps", "/setup"),),
                 )
             )
@@ -530,14 +531,14 @@ def build(
                         "Start the preview to see sample values, or launch on the Windows "
                         "machine that runs MetaTrader 5."
                         if simulated
-                        else "Open MetaTrader 5, sign in, then connect here."
+                        else "Open Setup to select a running terminal, save the local non-secret profile, and sign in with exact identity readback."
                     ),
-                    action_kind="form",
-                    action_target="connect",
+                    action_kind="form" if simulated else "link",
+                    action_target="connect" if simulated else "/setup",
                     action_label=(
                         "Start the simulator preview (not MT5)"
                         if simulated
-                        else "Connect (read-only)"
+                        else "Open connection setup"
                     ),
                     links=(("Setup steps", "/setup"),) if not simulated else (),
                 )

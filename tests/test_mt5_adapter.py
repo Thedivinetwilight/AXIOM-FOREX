@@ -358,23 +358,11 @@ def test_connect_reuses_an_existing_session_without_the_vault():
         instance.repository.close()
 
 
-def test_connect_uses_the_vault_only_when_the_session_is_not_logged_in():
+def test_connect_never_uses_the_vault_to_log_in_a_terminal():
+    """Even an old false setting cannot make AXIOM sign in on the operator's behalf."""
+
     fake = FakeMT5()
-    original = fake.initialize
-    calls: list[dict] = []
-
-    def initialize(path, **kwargs):
-        calls.append(kwargs)
-        if "password" not in kwargs:
-            fake.account_login = 0  # not logged in yet
-        else:
-            fake.account_login = 55500123
-        return original(path, **kwargs)
-
-    fake.initialize = initialize  # type: ignore[assignment]
     vault = FakeVault()
-    # Explicitly opting out of "use the existing terminal session" is the only
-    # case in which AXIOM may log in itself, and then only from the OS vault.
     settings = mt5_settings(use_existing_session=False)
     store = MT5PasswordStore(settings=settings, vault=vault)
     store.save(PASSWORD)
@@ -390,12 +378,11 @@ def test_connect_uses_the_vault_only_when_the_session_is_not_logged_in():
         clock=lambda: AT,
     )
     try:
-        adapter.connect()
-        assert calls[-1]["password"] == PASSWORD
-        assert calls[-1]["login"] == 55500123
-        assert calls[-1]["server"] == "Broker-Demo"
-        # The password is not retained by the adapter and never audited.
-        assert PASSWORD not in json.dumps(adapter.status(), default=str)
+        with pytest.raises(MT5SubmitRefused) as exc:
+            adapter.connect()
+        assert exc.value.reason == "mt5_existing_session_required"
+        assert fake.initialize_calls == []
+        assert fake.login_calls == []
         assert PASSWORD not in json.dumps(audit.events, default=str)
     finally:
         adapter.disconnect(reason="test")
@@ -1149,6 +1136,13 @@ def test_arming_requires_matching_account_and_server(harness):
             confirm="ENABLE LIVE TRADING 55500123",
         )
     assert server_error.value.reason == "mt5_arming_server_mismatch"
+    with pytest.raises(MT5SubmitRefused) as recased_server_error:
+        harness.adapter.arm_trading(
+            account_login=55500123,
+            server="broker-demo",
+            confirm="ENABLE LIVE TRADING 55500123",
+        )
+    assert recased_server_error.value.reason == "mt5_arming_server_mismatch"
 
 
 def test_observe_only_mode_cannot_arm():
@@ -1176,15 +1170,16 @@ def test_terminal_without_trading_permission_cannot_arm():
         instance.repository.close()
 
 
-def test_arming_without_naming_the_account(harness):
+def test_arming_without_naming_the_account_is_still_identity_bound(harness):
     harness.adapter.arm_trading(confirm="ENABLE LIVE TRADING")
     assert harness.adapter.armed is True
-    # The authorisation is not pinned to this account.
+    # An omitted acknowledgement does not turn authority into account-agnostic
+    # authority: a terminal-side identity change is shown and immediately
+    # revokes the existing arm.
     harness.fake.account_login = 77889900
     harness.adapter.refresh_account()
-    assert harness.adapter.armed is True
-    harness.adapter.disarm(reason="test")
     assert harness.adapter.armed is False
+    assert harness.adapter.status()["switch_identity_verified"] is False
 
 
 def test_arming_then_disarming(harness):
@@ -1753,7 +1748,7 @@ def test_arming_records_the_confirmed_fingerprint_and_reports_it():
         harness.repository.close()
 
 
-def test_a_switch_after_arming_keeps_arming_but_matches_nothing():
+def test_a_switch_after_arming_is_reported_but_revokes_execution():
     harness = build_harness()
     try:
         confirmed = harness.adapter.account_fingerprint()
@@ -1762,14 +1757,20 @@ def test_a_switch_after_arming_keeps_arming_but_matches_nothing():
         )
         harness.fake.account_login = 99999999
         harness.fake.trade_mode = 2
-        harness.adapter.refresh_account()
-        # No silent disarm: switching accounts is the operator's own act.
-        assert harness.adapter.armed is True
+        reported = harness.adapter.refresh_account()
+        # The newly observed account is visible in redacted form, but it is not
+        # silently adopted for execution and the old arm is gone.
+        assert reported["account_fingerprint"] == harness.adapter.account_fingerprint()
+        assert harness.adapter.armed is False
         assert harness.adapter.armed_account_matches_current is False
-        # ...and switching back restores the match without re-arming anything.
+        assert harness.adapter.status()["switch_identity_verified"] is False
+        # Switching back cannot restore authority without reconnecting the exact
+        # selected terminal and reading its configured account identity again.
         harness.fake.account_login = 55500123
         harness.fake.trade_mode = 0
         harness.adapter.refresh_account()
-        assert harness.adapter.armed_account_matches_current is True
+        with pytest.raises(MT5SubmitRefused) as exc:
+            harness.adapter.arm_trading(confirm="ENABLE LIVE TRADING")
+        assert exc.value.reason == "mt5_switched_identity_unverified"
     finally:
         harness.repository.close()

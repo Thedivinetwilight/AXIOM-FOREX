@@ -47,9 +47,11 @@ def test_the_paper_command_center_shows_the_whole_paper_flow():
     plain = unescape(re.sub(r"<[^>]+>", " ", html))
     assert "PAPER COMMAND CENTER" in plain
     assert "PAPER · SIMULATED FILLS" in plain
-    # Explicit observation control, not a hidden prerequisite on another page.
-    assert "action='/actions/connect'" in html
-    assert "Connect (observe only)" in plain or "Start simulator preview" in plain
+    # Connection stays explicit but is routed through the only credential-aware
+    # boundary instead of exposing a generic Connect form on this page.
+    assert "action='/actions/connect'" not in html
+    assert "href='/setup'" in html
+    assert "Open connection setup" in plain
     # The status ledger: label/value pairs, with unavailable values named rather
     # than zeroed.
     for label in (

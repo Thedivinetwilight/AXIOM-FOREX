@@ -8,27 +8,30 @@ of orders.
 
 What the cycle will not do:
 
-* it never asks for, reads, or carries a password (the terminal session is the
-  one the operator already opened, or the OS vault entry when one is configured);
-* it never switches accounts, logs in, or changes MT5 settings;
+* it never asks for, reads, or carries a password; normal session connection is
+  to the terminal the operator already opened;
+* it never switches accounts, logs in, or changes MT5 settings; the separately
+  confirmed workstation selected-terminal switch is outside this bounded cycle;
 * it never invents a pair, strategy, volume, stop, risk limit, or order: the
   spec, the strategy, the request, and the gate context are all supplied;
 * it never sends a probe order;
 * it never keeps a session open beyond its budget, and it always disconnects.
 
-The account is the one the operator has selected in the MT5 terminal.  The
-default policy, ``SELECTED_ACCOUNT``, routes eligible orders to that account
-whether it is demo or real, using one adapter and one workflow.  Account mode is
+The account is the one the operator selected in the MT5 terminal and that AXIOM
+verified at Connect.  The default policy, ``SELECTED_ACCOUNT``, can route
+eligible orders to that verified account whether it is demo or real, using one
+adapter and one workflow.  Account mode is
 detected, shown, and audited — it is reported, never used as a proxy for "may
 trade": the trading setting (``TRADING_ENABLED`` + an explicit arming call) is
 separate.
 
 ``DEMO_ONLY`` remains available as an explicit opt-in for a run that must never
 touch a real account; nothing defaults to it.  A switch of account inside the
-terminal is detected and audited, keeps the trading authorisation, drops the
-previous account's cached state, and revalidates the newly selected account's
-own currency, leverage, margin mode, symbols, and execution terms before any
-order is routed.
+terminal is detected and audited, but it never carries the prior trading
+authorisation across: AXIOM shows the new redacted identity, drops
+account-scoped caches, disarms, and requires disconnect/reconnect of the same
+selected terminal before a new arm can be considered.  No order is routed while
+that identity is unverified.
 """
 
 from __future__ import annotations
@@ -275,9 +278,9 @@ class MT5SessionCycle:
         if adapter.connected:
             try:
                 account = adapter.refresh_account()
-                # Read the account *and* validate its own terms: a switch must
-                # never inherit the previous account's currency, leverage,
-                # margin mode, symbols, or execution terms.
+                # Read the account and validate its own terms for display. A
+                # changed identity never inherits authority: the adapter revokes
+                # the arm and blocks all routing until disconnect/reconnect.
                 account_validation = adapter.validate_account_terms()
             except (MT5Error, MT5SubmitRefused) as exc:
                 self._block(

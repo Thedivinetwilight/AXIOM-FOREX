@@ -139,8 +139,10 @@ def test_a_cold_start_shows_the_five_steps_and_one_next_action(tmp_path):
     # PAPER is named, and LIVE is explicitly not started here.
     assert "PAPER · simulated fills" in text
     assert "LIVE is never started here" in text
-    # The only action on the page is the connect form.
-    assert "action='/actions/connect'" in html
+    # The live-terminal flow deliberately opens the narrow Setup sign-in boundary;
+    # it is not a generic credential-bearing Connect form on the start page.
+    assert "href='/setup'>Open connection setup</a>" in html
+    assert "action='/actions/connect'" not in html
     assert "catalog-paper-start" not in html
 
 
@@ -570,13 +572,13 @@ def test_the_guided_page_is_the_home_page_and_its_actions_are_allowlisted():
     assert NAV[0][0] == "autopilot"
     assert NAV[1][:2] == ("live", "/live")
     assert ("start", "/") in [entry[:2] for entry in NAV]
-    # What runs a session first, what monitors and sets it up next, and the
-    # rarely-visited pages last.
+    # Command and monitoring come first; connection/profile controls and research
+    # live behind the labelled disclosure rather than competing with run controls.
     assert [title for title, _keys in NAV_GROUPS] == [
-        "Run",
+        "Command",
         "Monitor",
-        "Set up",
-        "Advanced",
+        "Configure",
+        "Research",
     ]
     assert NAV_GROUPS[0][1][:2] == ("autopilot", "live")
     # Every navigation entry is in exactly one group, and every group names real

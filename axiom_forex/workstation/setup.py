@@ -1,9 +1,9 @@
-"""Guided first-run setup: six steps, derived from facts, never assumed.
+"""Guided first-run setup: six derived readiness steps, never assumed.
 
-The wizard is a pure function of three inputs -- the environment report, the
-observation session, and the operator's own choices -- so every state can be
-rendered and tested without a terminal.  It holds no secret, writes no file, and
-has no code path that can trade.
+The wizard holds no secret and has no code path that can trade.  The surrounding
+Setup page owns the explicit local connection form: it writes non-secret profile
+settings and passes transient password material directly to one selected-terminal
+request without placing it in this wizard, a snapshot, or durable state.
 
 Step statuses:
 
@@ -111,7 +111,7 @@ BLOCKER_WORDS: dict[str, tuple[str, int]] = {
     "metatrader5_package_missing": ("The MetaTrader5 package is not installed", 1),
     "mt5_terminal_not_found": ("No MetaTrader 5 terminal was found", 1),
     "settings_file_contains_secret": ("The settings file contains a secret", 1),
-    "settings_missing": ("mt5_settings.local.json has not been created", 1),
+    "settings_missing": ("the in-app MT5 connection profile has not been saved", 1),
     "simulated_session_only": ("This is the offline simulator, not a terminal", 2),
     "not_connected": ("The terminal is not connected", 3),
     "configuration_not_confirmed": ("The account and symbols are not confirmed", 5),
@@ -192,6 +192,17 @@ class SetupWizard:
 
     def reset_confirmation(self) -> SetupChoices:
         self.choices = replace(self.choices, confirmed=False, configured_at=None)
+        return self.choices
+
+    def reset_for_profile_change(self) -> SetupChoices:
+        """Discard choices whose facts belonged to the previous MT5 profile.
+
+        A selected symbol set and its confirmation are assertions about one
+        terminal/account observation. They must not become authority for a
+        replacement profile, even when their broker names happen to look alike.
+        """
+
+        self.choices = SetupChoices()
         return self.choices
 
     # -- derived --------------------------------------------------------
@@ -281,8 +292,9 @@ class SetupWizard:
             "is_demo": detected == "DEMO" and bool(account.get("sample", False)) is False,
             "is_real": detected == "REAL" and bool(account.get("sample", False)) is False,
             "note": (
-                "Detected from the terminal. AXIOM never switches accounts; if this is "
-                "not the account you meant, change it inside MetaTrader 5 and connect again."
+                "Detected from the terminal. If this is not the configured account, "
+                "use the guarded selected-terminal switch in Setup or change it inside "
+                "MetaTrader 5 and connect again."
             ),
         }
 
@@ -335,7 +347,7 @@ class SetupWizard:
                 title="Check this machine",
                 summary=(
                     "We look for Windows, a supported Python, the MetaTrader5 package, "
-                    "the MT5 terminal, and your local settings file."
+                    "and a MetaTrader 5 installation. Save the non-secret connection profile in Setup."
                 ),
                 status=COMPLETE if env.ready_to_connect else ACTION_REQUIRED,
                 detail="" if env.ready_to_connect else "Some prerequisites still need attention.",
@@ -345,30 +357,26 @@ class SetupWizard:
             )
         )
 
-        # 2. sign in through MT5 itself
-        signed_in = self.choices.login_acknowledged or self.live_terminal
+        # 2. explicit local Setup sign-in
+        signed_in = self.live_terminal
         steps.append(
             SetupStep(
                 id="sign_in",
                 number=2,
-                title="Sign in inside MetaTrader 5",
+                title="Verify a terminal sign-in",
                 summary=(
-                    "Open the terminal, log in to the account you want to observe, and "
-                    "leave it running. AXIOM reuses that session and never asks for, "
-                    "stores, or displays your MT5 password."
+                    "Use the Setup connection form to select one already-running terminal, "
+                    "enter its server, account number, and a transient masked password, then "
+                    "verify the terminal's exact identity readback."
                 ),
-                status=COMPLETE if signed_in else (ACTION_REQUIRED if env.ready_to_connect else PENDING),
+                status=COMPLETE if signed_in else (ACTION_REQUIRED if env.is_windows else PENDING),
                 detail=(
-                    "Noted: you signed in inside MetaTrader 5."
-                    if self.choices.login_acknowledged
-                    else (
-                        "Connected to the terminal, which means its session is signed in."
-                        if self.live_terminal
-                        else "Tick the confirmation when the terminal is open and signed in."
-                    )
+                    "Connected only after selected-terminal server and account readback."
+                    if self.live_terminal
+                    else "Setup never displays or persists the password; optional remembering uses only the operating-system credential vault."
                 ),
-                action="acknowledge-sign-in",
-                action_label="I have signed in to MT5",
+                action="",
+                action_label="",
             )
         )
 
@@ -395,9 +403,17 @@ class SetupWizard:
             connect_action = "disconnect" if session.connected else "connect"
             connect_label = "Stop simulator preview" if session.connected else "Start simulator preview (not MT5)"
         elif not env.ready_to_connect:
-            connect_status = BLOCKED
-            connect_detail = "Finish step 1 first: " + ", ".join(env.blocking or ("settings_missing",))
-            connect_action, connect_label = "connect", "Connect"
+            source_kind = str(getattr(session.source, "kind", "") or "")
+            if source_kind == "UNCONFIGURED" and not env.settings_has_secret:
+                connect_status = ACTION_REQUIRED
+                connect_detail = (
+                    "Select a currently running terminal and save the non-secret profile on the Setup page. "
+                    "AXIOM does not require manual JSON editing."
+                )
+            else:
+                connect_status = BLOCKED
+                connect_detail = "Finish the machine checks first: " + ", ".join(env.blocking or ("settings_missing",))
+            connect_action, connect_label = "", ""
         elif session.state == "ERROR":
             error = session.last_error
             connect_status = ACTION_REQUIRED
@@ -558,8 +574,9 @@ class SetupWizard:
                 status=BLOCKED,
                 detail=(
                     "The offline simulator can never reach observation mode. On the "
-                    "Windows machine: sign in inside MetaTrader 5, press Connect, review "
-                    "the detected account, then confirm."
+                    "Windows machine: select a running terminal in Setup, save its profile, "
+                    "use the explicit identity-readback Connect request if sign-in is needed, "
+                    "then review the detected account and confirm."
                 ),
             )
         else:
@@ -627,10 +644,13 @@ def safety_statement() -> dict[str, Any]:
         "execution_modes": ["PAPER", "LIVE"],
         "order_entry": False,
         "arming": False,
-        "account_switching": False,
+        # One explicit, selected-terminal-bound configured-account switch exists
+        # in Setup. It has no password/account input and remains unavailable
+        # until every worker, exposure, recovery and readback guard passes.
+        "account_switching": "guarded_configured_account_only",
         "auto_reconnect": False,
-        "stores_credentials": False,
-        "asks_for_mt5_password": False,
+        "stores_credentials": "explicit_os_vault_only",
+        "asks_for_mt5_password": "transient_setup_connect_only",
         "market_access_token": False,
         "lines": (
             "Paper mode simulates every fill locally and never sends an order.",
@@ -638,10 +658,10 @@ def safety_statement() -> dict[str, Any]:
             "confirmation phrase once; the switch itself places no order.",
             "In either mode an order must still pass the pre-trade gate, come from an "
             "approved active strategy, and match the account exactly.",
-            "Connects only when you press Connect; disconnects only when you press Disconnect.",
-            "Never switches accounts and never logs in to MetaTrader 5 for you.",
-            "Never asks for, stores, or displays your MT5 password.",
-            "There is no order-entry form, arming control, or cancel/modify control here.",
+            "Connects only when you explicitly save/connect on Setup; nothing reconnects automatically.",
+            "The Setup sign-in password is transient: it is never rendered, logged, returned, stored in settings, recovery, journals, reports, or plaintext files.",
+            "Remember password is optional and uses only the operating-system credential vault; an unavailable vault refuses the save with no plaintext fallback.",
+            "Connect never arms trading or places an order. Approval, arming, and order workflows remain separate.",
         ),
     }
 

@@ -230,6 +230,26 @@ def test_exact_guarded_proposal_reaches_the_single_fake_broker_order_path(world)
     assert view["scalper_live"]["one_shot_submission_available"] is False
 
 
+def test_signed_approval_predating_a_durable_account_switch_epoch_is_refused(world):
+    raw = bound_payload(world)
+    full_workflow(world, raw)
+    world["harness"].repository.save_snapshot(
+        "axiom-account-switch-approval-epoch",
+        "MT5_ACCOUNT_SWITCH_EPOCH",
+        {
+            "kind": "MT5_ACCOUNT_SWITCH_EPOCH",
+            # The synthetic approval was reviewed one hour before START.
+            "at": (START - timedelta(minutes=30)).isoformat(),
+        },
+    )
+
+    outcome = world["bridge"].submit(raw["intent_id"])
+
+    assert outcome["ok"] is False
+    assert outcome["reason"] == "signed_approval_predates_account_switch"
+    assert world["harness"].fake.send_requests == []
+
+
 def test_default_evidence_gate_keeps_real_live_submission_unavailable(world):
     from axiom_forex.scalper.live_bridge import blocked_evidence_gate
 

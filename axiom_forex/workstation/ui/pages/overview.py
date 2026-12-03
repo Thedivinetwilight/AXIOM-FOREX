@@ -13,6 +13,7 @@ from typing import Any, Mapping
 from .. import format as fmt
 from ..components import (
     action_form,
+    button_link,
     cell,
     chip,
     empty_state,
@@ -172,7 +173,7 @@ def _terminal_section(ctx: Any) -> str:
                 fmt.text(error.get("hint") or error.get("detail") or ""),
                 tone="danger",
             )
-            + f"<div class='actions'>{action_form('connect', ctx.action_nonce, 'Try again', tone='primary')}"
+            + f"<div class='actions'>{button_link('/setup', 'Open connection setup', tone='primary')}"
             + "</div>",
             id="terminal",
         )
@@ -181,9 +182,9 @@ def _terminal_section(ctx: Any) -> str:
             "Terminal session",
             empty_state(
                 "No terminal connected",
-                "AXIOM has not opened a terminal session. It connects only when you press "
-                "Connect, using the MetaTrader 5 terminal you are already signed in to.",
-                actions=action_form("connect", ctx.action_nonce, "Connect to MetaTrader 5", tone="primary"),
+                "AXIOM has not opened a terminal session. Select a running terminal and use "
+                "the explicit identity-readback flow in MT5 connection setup.",
+                actions=button_link("/setup", "Open connection setup", tone="primary"),
             ),
             note="Nothing on this page starts a session by itself.",
             id="terminal",

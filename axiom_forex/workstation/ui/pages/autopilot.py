@@ -603,7 +603,7 @@ def _scalper_section(view: Mapping[str, Any], nonce: str) -> str:
                 "nothing here to start. The catalog autopilot above is unaffected.",
             )
             + "<div class='actions' style='margin-top:12px'>"
-            + action_form("connect", nonce, "Connect (observe only)")
+            + button_link("/setup", "Open connection setup")
             + "</div>"
             + "<p class='small muted' style='margin-top:10px'>LIVE is a separate page: this "
             "PAPER page cannot arm, submit, or close a broker order.</p>",
@@ -699,9 +699,7 @@ def _scalper_section(view: Mapping[str, Any], nonce: str) -> str:
     elif scalper.get("observation_start_allowed"):
         controls.append(action_form("scalper-paper-observe", nonce, "Start quote observation only", tone="primary"))
     if not scalper.get("connected"):
-        controls.append(
-            action_form("connect", nonce, "Connect (observe only)")
-        )
+        controls.append(button_link("/setup", "Open connection setup"))
     symbol_choices = [
         (
             str(item.get("broker_symbol") or ""),

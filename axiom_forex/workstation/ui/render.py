@@ -1,9 +1,9 @@
 """Page dispatch: one registry, one renderer, and nothing implicit.
 
 ``PAGES`` is the whole of the served surface: every route in ``app.GET_ROUTES``
-has exactly one entry here, and there is no second map and no fallback beside it.
-An unknown page key renders the observation page rather than raising into the
-server, because that is what the 404 path in ``app.page`` asks for.
+has exactly one entry here, and there is no second map or alternate template beside
+it. An unknown page key receives a dedicated unavailable-route document rather
+than borrowing any workstation page as a fallback.
 """
 
 from __future__ import annotations
@@ -51,14 +51,21 @@ PAGES: dict[str, Callable[[PageContext], str]] = {
     "provider-setup": provider_setup.render_provider_setup,
 }
 
-#: Pages whose new composition is complete.  Everything else is still the old
-#: renderer and its own document, until its module lands here.
+#: Every served route has one workstation renderer.  There is no alternate
+#: document, fallback template, or parallel page surface.
 _REDESIGNED = frozenset(PAGES)
 
 
 def render_page(ctx: PageContext) -> str:
     page = str(getattr(ctx, "page", ""))
-    renderer = PAGES.get(page) or PAGES["overview"]
+    renderer = PAGES.get(page)
+    if renderer is None:
+        body = (
+            page_head("Workstation", "Route unavailable", "This route is not part of the local workstation.")
+            + notice("Route unavailable", "Use the command navigation to return to a served workstation screen.", tone="warn")
+            + "<div class='actions'>" + button_link("/autopilot", "Open command center", tone="primary") + "</div>"
+        )
+        return shell.document(ctx, body)
     return shell.document(ctx, renderer(ctx))
 
 
