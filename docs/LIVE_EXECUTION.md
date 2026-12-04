@@ -317,13 +317,14 @@ page was reloaded.
 | `provider_setup.local.json` | broker terms, costs, calendar, risk limits | ignored (`*.local.json`) |
 | `live_plan.local.json` | the armed plan: strategy, symbol, size, limits | ignored |
 | `paper_runner.local.sqlite3` | durable orders, intents, fills, audit | ignored |
-| `mt5_settings.local.json` | terminal path, server, login, mode, per-symbol stop distances | ignored; written by the stop control only, one `protective_stops` entry at a time |
+| `mt5_settings.local.json` | terminal path, server, login, mode, per-symbol stop distances | ignored; Setup writes the validated non-secret profile atomically, and the stop control only edits one `protective_stops` entry at a time |
 | `scalper_admission.local.json` | independent-reviewer keys and explicit AX-SCALPER admission thresholds | ignored |
 | `scalper_evidence/` | signed raw-replay artifacts, one per exact strategy fingerprint | ignored |
 | `scalper_live_approval.local.json` | one independently signed exact-plan LIVE approval | ignored |
 
-No credential is written to any of them. The MT5 password belongs to the terminal
-and to the OS vault, and AXIOM never asks for it in the browser.
+No credential is written to any of them. The exact local Setup Connect form may
+use the MT5 password transiently for one selected running terminal; optional
+remembering stores it only in the OS vault. No other browser form accepts it.
 
 ## Guarded AX-SCALPER one-shot intents
 

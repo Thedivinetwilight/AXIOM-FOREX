@@ -1,11 +1,15 @@
 """Local workstation for AXIOM-FOREX: paper and live, chosen explicitly.
 
-The workstation reads what the paper platform and an already-signed-in
-MetaTrader 5 terminal report, and it owns exactly one trading-shaped control: the
-execution mode.  Paper simulates every fill locally; live routes an approved
-order through the MetaTrader 5 execution path.  There is still no order entry, no
-arming, no account switching, and no automatic reconnection anywhere in it, and
-the mode switch itself never places an order.
+The workstation reads what the paper platform and an already-running MetaTrader
+5 terminal report, and it owns exactly one trading-shaped control: execution mode.
+Paper simulates every fill locally; live routes an approved order through the MT5
+execution path. There is no generic order entry, arming, account-target form, or
+automatic reconnection. Setup has two narrow identity boundaries: its exact
+Connect form may use a transient password for one selected terminal, and its
+separately confirmed switch can use a matching vault secret for the configured
+account. Both require selected-process and post-login readback guards; the switch
+also requires worker, exposure, and recovery guards. Neither changes mode, arms,
+or places an order.
 
 Modules
 -------

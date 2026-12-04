@@ -384,10 +384,11 @@ then reconciles positions and reports what was sent and booked.
 
 ### Operator steps to enable live execution
 
-1. Sign in to MetaTrader 5 yourself, with the account selected. AXIOM never logs
-   in and never asks for a password.
-2. Start the workstation (not `--simulate`), press **Connect**, and confirm the
-   account shown is the one you intend to use.
+1. Start the workstation (not `--simulate`), open **MT5 connection setup**, and
+   select the intended already-running terminal. Save the non-secret profile and,
+   if needed, use its explicit transient-password Connect request. It verifies
+   exact terminal/server/account readback and does not arm or select LIVE.
+2. Confirm the account shown is the one you intend to use.
 3. Import your tick history, run `paper-evaluate`, and get a candidate to
    `SELECTED_FOR_PAPER`. Live uses the same approved strategy as paper.
 4. Run the paper lane long enough for you to trust the plumbing.

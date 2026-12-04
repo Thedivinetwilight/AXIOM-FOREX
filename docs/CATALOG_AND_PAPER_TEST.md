@@ -77,8 +77,11 @@ catalog on a normal laptop; the worker thread is bounded by a wall-clock budget.
 
 ## Monday: exactly what to click
 
-1. Start the workstation and press **Connect** on the Setup page. Sign in inside
-   MetaTrader 5 if the terminal asks — AXIOM never asks for a password.
+1. Start the workstation, open **MT5 connection setup**, and choose one running
+   terminal. Save its non-secret profile, then use the explicit Setup Connect form
+   if sign-in is needed. That form uses the password only for the selected local
+   terminal request; it never displays or persists it outside the optional OS
+   credential vault.
 2. Open **Quick setup**. The *Catalog and the Monday paper test* card lists the
    forex symbols your terminal reports, majors first. Metals and share CFDs are
    listed as excluded, with the reason.

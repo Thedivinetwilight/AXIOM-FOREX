@@ -28,11 +28,13 @@ never opens the handoff.
 1. Use the project `.venv` on Windows, with `MetaTrader5` and `tzdata`
    installed as described in the [workstation setup](SCALPER_AUTOPILOT_SETUP.md)
    and the main `README.md`.
-2. Open MetaTrader 5 from your broker, sign in **inside the terminal**, and leave
-   it running. AXIOM reuses that session and never asks for your MT5 password.
-3. Keep `mt5_settings.local.json` beside the settings file. Live execution needs
-   `"mode": "TRADING_ENABLED"`; `OBSERVE_ONLY` leaves LIVE blocked. Broker-side
-   stop distances are still configured from `/live`.
+2. Open MetaTrader 5 from your broker and leave the intended terminal running.
+   In **MT5 connection setup**, select that process and save the non-secret
+   profile. The exact Setup Connect form may use a password transiently for that
+   selected terminal; optional remembering uses only the OS credential vault.
+3. Keep the Setup-managed `mt5_settings.local.json` beside the settings file.
+   Live execution needs `"mode": "TRADING_ENABLED"`; `OBSERVE_ONLY` leaves LIVE
+   blocked. Broker-side stop distances are still configured from `/live`.
 4. Configure `provider_setup.local.json` with the exact broker symbol, costs,
    calendar, risk limits and quote-freshness policy. No value is inferred.
 5. Supply an independent signed-replay admission policy and artifacts beside the
@@ -51,8 +53,9 @@ never opens the handoff.
    while a continuous session is running or could send on the next signal.
 
 All of these `*.local.json` files and the evidence directory are Git-ignored.
-They never contain an MT5 password or account number. The MT5 password belongs
-to the terminal and the OS vault.
+They never contain an MT5 password or account number. The exact Setup Connect
+flow may use a password transiently for its selected terminal, and optional
+remembering belongs only to the OS vault.
 
 ## The six separate decisions on `/live`
 

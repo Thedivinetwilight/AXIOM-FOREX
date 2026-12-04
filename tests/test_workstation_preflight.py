@@ -155,7 +155,7 @@ def test_everything_lined_up_means_no_blockers():
 # ---------------------------------------------------------------------------
 
 
-def test_missing_settings_document_is_named_with_the_template_step():
+def test_missing_settings_document_names_the_in_app_profile_step():
     blockers = issue(
         facts_from(
             settings=None,
@@ -165,7 +165,9 @@ def test_missing_settings_document_is_named_with_the_template_step():
         )
     )
     assert "no_settings_document" in blockers
-    assert "template on the Setup screen" in blockers["no_settings_document"].resolution
+    resolution = blockers["no_settings_document"].resolution
+    assert "Open Setup" in resolution
+    assert "profile" in resolution
 
 
 def test_observe_only_settings_block_live_execution():
@@ -253,9 +255,18 @@ def test_a_different_account_signing_in_is_surfaced_not_accepted():
     that refusal into a named blocker with the fix -- rather than losing it.
     """
 
-    fake = FakeMT5(account_login=55500123, account_server="SAMPLE-Broker-Demo")
     misconfigured = settings(account_login=99999999, server="SAMPLE-Broker-Demo")
-    source = MT5ObservationSource(settings=misconfigured, module=fake)
+    fake = FakeMT5(
+        account_login=55500123,
+        account_server="SAMPLE-Broker-Demo",
+        terminal_path=misconfigured.terminal_path,
+        terminal_pid=101,
+    )
+    source = MT5ObservationSource(
+        settings=misconfigured,
+        module=fake,
+        process_lister=lambda: [(101, misconfigured.terminal_path)],
+    )
     session = ObservationSession(source)
     view = session.connect()
 
@@ -276,7 +287,8 @@ def test_a_different_account_signing_in_is_surfaced_not_accepted():
     )
     blocker = blockers["mt5_account_mismatch"]
     assert "different account" in blocker.message
-    assert "Sign in to the configured account inside MetaTrader 5" in blocker.resolution
+    assert "Return to Setup" in blocker.resolution
+    assert "explicit Connect" in blocker.resolution
     assert blocker.where == "in MetaTrader 5"
     assert blocker.category == "account"
     # The generic "not connected" line is not stacked on top of the real reason.

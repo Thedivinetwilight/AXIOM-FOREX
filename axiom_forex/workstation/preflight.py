@@ -132,34 +132,75 @@ class PreflightFacts:
 #: the terminal's identity check is real, and it is surfaced -- never relaxed.
 CONNECT_FAILURE_HELP: dict[str, tuple[str, str]] = {
     "mt5_account_mismatch": (
-        "MetaTrader 5 is signed in to a different account than the one "
-        "mt5_settings.local.json names.",
-        "Sign in to the configured account inside MetaTrader 5, then press "
-        "Disconnect and Connect again. AXIOM will not treat a different account as "
-        "a match; change the settings document instead if you meant that account.",
+        "MetaTrader 5 read back a different account than the saved connection profile.",
+        "Return to Setup, verify the selected terminal and account number, then make a new explicit Connect request. AXIOM will not treat a different account as a match.",
     ),
     "mt5_server_mismatch": (
-        "The terminal is connected to a different broker server than the one "
-        "mt5_settings.local.json names.",
-        "In MetaTrader 5, switch to the account on the configured server, then press "
-        "Disconnect and Connect again. If the server name in the document is wrong, "
-        "correct the document -- AXIOM never renames it for you.",
+        "MetaTrader 5 read back a different broker server than the saved connection profile.",
+        "Return to Setup, verify the selected terminal and broker server, then make a new explicit Connect request. AXIOM will not silently rename the saved profile.",
+    ),
+    "mt5_account_switch_unverified": (
+        "The explicit configured-account switch did not read back that account from "
+        "the selected terminal.",
+        "Verify the selected terminal, its account and its server, resolve broker exposure, "
+        "then explicitly reconnect or retry. LIVE remains blocked until a fresh readback.",
+    ),
+    "mt5_account_switch_positions_open": (
+        "The selected terminal has open broker positions.",
+        "Manage or close those positions independently and reconcile before switching. "
+        "AXIOM did not close or move any position.",
+    ),
+    "mt5_account_switch_orders_open": (
+        "The selected terminal has open broker orders.",
+        "Resolve those broker orders independently and reconcile before switching. "
+        "AXIOM did not cancel any order.",
     ),
     "mt5_terminal_not_connected": (
         "The terminal answered but is not connected to a broker.",
         "Press Connect in MetaTrader 5, wait for the connection indicator to turn "
         "green, then press Connect here again.",
     ),
+    "mt5_terminal_not_running": (
+        "The configured or selected MetaTrader 5 terminal is not running.",
+        "Open the intended terminal yourself, return to Setup, select it, and make an explicit Connect request. AXIOM never starts a terminal for you.",
+    ),
+    "mt5_terminal_ambiguous": (
+        "More than one running MetaTrader 5 process shares one executable path.",
+        "The official API cannot target one of those processes by PID. Close every "
+        "copy but the intended one, refresh Setup, and press Connect again; AXIOM "
+        "will not guess which process an order would reach.",
+    ),
+    "mt5_terminal_path_unavailable": (
+        "Windows reported a terminal process but did not permit reading its executable path.",
+        "Use an account with permission to inspect the process or choose a terminal "
+        "whose executable path Windows can report. AXIOM will not target a bare image name.",
+    ),
+    "mt5_terminal_probe_failed": (
+        "AXIOM could not read the local list of running MetaTrader 5 processes.",
+        "Resolve the Windows permission issue, then refresh Setup and press Connect "
+        "again. No terminal is opened while the target cannot be proven.",
+    ),
+    "mt5_terminal_path_mismatch": (
+        "The API session attached to a terminal other than the one selected.",
+        "Disconnect, refresh the running-terminal list, and choose the intended "
+        "terminal again. AXIOM refuses before any order can be sent.",
+    ),
+    "mt5_terminal_pid_mismatch": (
+        "The API session reported a different terminal process from the one selected.",
+        "Disconnect and select the intended running terminal again. AXIOM will not "
+        "route an order when the observed process and selection disagree.",
+    ),
+    "mt5_existing_session_required": (
+        "AXIOM requires the selected MetaTrader 5 terminal to already be running.",
+        "Open the intended terminal yourself, choose it on Setup, then use the explicit local Connect request. AXIOM never starts a terminal or guesses a process target.",
+    ),
     "mt5_initialize_refused": (
-        "MetaTrader 5 refused to start a session for this terminal path.",
-        "Open MetaTrader 5 yourself, sign in, and leave it running; then press "
-        "Connect here. If it keeps refusing, check the terminal path in the settings "
-        "document.",
+        "MetaTrader 5 refused to attach to the selected terminal path.",
+        "Open MetaTrader 5 yourself and leave the intended terminal running; then select it on Setup and make a new explicit Connect request.",
     ),
     "mt5_initialize_failed": (
-        "The MetaTrader 5 package could not start a session.",
-        "Make sure MetaTrader 5 is running and logged in on this machine, then press "
-        "Connect again.",
+        "The MetaTrader 5 package could not attach to the selected terminal.",
+        "Make sure MetaTrader 5 is running on this machine, select the intended process on Setup, then make a new explicit Connect request.",
     ),
     "metatrader5_package_missing": (
         "The official MetaTrader5 Python package is not installed for this "
@@ -167,9 +208,8 @@ CONNECT_FAILURE_HELP: dict[str, tuple[str, str]] = {
         "Install it with: py -m pip install MetaTrader5, then restart the workstation.",
     ),
     "mt5_settings_invalid": (
-        "The settings document is incomplete or invalid.",
-        "Fix the reported field in mt5_settings.local.json (terminal_path, server, "
-        "account_login, mode), then restart the workstation.",
+        "The saved connection profile is incomplete or invalid.",
+        "Open Setup, correct the terminal, server, account, or execution setting, then save a replacement profile.",
     ),
     "terminal_disconnected": (
         "The terminal closed the session.",
@@ -304,14 +344,18 @@ def collect_blockers(facts: PreflightFacts) -> list[LiveBlocker]:
                 category=CATEGORY_ENVIRONMENT,
                 where=WHERE_MACHINE,
             )
-        if not bool(getattr(environment, "terminal_found", True)):
+        # The terminal-path probe is Windows-specific.  On another platform its
+        # result is not evidence that an MT5 install is missing; the actionable
+        # blocker is already ``not_windows`` above.
+        if bool(getattr(environment, "is_windows", True)) and not bool(
+            getattr(environment, "terminal_found", True)
+        ):
             add(
                 "mt5_terminal_not_found",
                 "MetaTrader 5 terminal not found",
                 "No MetaTrader 5 terminal was found at the configured path or in the "
                 "usual install locations.",
-                "Install MetaTrader 5 (or fix terminal_path in mt5_settings.local.json), "
-                "then press Check again on the Setup screen.",
+                "Install MetaTrader 5, or open Setup and save a profile that names an installed terminal; then check again.",
                 category=CATEGORY_ENVIRONMENT,
                 where=WHERE_MACHINE,
             )
@@ -323,17 +367,15 @@ def collect_blockers(facts: PreflightFacts) -> list[LiveBlocker]:
         reason = facts.settings_reason or "no_settings_document"
         title, message, resolution = (
             (
-                "Settings document not loaded",
-                f"The local settings document could not be used ({reason}).",
-                "Create or fix mt5_settings.local.json from the template on the Setup "
-                "screen, then restart the workstation.",
+                "Connection profile not loaded",
+                f"The saved local connection profile could not be used ({reason}).",
+                "Open Setup and explicitly save a validated replacement profile.",
             )
             if reason
             else (
-                "No settings document",
-                "No mt5_settings.local.json was found next to the launcher.",
-                "Create the settings document from the template on the Setup screen, "
-                "then restart the workstation.",
+                "Connection profile not saved",
+                "No local MetaTrader 5 connection profile has been saved yet.",
+                "Open Setup, select a running terminal, and save the non-secret profile.",
             )
         )
         add(
@@ -347,23 +389,20 @@ def collect_blockers(facts: PreflightFacts) -> list[LiveBlocker]:
     elif not valid:
         add(
             "mt5_settings_invalid",
-            "Settings document is invalid",
-            "The settings document failed validation"
+            "Connection profile is invalid",
+            "The saved connection profile failed validation"
             + (f" ({validation_reason})" if validation_reason else "")
             + ".",
-            "Fix the reported field in mt5_settings.local.json, then restart the "
-            "workstation.",
+            "Open Setup, correct the reported field, and save a replacement profile.",
             category=CATEGORY_CONFIGURATION,
             where=WHERE_SETTINGS,
         )
     elif not _trading_enabled(settings):
         add(
             "trading_not_enabled_in_settings",
-            "Trading is not enabled in the settings document",
-            "The settings document is in observe-only mode, so live execution is "
-            "disabled by configuration.",
-            'Set "mode": "TRADING_ENABLED" in mt5_settings.local.json (this is a local '
-            "file you own; it holds no password), then restart the workstation.",
+            "Trading is not enabled in the connection profile",
+            "The saved profile is in observe-only mode, so live execution is disabled by configuration.",
+            "On Setup, save the local execution setting as Trading eligible (TRADING_ENABLED). That change still does not switch the active execution mode, arm a session, or place an order.",
             category=CATEGORY_CONFIGURATION,
             where=WHERE_SETTINGS,
         )
@@ -387,7 +426,7 @@ def collect_blockers(facts: PreflightFacts) -> list[LiveBlocker]:
             "The workstation is not configured",
             "This workstation has no usable terminal configuration, so it cannot open "
             "a session at all.",
-            "Fix the settings document, then restart the workstation.",
+            "Open Setup, select a running terminal, and save a valid non-secret profile.",
             category=CATEGORY_CONFIGURATION,
             where=WHERE_SETTINGS,
         )
@@ -450,8 +489,8 @@ def collect_blockers(facts: PreflightFacts) -> list[LiveBlocker]:
             )
         else:
             if settings is not None:
-                configured_server = str(getattr(settings, "server", "") or "").strip().lower()
-                observed_server = str(account.get("server", "") or "").strip().lower()
+                configured_server = str(getattr(settings, "server", "") or "")
+                observed_server = str(account.get("server", "") or "")
                 if configured_server and observed_server and configured_server != observed_server:
                     add(
                         "mt5_server_mismatch",
@@ -459,10 +498,9 @@ def collect_blockers(facts: PreflightFacts) -> list[LiveBlocker]:
                         "The connected terminal reports a different server than "
                         "mt5_settings.local.json names. AXIOM will not treat one account "
                         "as another.",
-                        "Sign in to the account on the configured server inside "
-                        "MetaTrader 5, then press Disconnect and Connect again -- or "
-                        "correct the settings document if that server is the one you "
-                        "meant.",
+                        "Return to MT5 connection setup, verify the selected terminal and "
+                        "server, then make a new explicit Connect request -- or correct the "
+                        "saved profile if that server is the one you meant.",
                         category=CATEGORY_ACCOUNT,
                         where=WHERE_TERMINAL,
                     )

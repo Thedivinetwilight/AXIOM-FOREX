@@ -16,6 +16,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from ..scalper.account_run_state import AccountRunStateError, AccountRunStates
 from ..scalper.admission import AdmissionError
 from ..scalper.config import LIVE, ScalperConfig
 from ..scalper.execution import Trader
@@ -88,7 +89,13 @@ class ScalperLiveAutonomousHost:
         self.admission_host = admission_host
         self.live_workflow = live_workflow
         self.settings_path = Path(settings_path)
+        # The legacy state path remains untouched until a guarded configured-
+        # account switch explicitly enables account-scoped routing.  The marker
+        # then reserves this original path for the account that owned it rather
+        # than migrating or reusing it on another account.
+        self.account_states = AccountRunStates(state_path)
         self.state_store = JsonRunStateStore(state_path)
+        self._account_switch_pending = False
         self.audit_log = audit_log
         self.poll_seconds = max(0.1, float(poll_seconds))
         self._lock = threading.RLock()
@@ -149,6 +156,10 @@ class ScalperLiveAutonomousHost:
             "reason": reason,
             "armed": armed or bool(adapter_status.get("armed")),
             "adapter_armed": bool(adapter_status.get("armed")),
+            # A stopped runtime still owns its old account-scoped objects until
+            # it is explicitly released/restarted, so account switching treats
+            # it as open rather than guessing that it is harmless.
+            "owner_open": bool(result.get("owner_open")),
             "account_mode": str(adapter_status.get("account_mode") or "UNKNOWN"),
             "account_mode_confirmed": bool(adapter_status.get("account_mode_confirmed")),
             "account_fingerprint": str(adapter_status.get("account_fingerprint") or ""),
@@ -203,6 +214,32 @@ class ScalperLiveAutonomousHost:
     def reconcile_close(self, *, position_id: str) -> dict[str, Any]:
         return self._call("reconcile_close", {"position_id": str(position_id or "").strip()})
 
+    def prepare_account_switch(self, current_status: Any) -> dict[str, Any]:
+        """Reserve the old account's run-state path before MT5 login.
+
+        The caller supplies the already-read selected-terminal status while it
+        holds the adapter's account-switch lock.  This owner-thread operation
+        therefore does only durable state validation/marker creation; it never
+        reads the adapter, reaches MT5, or changes an account.
+        """
+
+        return self._call("prepare_account_switch", {"current_status": current_status})
+
+    def complete_account_switch(self) -> dict[str, Any]:
+        """Bind the now-verified account to its isolated run-state path."""
+
+        return self._call("complete_account_switch", {})
+
+    def abort_account_switch(self) -> dict[str, Any]:
+        """Release an incomplete switch latch without removing its marker.
+
+        An unverified/failed attempt must leave its account-scope marker in
+        place, but a later explicit Connect and fresh arm may safely continue
+        from the correctly selected account-specific path.
+        """
+
+        return self._call("abort_account_switch", {})
+
     # -- worker lifecycle ---------------------------------------------
 
     def _call(self, operation: str, payload: dict[str, Any], *, timeout: float = 45.0) -> dict[str, Any]:
@@ -245,18 +282,147 @@ class ScalperLiveAutonomousHost:
                 except Exception as exc:
                     self._reason = f"runner_cycle_failed:{type(exc).__name__}"
 
+    def _bind_account_state(self) -> None:
+        """Select the state path for the already verified shared terminal.
+
+        This is deliberately unavailable while the adapter is disconnected or
+        while its selected-process/account readback is unverified.  A host must
+        not infer an account path from local configuration alone.
+        """
+
+        if self._runtime is not None:
+            return
+        if not self.account_states.marker.exists() and not self.account_states.marker.is_symlink():
+            return
+        source = getattr(self.session, "source", None)
+        terminal = getattr(source, "terminal", None)
+        if terminal is None:
+            raise AccountRunStateError("shared_terminal_unavailable")
+        try:
+            if terminal is not self.adapter.terminal:
+                raise AccountRunStateError("shared_terminal_unavailable")
+            status = terminal.status()
+            adapter_status = dict(self.adapter.status() or {})
+        except AccountRunStateError:
+            raise
+        except Exception as exc:
+            raise AccountRunStateError("shared_terminal_unavailable") from exc
+        identity = self.account_states.identity(status)
+        account = dict(adapter_status.get("redacted_account") or {})
+        selection_problem = adapter_status.get("terminal_selection_problem")
+        if (
+            not adapter_status.get("connected")
+            or not adapter_status.get("switch_identity_verified")
+            or bool(selection_problem)
+            or str(account.get("account_fingerprint") or "") != identity["fingerprint"]
+            or str(account.get("server") or "") != identity["server"]
+        ):
+            raise AccountRunStateError("shared_account_identity_unverified")
+        self.state_store = JsonRunStateStore(self.account_states.path_for(identity))
+
+    def _do_prepare_account_switch(self, *, current_status: Any) -> dict[str, Any]:
+        """Isolate state before the adapter can ask MT5 to change account."""
+
+        if (
+            self._runtime is not None
+            or self._armed_by_host
+            or self._account_switch_pending
+            or self._state in {ARMED, RUNNING, PAUSED, RECOVERY_REQUIRED}
+        ):
+            return self._refuse(
+                "account_run_owner_open",
+                "The autonomous LIVE owner still has runtime authority or recovery state. Stop, reconcile, close it, and restart the workstation before switching accounts.",
+            )
+        try:
+            identity = self.account_states.identity(current_status)
+            self.account_states.assert_all_resolved()
+            self.account_states.enable(identity)
+            # Verify the newly-created/existing marker routes the current
+            # terminal back to its own path before the account can change.
+            self.state_store = JsonRunStateStore(self.account_states.path_for(identity))
+        except AccountRunStateError as exc:
+            return self._refuse(
+                "account_run_state_unavailable",
+                "The autonomous run state cannot be safely isolated. Preserve and reconcile its files before switching accounts.",
+                blockers=[{"reason": str(exc)}],
+            )
+        self._account_switch_pending = True
+        return {"ok": True, "reason": "account_run_state_isolated"}
+
+    def _do_complete_account_switch(self) -> dict[str, Any]:
+        """Finish isolation only after the adapter accepted target readback."""
+
+        if self._runtime is not None or self._armed_by_host:
+            return self._refuse(
+                "account_run_owner_open",
+                "The autonomous LIVE owner changed while the account switch was in progress. LIVE remains blocked.",
+            )
+        try:
+            self._bind_account_state()
+        except AccountRunStateError as exc:
+            return self._refuse(
+                "account_run_state_unavailable",
+                "The verified account could not be bound to an isolated autonomous run state. LIVE remains blocked.",
+                blockers=[{"reason": str(exc)}],
+            )
+        self._account_switch_pending = False
+        return {
+            "ok": True,
+            "reason": "account_run_state_bound",
+            "state_path": str(self.state_store.path),
+        }
+
+    def _do_abort_account_switch(self) -> dict[str, Any]:
+        """Keep the scope marker but release a failed in-memory switch latch."""
+
+        if self._runtime is not None or self._armed_by_host:
+            return self._refuse(
+                "account_run_owner_open",
+                "The autonomous LIVE owner is still open; no state binding was changed.",
+            )
+        self._account_switch_pending = False
+        return {"ok": True, "reason": "account_run_switch_aborted"}
+
     def _do_view(self) -> dict[str, Any]:
+        # After a previous explicit switch, ordinary Connect is still enough to
+        # bind the host to the current verified account path.  Do not attempt
+        # this while disconnected: a status page must never create a terminal
+        # interaction or guess an identity from settings.
+        if (
+            self._runtime is None
+            and (self.account_states.marker.exists() or self.account_states.marker.is_symlink())
+            and not self._account_switch_pending
+            and bool(getattr(self.adapter, "connected", False))
+        ):
+            try:
+                self._bind_account_state()
+            except AccountRunStateError:
+                return {"ok": False, "reason": "account_run_state_unavailable",
+                        "message": "Account-specific run state is unavailable; preserve files and do not arm."}
         run_view = self._runtime.status() if self._runtime is not None else {}
         preview = self._configuration_review()
         adapter_status = self._adapter_status()
         return {"ok": True, "state": str(run_view.get("state") or self._state),
                 "reason": self._reason, "armed": self._armed_by_host,
+                "owner_open": bool(self._runtime is not None or self._armed_by_host or self._account_switch_pending),
                 "run": run_view, "preview": preview, "adapter_status": adapter_status,
                 "runtime": {"run": run_view}, "latest_tick": dict(self._last_tick),
                 "last_result": dict(self._last_result)}
 
     def _do_arm(self, *, candidate_id: str, confirmation: str,
                 account_confirmation: str) -> dict[str, Any]:
+        if self._account_switch_pending:
+            return self._refuse(
+                "account_run_switch_pending",
+                "An account switch did not complete verification. Reconnect the intended account and begin a fresh review before arming.",
+            )
+        try:
+            self._bind_account_state()
+        except AccountRunStateError:
+            return self._refuse(
+                "account_run_state_unavailable",
+                "The autonomous run state cannot be bound to the verified account. Preserve it and resolve recovery before arming.",
+            )
         if confirmation != ARM_PHRASE:
             return self._refuse("arm_confirmation_mismatch", f"Type {ARM_PHRASE!r} exactly. No trading permission was changed.")
         if self._state in {RUNNING, PAUSED, RECOVERY_REQUIRED}:
@@ -333,6 +499,19 @@ class ScalperLiveAutonomousHost:
 
     def _do_start(self, *, candidate_id: str, confirmation: str,
                   account_confirmation: str) -> dict[str, Any]:
+        if self._account_switch_pending:
+            return self._refuse(
+                "account_run_switch_pending",
+                "An account switch did not complete verification. Reconnect the intended account and begin a fresh review before starting.",
+            )
+        if self._runtime is None:
+            try:
+                self._bind_account_state()
+            except AccountRunStateError:
+                return self._refuse(
+                    "account_run_state_unavailable",
+                    "The autonomous run state cannot be bound to the verified account. Preserve it and resolve recovery before starting.",
+                )
         if confirmation != START_PHRASE:
             return self._refuse("start_confirmation_mismatch", f"Type {START_PHRASE!r} exactly. Nothing started.")
         if not self._armed_by_host or self._lifecycle is None or not bool(getattr(self.adapter, "armed", False)):
@@ -541,6 +720,9 @@ class ScalperLiveAutonomousHost:
 
     def _build_runtime(self, *, expected: ExpectedAccount,
                        strategy: Any, evidence: str, policy_version: str) -> AutonomousScalper:
+        # Arm/start bind above, but repeat here because this is the last point
+        # before the durable store is handed to a new autonomous runtime.
+        self._bind_account_state()
         from ..execution.mode_router import ExecutionRouter
         from .live import LiveLeg
 

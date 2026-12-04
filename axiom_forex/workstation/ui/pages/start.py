@@ -178,9 +178,13 @@ def _primary_controls(ctx: Any, model: Mapping[str, Any], account: Mapping[str, 
     notes: list[tuple[str, str]] = []
 
     if not ctx.terminal.connected:
-        label = "Start the simulator preview (not MT5)" if ctx.terminal.simulated else "Connect to MetaTrader 5"
-        parts.append(action_form("connect", ctx.action_nonce, label, tone="primary"))
-        notes.append((label, "reads the terminal you are already signed in to; it never logs in."))
+        label = "Start the simulator preview (not MT5)" if ctx.terminal.simulated else "Open MT5 connection setup"
+        if ctx.terminal.simulated:
+            parts.append(action_form("connect", ctx.action_nonce, label, tone="primary"))
+            notes.append((label, "starts sample data only; no MetaTrader 5 terminal is attached."))
+        else:
+            parts.append(button_link("/setup", label, tone="primary"))
+            notes.append((label, "selects a running terminal, saves non-secret settings locally, and verifies sign-in separately from execution authorization."))
     else:
         parts.append(
             "<button class='btn' type='button' disabled aria-disabled='true'>"

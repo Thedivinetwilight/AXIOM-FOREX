@@ -30,8 +30,9 @@ one of those calls itself.
   named problems, not defaults.
 * It does not widen the provider setup.  A plan is a ceiling only if it is at or
   below the limits the risk gate already enforces.
-* It never reads, writes, or echoes a credential.  The password lives in the OS
-  vault and the terminal signs in itself.
+* It never reads, writes, or echoes a credential. Setup owns the narrow
+  selected-terminal transient-password sign-in path and optional OS-vault
+  remembering; this workflow only consumes already-verified session state.
 """
 
 from __future__ import annotations
@@ -47,6 +48,9 @@ from . import live_plan as plans
 #: What the operator types to authorise real orders.  It is the phrase the
 #: adapter itself checks, so the check is never merely a UI gesture.
 ARM_CONFIRMATION_PHRASE = "ENABLE LIVE TRADING"
+#: The dedicated explicit account-switch action uses this phrase, never a
+#: password or account identifier supplied by the browser.
+ACCOUNT_SWITCH_CONFIRMATION_PHRASE = "SWITCH TO CONFIGURED MT5 ACCOUNT"
 
 #: Why arming was refused.  Each is a code the page can show next to a hint.
 MODE_NOT_LIVE = "live_mode_required"
@@ -200,6 +204,7 @@ class LiveTrading:
         live_interval_seconds: int = 0,
         settings_path: Any = None,
         scalper_bridge: Any = None,
+        account_switcher: Callable[[Callable[[], None]], Mapping[str, Any]] | None = None,
     ) -> None:
         self.adapter = adapter
         self.mode = mode
@@ -225,6 +230,10 @@ class LiveTrading:
         #: Optional AX-SCALPER typed-intent bridge. It owns no order route; its
         #: only submission calls the same LiveLeg this workflow already builds.
         self.scalper_bridge = scalper_bridge
+        #: The narrow, selected-terminal-bound explicit account switch boundary.
+        #: It accepts no browser credentials or account values; its target is the
+        #: configured account and it returns only redacted facts.
+        self.account_switcher = account_switcher
         #: Why the stored plan could not be read, if it could not (e.g. it predates
         #: the protective-stop requirement and must be reviewed again).
         self.plan_error = ""
@@ -405,7 +414,8 @@ class LiveTrading:
                 Blocker(
                     NOT_CONNECTED,
                     "The terminal is not connected.",
-                    "Press Connect and sign in inside MetaTrader 5, then arm again.",
+                    "Open MT5 connection setup, select the running terminal, and complete "
+                    "its explicit identity-readback Connect request before reviewing again.",
                 )
             )
             blockers.extend(self._plan_blockers(values, document))
@@ -847,6 +857,7 @@ class LiveTrading:
                 "mt5_arming_server_mismatch": ACCOUNT_INVALID,
                 "mt5_arming_account_confirmation_mismatch": ACCOUNT_CONFIRMATION_MISMATCH,
                 "mt5_account_changed_since_confirmation": ACCOUNT_CONFIRMATION_MISMATCH,
+                "mt5_switched_identity_unverified": ACCOUNT_CONFIRMATION_MISMATCH,
             }.get(reason, ARM_REFUSED)
             return self._refuse(
                 [
@@ -882,6 +893,239 @@ class LiveTrading:
             ),
             plan=document,
         )
+
+    # -- identity lifecycle ------------------------------------------------
+
+    def invalidate_for_profile_replacement(self) -> bool:
+        """Retire every profile-bound execution object before Setup replaces it.
+
+        This is deliberately more conservative than merely disarming: an idle
+        runner, prepared one-shot owner, review, or signed approval from the old
+        profile is not allowed to become authority for a replacement terminal.
+        It never logs in, sends an order, changes a terminal account, or closes a
+        broker position. ``False`` means the caller must refuse the profile save.
+
+        ``profile_retirement_reason`` carries only a stable internal stage name.
+        It intentionally never contains an exception message, filesystem path,
+        account identity, or credential material; the browser may use it to
+        explain a refusal without leaking the underlying persistence details.
+        """
+
+        self.profile_retirement_reason = ""
+
+        def refused(reason: str) -> bool:
+            self.profile_retirement_reason = reason
+            return False
+
+        autonomous = getattr(self, "scalper_autonomous", None)
+        closer = getattr(autonomous, "close", None)
+        if callable(closer):
+            try:
+                outcome = closer()
+            except Exception:
+                return refused("profile_autonomous_shutdown_unavailable")
+            if isinstance(outcome, Mapping) and outcome.get("ok") is False:
+                return refused("profile_autonomous_shutdown_unavailable")
+        try:
+            self.stop_session(reason="setup_profile_changed", close=True)
+        except Exception:
+            return refused("profile_live_session_shutdown_unavailable")
+        bridge = self.scalper_bridge
+        invalidator = getattr(bridge, "invalidate_account_switch", None)
+        if callable(invalidator):
+            try:
+                invalidator()
+            except Exception:
+                return refused("profile_bridge_invalidation_unavailable")
+        adapter = self.adapter
+        invalidate_adapter = getattr(adapter, "invalidate_profile_authority", None)
+        if callable(invalidate_adapter):
+            try:
+                if invalidate_adapter() is not True:
+                    adapter_reason = str(
+                        getattr(adapter, "profile_authority_invalidation_reason", "") or ""
+                    )
+                    safe_reasons = {
+                        "mt5_profile_authority_runtime_clear_unavailable": "profile_authority_runtime_clear_unavailable",
+                        "mt5_profile_authority_epoch_clock_unavailable": "profile_authority_epoch_unavailable",
+                        "mt5_profile_authority_epoch_write_unavailable": "profile_authority_epoch_unavailable",
+                        # The durable epoch committed, but the required audit
+                        # record did not. Keep that distinction for Setup rather
+                        # than falsely saying the epoch write failed.
+                        "mt5_profile_authority_audit_unavailable": "profile_authority_audit_unavailable",
+                    }
+                    return refused(
+                        safe_reasons.get(
+                            adapter_reason,
+                            "profile_authority_invalidation_unavailable",
+                        )
+                    )
+            except Exception:
+                return refused("profile_authority_invalidation_unavailable")
+        else:
+            # A stripped-down/test adapter has no durable approval repository,
+            # but it still must lose in-memory arming before it is discarded.
+            try:
+                self.disarm(reason="setup_profile_changed")
+            except Exception:
+                return refused("profile_authority_disarm_unavailable")
+        if self.armed_strategy is not None:
+            self.armed_strategy.armed = False
+            self.armed_strategy.candidate_id = ""
+        self.plan = {}
+        self.plan_error = "profile_changed_rearm_required"
+        self.last_review = {}
+        self.last_refusal = {}
+        self._last_spec = None
+        set_paper = getattr(self.mode, "set_paper", None)
+        if callable(set_paper):
+            try:
+                set_paper(reason="setup_connection_profile_changed")
+            except Exception:
+                return refused("profile_mode_reset_unavailable")
+        return True
+
+    # -- explicit account switch -----------------------------------------
+
+    def _invalidate_for_explicit_account_switch(self) -> None:
+        """Remove every runtime authorization before an MT5 login is attempted.
+
+        This callback runs inside the adapter's account-switch lock.  It cannot
+        submit an order, and an exception prevents the login call.  Persisted
+        signed one-shot approval is invalidated separately by the adapter's
+        durable epoch; this clears the live workflow's in-memory authority and
+        leaves a fresh LIVE confirmation, review and arm mandatory.
+        """
+
+        self.disarm(reason="explicit_account_switch")
+        if self.armed_strategy is not None:
+            self.armed_strategy.armed = False
+            self.armed_strategy.candidate_id = ""
+        # A session object may be stopped yet still own a worker/adapter view.
+        # Drop it before the terminal identity changes; the normal live start
+        # path will build a fresh owner only after a new review and arm.
+        if self.session is not None:
+            try:
+                self.session.close()
+            except Exception:
+                pass
+            self.session = None
+        self.plan = {}
+        self.plan_error = "account_switch_rearm_required"
+        self.last_review = {}
+        self.last_refusal = {}
+        self._last_spec = None
+        bridge = self.scalper_bridge
+        invalidator = getattr(bridge, "invalidate_account_switch", None)
+        if callable(invalidator):
+            invalidator()
+        mode = self.mode
+        set_paper = getattr(mode, "set_paper", None)
+        if callable(set_paper):
+            set_paper(reason="account_switch")
+
+    def switch_to_configured_account(self) -> dict[str, Any]:
+        """Run the one explicit configured-account switch, or name its blocker.
+
+        The page/controller never supplies a login, server, password or token.
+        A stopped-but-still-owned live runner or one-shot owner is intentionally
+        a blocker: close it through the normal disconnect path first so no worker
+        can observe one account while the terminal changes to another.
+        """
+
+        if self.adapter is None or self.account_switcher is None:
+            return {
+                "ok": False,
+                "reason": "mt5_account_switch_unavailable",
+                "message": "The selected-terminal account switch is not wired in this workstation.",
+            }
+        if self.session is not None:
+            return {
+                "ok": False,
+                "reason": "mt5_account_switch_live_session_open",
+                "message": "Stop and Disconnect the active LIVE session before switching accounts.",
+            }
+        bridge = self.scalper_bridge
+        loader = getattr(bridge, "stack_loader", None) if bridge is not None else None
+        if bridge is not None and (
+            bool(getattr(bridge, "_stack_prepared", False))
+            or getattr(loader, "_owner_host", None) is not None
+        ):
+            return {
+                "ok": False,
+                "reason": "mt5_account_switch_one_shot_open",
+                "message": "Close the exact-plan LIVE owner and disconnect before switching accounts.",
+            }
+        # The workstation action repeats this check, but the workflow boundary
+        # must stand on its own too: direct callers cannot move an account while
+        # the autonomous owner may still observe, manage, or reconcile it.
+        autonomous = getattr(self, "scalper_autonomous", None)
+        if autonomous is not None:
+            reader = getattr(autonomous, "view", None)
+            if not callable(reader):
+                reader = getattr(autonomous, "status", None)
+            try:
+                autonomous_view = dict(reader() or {}) if callable(reader) else None
+            except Exception:
+                autonomous_view = None
+            if autonomous_view is None:
+                return {
+                    "ok": False,
+                    "reason": "mt5_account_switch_autonomous_unreadable",
+                    "message": "The autonomous LIVE owner status is unreadable; no account switch was attempted.",
+                }
+            autonomous_state = str(autonomous_view.get("state") or "")
+            if bool(autonomous_view.get("available", True)) and (
+                autonomous_state == "UNAVAILABLE"
+                or autonomous_state in {"ARMED", "RUNNING", "PAUSED", "RECOVERY_REQUIRED"}
+                or bool(autonomous_view.get("owner_open"))
+                or bool(autonomous_view.get("open_positions"))
+                or bool(autonomous_view.get("pending_submission"))
+                or bool(autonomous_view.get("order_sending"))
+            ):
+                return {
+                    "ok": False,
+                    "reason": "mt5_account_switch_autonomous_open",
+                    "message": "Stop and reconcile the autonomous LIVE owner before switching accounts.",
+                }
+        try:
+            outcome = dict(self.account_switcher(self._invalidate_for_explicit_account_switch) or {})
+        except Exception:
+            return {
+                "ok": False,
+                "reason": "mt5_account_switch_unavailable",
+                "message": "The guarded account-switch controller could not be reached; no login was attempted.",
+            }
+        if outcome.get("ok"):
+            outcome.setdefault(
+                "message",
+                "The selected terminal read back the configured account. LIVE remains off until a new review, confirmation and arm.",
+            )
+            return outcome
+
+        # Once the adapter reached its invalidation boundary (for example a
+        # missing vault secret or failed readback), it is intentionally
+        # disconnected and stale authority is gone. A pre-login refusal such as
+        # open exposure does not mutate runtime state and is left intact.
+        invalidated_reasons = {
+            "mt5_account_switch_epoch_unavailable",
+            "mt5_account_switch_runtime_unavailable",
+            "mt5_account_switch_unverified",
+            "mt5_account_switch_current_unreadable",
+            "mt5_account_switch_session_lost",
+            "mt5_password_not_configured",
+            "secure_storage_unavailable",
+        }
+        if str(outcome.get("reason") or "") in invalidated_reasons:
+            try:
+                self.adapter.disconnect(reason="explicit_account_switch_failed")
+            except Exception:
+                pass
+        outcome.setdefault(
+            "message",
+            "The account switch was not verified. LIVE remains blocked; no order was sent.",
+        )
+        return outcome
 
     # -- connection -------------------------------------------------------
 

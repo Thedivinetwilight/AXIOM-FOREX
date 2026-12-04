@@ -150,16 +150,21 @@ There is no path from this page to an order. The page has four actions —
 
 ## 7. On a Windows machine with your terminal
 
-1. Sign in to your terminal (AXIOM never logs in, never switches accounts).
-2. Start the workstation as usual and press **Connect** on Setup.
-3. Open **Quick setup**, tick your symbols, fill the five answers, save.
-4. Choose timeframes, press **Read and store that history**. Start with `1h`
+1. Start the terminal, then open **MT5 connection setup** in the workstation.
+   Select one running process and save its non-secret profile. The exact Setup
+   **Connect to selected terminal** form may use a password transiently for that
+   process and requires exact post-login readback; it neither arms nor changes
+   PAPER/LIVE. Normal observation Connect never changes an account. The separate
+   **Switch to configured account** action remains vault-only and requires its
+   fixed phrase plus no exposure, recovery, or worker state.
+2. Open **Quick setup**, tick your symbols, fill the five answers, save.
+3. Choose timeframes, press **Read and store that history**. Start with `1h`
    (about 6,200 bars) or `4h`; `1m` over a year is ~370,000 bars and takes longer
    to fetch and evaluate.
-5. Press **Run the one-year evaluation** and read the results — including the rows
+4. Press **Run the one-year evaluation** and read the results — including the rows
    saying what did not run.
-6. Evaluate and select a strategy on `/strategies`, then start paper trading.
-7. Only when you are satisfied, and only after the broker-terms document is in
+5. Evaluate and select a strategy on `/strategies`, then start paper trading.
+6. Only when you are satisfied, and only after the broker-terms document is in
    place, consider live execution on `/live`.
 
 Expected first-run rough numbers on an ordinary desktop: 42 variants over one

@@ -2,11 +2,13 @@
 
 Nothing here connects to a terminal.  The settings are a *local* declaration of
 which installed MT5 terminal and which account AXIOM-FOREX may use, plus the
-operator's explicit permission for live execution.  They are validated before
-any connection attempt and they never carry the password: that value lives in
-the operating-system credential vault, keyed by terminal/server/login, and the
-only operation that touches it is an explicit enter/replace/clear from the
-settings surface.
+operator's explicit permission for live execution. They are validated before
+any connection attempt and they never carry the password: a remembered value
+lives in the operating-system credential vault, keyed by terminal/server/login.
+Normal Connect never reads it. Setup may accept transient password material for
+one explicit selected-terminal sign-in request and may write it to that vault
+only after the operator selects Remember password securely. The separately
+confirmed selected-terminal account switch is the only runtime vault read.
 
 The password entry name deliberately includes the login and server, so a token
 saved for one account can never be silently reused for another.
@@ -35,6 +37,24 @@ MT5_CREDENTIAL_PURPOSE = "MT5_TERMINAL_LOGIN"
 
 #: Fixed mask.  Not derived from the value in any way.
 MASKED_DISPLAY = "********"
+
+
+def mask_account_login(value: Any) -> str:
+    """A stable operator-facing mask for an MT5 login number.
+
+    Login identifiers are configuration facts, not credentials, but displaying a
+    full account number in a status rail, error page, or audit-like setup card is
+    still needless exposure.  Keep only the final four digits when they exist;
+    callers never need the original value in order to tell one saved profile from
+    another.
+    """
+
+    text = str(value or "").strip()
+    if not text:
+        return "not set"
+    tail = text[-4:] if len(text) >= 4 else text
+    return "••••" + tail
+
 
 MIN_PASSWORD_LENGTH = 1
 MAX_PASSWORD_LENGTH = 1024
@@ -142,10 +162,11 @@ class MT5Settings:
     #: Symbol suffix the broker appends ("EURUSD.pro" -> ".pro").  Discovered
     #: from the terminal when empty; never guessed when trading.
     symbol_suffix: str = ""
-    #: Connect to the terminal session the operator has already logged into.
-    #: When true (default) ``initialize`` is called with the path only: no
-    #: login, no password, and no vault read.  A terminal that is not logged in
-    #: is reported as such instead of being logged in automatically.
+    #: Require an already-running terminal session. Ordinary Connect never supplies
+    #: a login or password. ``True`` is the only execution-safe value; ``False``
+    #: is still parsed for backward compatibility, but the adapter refuses it.
+    #: Setup's separate selected-terminal sign-in and configured-account switch
+    #: are explicit local boundaries, not a relaxation of this profile invariant.
     use_existing_session: bool = True
     #: Optional declaration of the account this deployment is validated for.
     #: ``None`` means "use whichever account the terminal has selected" -- the
@@ -410,11 +431,12 @@ class MT5PasswordStore:
     * the value is written to the OS vault and nowhere else;
     * there is no plaintext fallback -- an unavailable vault refuses the save
       *before* the value is even validated;
-    * nothing here returns the value: :meth:`status` reports a boolean and a
-      fixed mask, and there is deliberately no accessor that reads it back for
-      use.  The terminal login itself is performed by the MT5 terminal from its
-      own saved credentials; this setting records the operator's intent and
-      proves a credential is present.
+    * nothing here returns the value to a UI/report: :meth:`status` reports a
+      boolean and a fixed mask. The narrow :meth:`secret_for_login` accessor is
+      reserved for the separately confirmed selected-terminal account-switch
+      boundary; Setup may save a user-entered transient secret through the same
+      vault after explicit Remember password securely consent. Ordinary Connect
+      relies on the terminal's existing session.
     """
 
     settings: MT5Settings
@@ -549,12 +571,15 @@ class MT5PasswordStore:
         return self.status()
 
     def secret_for_login(self) -> str:
-        """Read the password for one explicit, audited login attempt.
+        """Read the password for one explicit, audited configured-account switch.
 
-        This is the only accessor, and it is called only by the connection
-        routine after the terminal has refused to reuse an existing session.
-        The value is never returned to an interface, never included in an audit
-        payload, and never held beyond the ``initialize`` call that consumes it.
+        This is the only vault read in the runtime path. Ordinary Connect never
+        calls it; the selected-terminal switch calls it only after its worker,
+        process, exposure, recovery, and durable-approval guards pass. Setup's
+        transient-password Connect path receives its one-use value directly and
+        does not read it here. A value is never returned to an interface,
+        included in an audit payload, or retained after the official ``login``
+        call that consumes it.
         """
 
         if not self.configured():
@@ -666,9 +691,9 @@ def mt5_settings_document(settings: MT5Settings) -> dict[str, Any]:
         "protective_stops": dict(settings.protective_stop_view()),
         "timeout_ms": settings.timeout_ms,
         "note": (
-            "No secret belongs in this file.  The MT5 password is stored only in "
-            "the operating-system credential vault via "
-            "`axiom-forex mt5 --mt5-action set-password`.  "
+            "No secret belongs in this file. Setup may use a password transiently "
+            "for one selected-terminal sign-in and may remember it only in the "
+            "operating-system credential vault after explicit opt-in. "
             "`protective_stops` maps a pair to a distance *with its unit*, e.g. "
             '{"EUR/USD": "20 pips"}; a live entry for a pair with no usable distance '
             "is refused rather than sent unprotected.  The older single "
@@ -745,6 +770,63 @@ def settings_from_document(document: Mapping[str, Any]) -> MT5Settings:
     if not result.valid:
         raise MT5SettingsFileError("mt5_settings_invalid", result.reason)
     return settings
+
+
+def write_settings_file(path: str | Path, settings: MT5Settings) -> dict[str, Any]:
+    """Atomically persist one validated, non-secret MT5 connection profile.
+
+    The workstation Setup flow is the only interactive caller.  It writes the
+    same narrowly allow-listed document that the launcher reads, after running
+    the exact same parser/validator against the candidate.  Password material is
+    not an argument, is not read here, and cannot be represented in the returned
+    document.
+
+    A temporary sibling plus ``replace`` means a concurrent launcher never sees
+    half JSON.  A bad path, invalid settings object, or write failure leaves the
+    prior document untouched.
+    """
+
+    if not isinstance(settings, MT5Settings):
+        raise MT5SettingsFileError("mt5_settings_invalid", "settings_type")
+    validation = settings.validate()
+    if not validation.valid:
+        raise MT5SettingsFileError("mt5_settings_invalid", validation.reason)
+    location = Path(path)
+    candidate = mt5_settings_document(settings)
+    # Parse the candidate again rather than trusting the serializer: this keeps
+    # the writer and loader one contract and makes a future document key change
+    # fail before any file is replaced.
+    settings_from_document(candidate)
+    try:
+        location.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise MT5SettingsFileError("mt5_settings_file_unwritable", type(exc).__name__) from exc
+    handle = None
+    temporary: Path | None = None
+    try:
+        handle = tempfile.NamedTemporaryFile(
+            mode="w",
+            prefix=location.name + ".",
+            suffix=".tmp",
+            dir=str(location.parent),
+            delete=False,
+            encoding="utf-8",
+        )
+        temporary = Path(handle.name)
+        with handle as stream:
+            json.dump(candidate, stream, indent=2)
+            stream.write("\n")
+        temporary.replace(location)
+    except OSError as exc:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        raise MT5SettingsFileError("mt5_settings_file_unwritable", type(exc).__name__) from exc
+    return {
+        "path": str(location),
+        "server": settings.server,
+        "account": mask_account_login(settings.account_login),
+        "mode": settings.mode_value,
+    }
 
 
 def write_protective_stop(

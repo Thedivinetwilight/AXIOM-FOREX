@@ -89,20 +89,20 @@ def test_every_page_declares_the_dark_scheme_to_the_browser():
 
 # ---------------------------------------------------------------------- rail
 def test_the_rail_is_one_primary_row_and_one_labelled_second_tier():
-    assert PRIMARY_GROUPS == ("Run", "Monitor")
+    assert PRIMARY_GROUPS == ("Command", "Monitor")
     primary = [key for title, keys in NAV_GROUPS if title in PRIMARY_GROUPS for key in keys]
     secondary = [
         key for title, keys in NAV_GROUPS if title not in PRIMARY_GROUPS for key in keys
     ]
     assert primary and secondary
     assert primary + secondary == [page for page, _href, _label in NAV]
-    # Six run/monitor entries is a row; sixteen was a wall.
-    assert len(primary) == 6
+    # Seven command/monitor entries is a row; sixteen was a wall.
+    assert len(primary) == 7
 
     _instance, app = _autopilot(__import__("pathlib").Path("/tmp/axiom-dark-rail"))
     html = _paper(app)
     assert "<details class='rail-more" in html
-    assert "<summary>Setup &amp; tools" in html
+    assert "<summary>Configure &amp; research" in html
     assert "rail-group-label" in html
 
 
@@ -119,11 +119,11 @@ def test_a_second_tier_page_is_named_on_the_closed_disclosure():
     """A page behind the menu must not look like no page is current."""
 
     _instance, app = _autopilot(__import__("pathlib").Path("/tmp/axiom-dark-tier"))
-    html = render_page(app._context("setup", "Setup steps"))
+    html = render_page(app._context("setup", "MT5 connection setup"))
 
     assert "rail-more--current" in html
     assert "rail-more-current" in html
-    assert "Setup steps" in html.split("<details class='rail-more")[1].split("</summary>")[0]
+    assert "MT5 connection setup" in html.split("<details class='rail-more")[1].split("</summary>")[0]
 
 
 # ---------------------------------------------------------------- continuous

@@ -15,10 +15,10 @@ confirmation. The chosen mode is remembered in ``execution_mode.local.json``
 beside the settings document (ignored by Git); a saved LIVE is never effective in
 a new process until it is confirmed again.
 
-What this script does not do: install packages, edit the registry, open a
-firewall port, write settings files, read credentials, or talk to a broker. If a
-prerequisite is missing it prints what to do and exits non-zero. It never places
-an order and never arms a session.
+What this launcher does not do: install packages, edit the registry, open a
+firewall port, open a terminal session, or place an order. The local Setup page
+can explicitly save a non-secret profile and perform one selected-terminal
+sign-in request; it never arms a session as part of that connection.
 """
 
 from __future__ import annotations
@@ -49,16 +49,16 @@ LAUNCH_PATH = "/autopilot"
 #: carried in them, so they are safe to print and to show in the UI.
 SETTINGS_FAILURE_NOTES: dict[str, tuple[str, str]] = {
     "no_settings_document": (
-        "No mt5_settings.local.json was found next to the launcher.",
-        "Create the settings document from the template on the setup screen.",
+        "No MT5 connection profile has been saved yet.",
+        "Open Setup, select a running terminal, then save the non-secret connection profile.",
     ),
     "mt5_settings_file_unreadable": (
-        "The settings document could not be read as JSON.",
-        "Fix the file's JSON syntax (or its permissions), then restart.",
+        "The saved connection profile could not be read.",
+        "Open Setup and explicitly save a replacement profile, or correct its local file permissions.",
     ),
     "mt5_settings_file_not_an_object": (
-        "The settings document is not a JSON object.",
-        "Replace it with the template shown on the setup screen.",
+        "The saved connection profile has an unsupported shape.",
+        "Open Setup and explicitly save a replacement non-secret profile.",
     ),
     "mt5_settings_file_contains_secret": (
         "The settings document contains a credential-shaped key, so it was refused "
@@ -66,14 +66,12 @@ SETTINGS_FAILURE_NOTES: dict[str, tuple[str, str]] = {
         "Remove that key. The MT5 password belongs only in the OS credential vault.",
     ),
     "mt5_settings_file_unknown_key": (
-        "The settings document contains a key AXIOM does not recognise, so it was "
-        "refused.",
-        "Keep only the keys shown in the template on the setup screen.",
+        "The saved connection profile contains an unsupported field, so it was refused.",
+        "Open Setup and save a replacement profile; AXIOM writes only allow-listed non-secret fields.",
     ),
     "mt5_settings_invalid": (
-        "The settings document is incomplete or invalid.",
-        "Fix the reported field (terminal_path, server, account_login, mode, ...) "
-        "and restart.",
+        "The saved connection profile is incomplete or invalid.",
+        "Open Setup and correct the terminal, server, or account values, then save again.",
     ),
     "settings_unreadable": (
         "The settings document could not be loaded.",
@@ -86,8 +84,8 @@ def _settings_note(reason: str) -> tuple[str, str]:
     return SETTINGS_FAILURE_NOTES.get(
         reason,
         (
-            "The settings document could not be used.",
-            "Fix it using the template on the setup screen, then restart.",
+            "The saved connection profile could not be used.",
+            "Open Setup and save a validated replacement profile.",
         ),
     )
 
@@ -564,6 +562,31 @@ def _wire_autopilot_live(app):
     )
 
 
+def _terminal_selection_binding(source: Any) -> dict[str, Any] | None:
+    """The running terminal selected by one observation source, or ``None``.
+
+    The live assembly takes a plain callable, but its selection must still come
+    from the same source that owns the read-only terminal.  Passing the source
+    explicitly avoids retaining a selection from an earlier workstation launch.
+    """
+
+    getter = getattr(source, "selection_binding", None)
+    if not callable(getter):
+        return None
+    try:
+        binding = getter()
+    except Exception as exc:
+        # Do not turn a failed process proof into "no selection": the adapter
+        # would otherwise be allowed to adopt a shared terminal without the
+        # selected-process check. It recognizes this explicit binding problem and
+        # refuses before any broker mutation.
+        return {
+            "problem": "mt5_terminal_probe_failed",
+            "problem_detail": type(exc).__name__,
+        }
+    return dict(binding) if isinstance(binding, dict) else None
+
+
 def read_only_terminal(session):
     """The session's read-only terminal surface, or a typed refusal.
 
@@ -933,6 +956,9 @@ def _wire_live(args, app, *, settings, settings_path: Path, extra_candidates: An
         platform_factory=platform_factory,
         feed_factory=feed_factory,
         terminal_getter=lambda: read_only_terminal(app.wizard.session),
+        terminal_selection_getter=lambda: _terminal_selection_binding(
+            getattr(app.wizard.session, "source", None)
+        ),
         provider_setup_path=provider_setup or None,
         settings_path=settings_path,
         interval_seconds=max(int(args.paper_runner_interval), 1),
@@ -943,7 +969,11 @@ def _wire_live(args, app, *, settings, settings_path: Path, extra_candidates: An
             if provider_setup
             else None
         ),
-        audit_log=getattr(getattr(app, "platform", None), "audit_log", None),
+        # Do not hand this live assembly the fixture platform's audit log: that
+        # platform owns a concrete SQLite connection opened on the launcher
+        # thread, while Setup actions run on ThreadingHTTPServer request threads.
+        # The assembly creates a durable audit log over its own ThreadLocalRepository
+        # instead, so profile-authority retirement can record its epoch safely.
         # Read the PAPER host's signed-evidence admission; this does not promote
         # a PAPER result or open its blocked handoff. A missing or failing policy
         # leaves the separate exact-plan LIVE bridge fail-closed.
@@ -1022,6 +1052,10 @@ def main(argv: list[str] | None = None) -> int:
         version="0.1.0",
         settings=None if args.simulate else settings,
         settings_reason=settings_failure,
+        # The in-app Setup flow writes this non-secret profile atomically. A
+        # missing or invalid document therefore opens the workstation in a
+        # repairable state instead of requiring manual JSON editing.
+        settings_path=None if args.simulate else settings_path,
         # Mode state and its audit document live beside the operator's own
         # settings file, so they are ignored by Git and never travel with the repo.
         mode_path=settings_path,
@@ -1099,6 +1133,44 @@ def main(argv: list[str] | None = None) -> int:
     # controls it exposes are the live path's own start and stop.
     app.autopilot_live = _wire_autopilot_live(app)
 
+    def rebuild_after_setup_profile(profile) -> None:
+        """Build fresh profile-bound runtime objects after an in-app profile save.
+
+        Setup has already closed/discarded the old owners, invalidated approvals,
+        cleared the old selected-terminal binding, and forced PAPER. Rebuilding
+        every terminal-reading host prevents an idle paper runner, catalog, or
+        autonomous owner from carrying prior-profile state into the new session.
+        No constructor below starts a trading session or submits an order.
+        """
+
+        app.runner = _build_runner_host(args, app, settings_path) if args.paper_runner else None
+        app.evaluation_platform_builder = _evaluation_platform_builder(args, app, settings_path)
+        app.strategies = _wire_strategies(app, args, settings_path)
+        app.catalog = _wire_catalog(app, args, settings_path)
+        from axiom_forex.scalper.live_host import ScalperPaperHost
+
+        app.scalper_paper = ScalperPaperHost(
+            session=app.wizard.session,
+            config_path=settings_path.parent / "scalper_paper.local.json",
+            paper_root=paper_root(app),
+            ledger_dir=settings_path.parent / "scalper_paper_ledgers",
+        )
+        app.research = _wire_research(app, args, settings_path)
+        app.autopilot = _wire_autopilot(app)
+        app.live = _wire_live(
+            args,
+            app,
+            settings=profile,
+            settings_path=settings_path,
+            extra_candidates=(
+                app.strategies.selected_candidates() if app.strategies is not None else ()
+            ),
+        )
+        app.kronos = _wire_kronos(app)
+        app.autopilot_live = _wire_autopilot_live(app)
+
+    app.setup_runtime_rebuilder = rebuild_after_setup_profile
+
     loopback = args.host in ("127.0.0.1", "localhost", "::1")
     if not loopback and not args.simulate:
         print("Refusing to expose a real terminal session beyond this machine.", file=sys.stderr)
@@ -1145,7 +1217,7 @@ def main(argv: list[str] | None = None) -> int:
             f"{args.paper_runner_source}, candidate={args.paper_runner_candidate}"
         )
         print("             it never sends an order and never arms live execution")
-    print("  It never reconnects and never accepts an MT5 password.")
+    print("  It never reconnects. Setup accepts an MT5 password only for one explicit local sign-in request.")
     print("  Connecting happens only when you press Connect in the browser;")
     print("  switching execution mode never places an order.")
     print("")

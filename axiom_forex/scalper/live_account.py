@@ -47,6 +47,17 @@ def _text(value: Any) -> str:
     return str(value if value is not None else "").strip()
 
 
+def _server_identity(value: Any) -> str:
+    """Return a terminal server identifier without rewriting it.
+
+    Server text is part of the account identity.  In particular, case and
+    boundary whitespace must remain observable so an operator cannot arm a
+    real-money run for a profile that differs from the terminal's own readback.
+    """
+
+    return str(value if value is not None else "")
+
+
 @dataclass(frozen=True)
 class ExpectedAccount:
     """The real account this run is allowed to trade, declared by the operator.
@@ -64,7 +75,12 @@ class ExpectedAccount:
 
     def validate(self) -> tuple[str, ...]:
         problems: list[str] = []
-        if not _text(self.server):
+        if (
+            not isinstance(self.server, str)
+            or not self.server.strip()
+            or self.server != self.server.strip()
+        ):
+            # Do not trim a declaration into a different terminal identity.
             problems.append("account.server")
         try:
             login = int(self.login)
@@ -83,7 +99,7 @@ class ExpectedAccount:
         # A login is not a secret, but a fingerprint is the portable identity this
         # system reports everywhere else, so both are shown as they are stored.
         return {
-            "server": _text(self.server),
+            "server": _server_identity(self.server),
             "login": int(self.login) if _text(self.login) else 0,
             "currency": _text(self.currency),
             "fingerprint": _text(self.fingerprint),
@@ -160,7 +176,7 @@ def verify_real_account(
     mode = _text(status.get("account_mode")) or UNCONFIRMED
     confirmed = bool(status.get("account_mode_confirmed"))
     connected = bool(status.get("connected"))
-    server = _text(_field(status, "server"))
+    server = _server_identity(_field(status, "server"))
     fingerprint = _text(_field(status, "account_fingerprint"))
     currency = _text(_field(status, "currency"))
     redacted = status.get("redacted_account")
@@ -201,7 +217,7 @@ def verify_real_account(
             reasons.append(NOT_DECLARED)
             details.append("the declared account is incomplete: " + ", ".join(problems))
         else:
-            if server and server.casefold() != _text(expected.server).casefold():
+            if server != expected.server:
                 reasons.append(SERVER_MISMATCH)
                 details.append(
                     f"the terminal is on server {server!r}, the run was configured for "

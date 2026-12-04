@@ -7,8 +7,10 @@ Two independent ideas are kept apart on purpose:
     locally; live routes the order through the MetaTrader 5 execution path.
 
 ``account mode`` (DEMO / REAL)
-    *what* the selected account is.  It is read from the terminal, never set
-    here, and AXIOM never switches it.
+    *what* the selected account is. It is read from the terminal and never set
+    by this mode controller. The separate guarded Setup switch, when explicitly
+    invoked, clears this controller's live confirmation before it can change a
+    terminal account.
 
 The rules this module enforces:
 

@@ -21,7 +21,7 @@ from typing import Any, Mapping, Sequence
 
 from . import format as fmt
 from .components import chip, chip_row, notice, notice_stack, action_form
-from .theme import STYLES
+from .theme import DESIGN_SYSTEM_VERSION, STYLES
 
 APP_NAME = "AXIOM-FOREX"
 APP_SUBTITLE = "trading workstation"
@@ -30,10 +30,10 @@ APP_SUBTITLE = "trading workstation"
 #: purpose: they are the two ways a session can run, and the rail says which one
 #: this page belongs to before its title does.
 NAV_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("Run", ("autopilot", "live")),
+    ("Command", ("autopilot", "live", "start")),
     ("Monitor", ("performance", "positions", "activity", "health")),
-    ("Set up", ("start", "account", "data", "strategies")),
-    ("Advanced", ("mode", "quick-setup", "provider-setup", "kronos", "setup", "overview")),
+    ("Configure", ("setup", "account", "mode")),
+    ("Research", ("data", "strategies", "quick-setup", "provider-setup", "kronos", "overview")),
 )
 
 #: Flat ``(page, href, label)`` table, kept because other modules and tests read
@@ -41,20 +41,20 @@ NAV_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 NAV: tuple[tuple[str, str, str], ...] = (
     ("autopilot", "/autopilot", "Autopilot"),
     ("live", "/live", "Live execution"),
+    ("start", "/", "Start paper trading"),
     ("performance", "/performance", "Performance"),
     ("positions", "/positions", "Positions"),
     ("activity", "/activity", "Activity"),
     ("health", "/health", "Health"),
-    ("start", "/", "Start paper trading"),
+    ("setup", "/setup", "MT5 connection setup"),
     ("account", "/account", "Account & symbols"),
+    ("mode", "/mode", "Trading mode"),
     ("data", "/data", "Data & evaluation"),
     ("strategies", "/strategies", "Strategy library"),
-    ("mode", "/mode", "Trading mode"),
     ("quick-setup", "/quick-setup", "Quick setup"),
     ("provider-setup", "/provider-setup", "Broker terms"),
     ("kronos", "/kronos", "Kronos forecast"),
-    ("setup", "/setup", "Setup steps"),
-    ("overview", "/overview", "Overview (classic)"),
+    ("overview", "/overview", "Operating overview"),
 )
 
 PAGE_PATHS: dict[str, str] = {page: href for page, href, _label in NAV}
@@ -90,7 +90,7 @@ PAGE_SCOPES: dict[str, tuple[str, str, str, str]] = {
     "positions": ("paper-detail", "PAPER POSITIONS", "paper", "Locally simulated book."),
     "activity": ("paper-detail", "PAPER ACTIVITY", "paper", "Local paper audit events."),
     "overview": ("observation", "OBSERVATION", "muted", "Terminal and paper facts, kept separate."),
-    "setup": ("observation", "OBSERVATION SETUP", "muted", "Read-only terminal connection."),
+    "setup": ("observation", "OBSERVATION SETUP", "muted", "Selected-terminal profile and controlled identity readback."),
     "account": ("observation", "ACCOUNT & SYMBOLS", "muted", "Read-only terminal facts."),
     "data": ("research", "RESEARCH DATA", "fixture", "Imported or sample research data."),
     "quick-setup": ("research", "RESEARCH SETUP", "fixture", "Local evaluation data."),
@@ -184,7 +184,7 @@ def quote_chip(account: Mapping[str, Any]) -> str:
 #: The groups the rail keeps on its one visible row.  Everything else is one
 #: labelled disclosure away: sixteen links in a row is a wall, and a wall is not
 #: a hierarchy.  Both tiers come from the same ``NAV_GROUPS`` table.
-PRIMARY_GROUPS: tuple[str, ...] = ("Run", "Monitor")
+PRIMARY_GROUPS: tuple[str, ...] = ("Command", "Monitor")
 
 
 def _nav_links(ctx: Any, pages: Sequence[str], by_page: Mapping[str, tuple[str, str]]) -> list[str]:
@@ -265,7 +265,7 @@ def _rail(ctx: Any) -> str:
     more = (
         f"<details class='rail-more{' rail-more--current' if current_label else ''}' "
         "data-nav-tier='secondary'>"
-        f"<summary>Setup &amp; tools{current_label}</summary>"
+        f"<summary>Configure &amp; research{current_label}</summary>"
         f"<div class='rail-more-panel'>{''.join(secondary)}</div>"
         "</details>"
         if secondary
@@ -312,9 +312,18 @@ def _strip(ctx: Any) -> str:
     if terminal.simulated:
         terminal_text = "simulator preview" if terminal.connected else "simulator idle"
     elif terminal.connected:
-        terminal_text = f"MT5 · {terminal.mode}"
+        # Which running terminal the session is attached to, next to the mode.
+        # The account login is never printed; the account's own fingerprint is
+        # already shown where the account is discussed.
+        chosen = str(getattr(terminal, "selected_terminal", "") or "")
+        pid = str(getattr(terminal, "terminal_pid", "") or "")
+        suffix = f" · {chosen}" if chosen else ""
+        if pid and pid not in suffix:
+            suffix += f" · pid {pid}"
+        terminal_text = f"MT5 · {terminal.mode}{suffix}"
     else:
-        terminal_text = "not connected"
+        chosen = str(getattr(terminal, "selected_terminal", "") or "")
+        terminal_text = f"not connected · {chosen} selected" if chosen else "not connected"
     account = dict((ctx.extra or {}).get("account") or {})
     quotes = [dict(item) for item in (account.get("quotes") or ())]
     if quotes:
@@ -436,13 +445,13 @@ def document(ctx: Any, body: str | Sequence[str]) -> str:
             f"{escape(str(feedback.get('message') or ''))}</div>"
         )
     return (
-        "<!doctype html><html lang='en' data-theme='dark'><head><meta charset='utf-8'>"
+        f"<!doctype html><html lang='en' data-theme='dark' data-design-system='{escape(DESIGN_SYSTEM_VERSION)}'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>{title} · {APP_NAME} {APP_SUBTITLE}</title>"
         "<meta name='color-scheme' content='dark'>"
         "<meta name='description' content='Local AXIOM-FOREX trading workstation. "
         "Read-only observation, locally simulated paper fills, and a guarded live path.'>"
-        f"<style>{STYLES}</style></head><body>"
+        f"<style>{STYLES}</style></head><body class='app-frame'>"
         "<a class='skip' href='#main'>Skip to content</a>"
         f"{_rail(ctx)}{_strip(ctx)}"
         f"<main class='shell' id='main' tabindex='-1' data-scope='{escape(scope_key)}'>"

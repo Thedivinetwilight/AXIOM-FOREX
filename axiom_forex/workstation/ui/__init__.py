@@ -12,10 +12,11 @@ from __future__ import annotations
 
 from .render import render_connecting, render_message, render_page
 from .shell import NAV, NAV_GROUPS, PAGE_PATHS, PAGE_SCOPES, page_scope
-from .theme import BREAKPOINTS, STYLES
+from .theme import BREAKPOINTS, DESIGN_SYSTEM_VERSION, STYLES
 
 __all__ = [
     "BREAKPOINTS",
+    "DESIGN_SYSTEM_VERSION",
     "NAV",
     "NAV_GROUPS",
     "PAGE_PATHS",

@@ -20,7 +20,13 @@ from pathlib import Path
 import pytest
 
 from axiom_forex.workstation import launch
-from axiom_forex.workstation.ui import NAV, PAGE_SCOPES
+from axiom_forex.workstation.ui import (
+    DESIGN_SYSTEM_VERSION,
+    NAV,
+    PAGE_SCOPES,
+    render_connecting,
+    render_message,
+)
 from axiom_forex.workstation.app import (
     GET_ROUTES,
     POST_ACTIONS,
@@ -172,6 +178,8 @@ def test_every_route_renders_one_consistent_accessible_frame(tmp_path):
             status, html = app.page(path)
             assert int(status) == HTTPStatus.OK, (state, path, status)
             assert html.count("<style>") == 1, (state, path)
+            assert f"data-design-system='{DESIGN_SYSTEM_VERSION}'" in html, (state, path)
+            assert "<body class='app-frame'>" in html, (state, path)
             assert "<script" not in html.lower(), (state, path)
             audit = _audit(html)
             assert audit.headings.count("h1") == 1, (state, path, audit.headings)
@@ -250,6 +258,141 @@ def test_no_legacy_page_module_remains_and_every_route_uses_the_one_registry():
         assert renderer.__module__.startswith("axiom_forex.workstation.ui.pages"), page
 
 
+def test_unknown_route_has_a_dedicated_unavailable_document():
+    """A 404 must not render Start or Overview as a misleading fallback."""
+
+    app = app_for(simulated_wizard())
+    status, html = app.page("/not-a-workstation-route")
+
+    assert int(status) == HTTPStatus.NOT_FOUND
+    assert "<h1>Route unavailable</h1>" in html
+    assert "This route is not part of the local workstation." in html
+    assert f"data-design-system='{DESIGN_SYSTEM_VERSION}'" in html
+    assert "<body class='app-frame'>" in html
+    assert "id='standings'" not in html
+
+
+def test_connecting_and_standalone_message_states_use_the_shared_document():
+    """Transient states are screens too: they cannot fall back to bare HTML."""
+
+    app = app_for(simulated_wizard())
+    ctx = app._context("setup", "Connection in progress", path="/setup")
+    connecting = render_connecting(ctx)
+    message = render_message(
+        ctx,
+        tone="warn",
+        title="Action paused",
+        message="The selected terminal did not answer. Nothing was changed.",
+        actions="<a class='btn btn--primary' href='/setup'>Return to setup</a>",
+    )
+
+    for label, html, heading in (
+        ("connecting", connecting, "Connecting to the terminal…"),
+        ("message", message, "Action paused"),
+    ):
+        assert f"data-design-system='{DESIGN_SYSTEM_VERSION}'" in html, label
+        assert "<body class='app-frame'>" in html, label
+        assert html.count("<style>") == 1, label
+        assert "<script" not in html.lower(), label
+        audit = _audit(html)
+        assert audit.headings.count("h1") == 1, (label, audit.headings)
+        assert "main" in audit.landmarks and "nav" in audit.landmarks, label
+        assert audit.aria_current == 1, label
+        assert f"<h1>{heading}</h1>" in html, label
+
+
+def _http_document(
+    host: str,
+    port: int,
+    method: str,
+    path: str,
+    body: bytes = b"",
+) -> tuple[int, dict[str, str], str]:
+    connection = http.client.HTTPConnection(host, port, timeout=10)
+    headers = {"Content-Type": "application/x-www-form-urlencoded"} if body else {}
+    connection.request(method, path, body=body, headers=headers)
+    response = connection.getresponse()
+    payload = response.read().decode("utf-8", "replace")
+    result = int(response.status), dict(response.getheaders()), payload
+    connection.close()
+    return result
+
+
+def test_http_error_documents_share_the_workstation_design_and_safety_headers():
+    """405, 413 and stdlib 501 failures retain status semantics and the shell."""
+
+    app = app_for(simulated_wizard())
+    server = make_server(app, host="127.0.0.1", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address[:2]
+        secret = "not-a-renderable-password"
+        oversize_headers: dict[str, str] = {}
+        cases = (
+            (
+                "POST",
+                "/orders",
+                b"",
+                HTTPStatus.METHOD_NOT_ALLOWED,
+                "Method not allowed",
+                "GET, HEAD",
+            ),
+            (
+                "PUT",
+                "/",
+                b"",
+                HTTPStatus.METHOD_NOT_ALLOWED,
+                "Method not allowed",
+                "GET, HEAD",
+            ),
+            (
+                "POST",
+                "/actions/connect",
+                (f"mt5_password={secret}&".encode() + b"x" * (65 * 1024)),
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                "Request too large",
+                "",
+            ),
+            (
+                "OPTIONS",
+                "/",
+                b"",
+                HTTPStatus.NOT_IMPLEMENTED,
+                "Method unavailable",
+                "",
+            ),
+        )
+        for method, path, body, expected_status, heading, allowed in cases:
+            status, headers, html = _http_document(str(host), int(port), method, path, body)
+            assert status == expected_status, (method, path, status)
+            assert headers["Cache-Control"] == "no-store"
+            assert headers["X-Content-Type-Options"] == "nosniff"
+            assert headers["Referrer-Policy"] == "no-referrer"
+            assert "script-src 'none'" in headers["Content-Security-Policy"]
+            assert headers.get("X-Frame-Options") == "SAMEORIGIN"
+            assert headers.get("Allow", "") == allowed
+            assert f"data-design-system='{DESIGN_SYSTEM_VERSION}'" in html
+            assert "<body class='app-frame'>" in html
+            assert html.count("<style>") == 1
+            assert f"<h1>{heading}</h1>" in html
+            assert "<script" not in html.lower()
+            audit = _audit(html)
+            assert audit.headings.count("h1") == 1
+            assert "main" in audit.landmarks and "nav" in audit.landmarks
+            assert audit.aria_current == 1
+            assert secret not in html
+            if expected_status == HTTPStatus.REQUEST_ENTITY_TOO_LARGE:
+                oversize_headers = headers
+        # The unconsumed over-limit body causes the connection to close, not a
+        # second parser pass that could make those bytes look like a request.
+        assert oversize_headers.get("Connection", "").lower() == "close"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 # Every declared action that no render state above can show, with the state that
 # reveals it. A control that is neither rendered nor named here would be a dead
 # button, so this table is pinned rather than described.
@@ -301,6 +444,11 @@ _STATE_GATED: dict[str, str] = {
     "mode-paper": "the effective execution mode is LIVE",
     "research-cancel": "a research job is running",
     "runner-stop": "a strategy runner is running",
+    # The chooser is rendered only for a real Windows terminal source with at
+    # least one discoverable running MT5 process; these fixture states have none.
+    "select-terminal": "a discoverable running MetaTrader 5 terminal is available",
+    "clear-terminal": "a running terminal was selected while disconnected",
+    "switch-configured-account": "a unique selected running MetaTrader 5 terminal is available while no runner owns it",
     "scalper-paper-acknowledge-recovery": "the scalper PAPER loop reported recovery",
     "scalper-paper-observe": "a scalper symbol is selected",
     "scalper-paper-select-symbol": "the scalper symbol picker is drawn",
@@ -474,7 +622,12 @@ def test_the_stylesheet_has_one_design_system_and_three_narrow_breakpoints():
     # One stylesheet, one token block, and the three breakpoints it is built and
     # tested against -- wide, tablet, phone.
     assert BREAKPOINTS == (620, 860, 1080)
+    assert DESIGN_SYSTEM_VERSION == "signal-grid-v2"
     for marker in (
+        f'html[data-design-system="{DESIGN_SYSTEM_VERSION}"]',
+        "body.app-frame",
+        ".deck::before",
+        ".section::before",
         "@media (max-width:1080px)",
         "@media (max-width:860px)",
         "@media (max-width:620px)",

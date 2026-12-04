@@ -187,7 +187,8 @@ def load_scalper_config_terms(*, session: Any, settings_path: str | Path,
             raise LiveScalperConfigError("live_account_declaration_missing", "Declare the exact REAL account server, login, currency, and fingerprint in the local LIVE settings.")
         if set(account_document) != {"server", "login", "currency", "fingerprint"}:
             raise LiveScalperConfigError("live_account_declaration_invalid", "The LIVE account object must contain exactly server, login, currency, and fingerprint.")
-        server = str(account_document.get("server") or "").strip()
+        raw_server = account_document.get("server")
+        server = raw_server if isinstance(raw_server, str) else ""
         fingerprint = str(account_document.get("fingerprint") or "").strip()
         declared_currency = str(account_document.get("currency") or "").strip().upper()
         login_value = account_document.get("login")
@@ -195,7 +196,7 @@ def load_scalper_config_terms(*, session: Any, settings_path: str | Path,
             login = int(login_value)
         except (TypeError, ValueError):
             login = 0
-        if (not server or not fingerprint or login <= 0
+        if (not server or server != server.strip() or not fingerprint or login <= 0
                 or str(login_value).strip() != str(login)
                 or declared_currency != account_currency):
             raise LiveScalperConfigError("live_account_declaration_invalid", "Declare a positive exact login, non-empty server and fingerprint, and the terminal-reported account currency.")

@@ -1,12 +1,13 @@
-"""Account and symbols: what the terminal has selected, and what may be followed.
+"""Account and symbols: what the terminal reports and what may be followed.
 
-Three full-width sections, in the order the operator needs them: the account the
-terminal already has selected, the verified forex pairs that can be observed (each
-with its reason when it cannot), and the single confirmation that closes setup.
+Three full-width sections, in the order the operator needs them: the detected
+account, verified forex pairs that can be observed (each with its reason when it
+cannot), and the single confirmation that closes setup.
 
-Nothing here switches account, logs in, reads a balance, or changes the execution
-mode; the picker only ever offers a symbol the terminal described with both
-currency legs, under the broker's own name.
+The transient sign-in form lives only on the Setup page. Nothing here switches an
+account, asks for credentials, reads a balance, or changes execution mode; the
+picker only offers symbols the terminal described with both currency legs under
+the broker's own name.
 """
 
 from __future__ import annotations
@@ -70,8 +71,8 @@ def _account_section(ctx: Any) -> str:
                     "This is the offline simulator: start the preview to see sample values, or "
                     "launch on the Windows machine without --simulate to read the real terminal."
                     if sample
-                    else "Connect to the terminal first. AXIOM reads the account that MetaTrader 5 "
-                    "already has selected; it never switches or logs in."
+                    else "Connect to the terminal first. Use MT5 connection setup for an "
+                    "explicit selected-terminal sign-in request; this page never asks for credentials."
                 ),
                 actions=action_form(
                     "connect",
@@ -82,8 +83,8 @@ def _account_section(ctx: Any) -> str:
                 + button_link("/setup", "Setup steps", small=True),
             ),
             tools=chip("Not connected", "muted"),
-            note="What the terminal already has selected. AXIOM reads it; it never switches "
-            "account, logs in, or changes the mode.",
+            note="What the terminal reports. Setup owns the narrow selected-terminal sign-in "
+            "flow; this page never accepts credentials, switches an account, or changes mode.",
             id="account",
         )
 
@@ -382,8 +383,8 @@ def render_account(ctx: Any) -> str:
     head = page_head(
         "Account & symbols",
         "The account and the pairs it may follow",
-        "Read from the terminal that is already signed in. This page never logs in, switches "
-        "account, reads a balance, or changes the execution mode.",
+        "Shows the terminal session Setup verified. This page never accepts a password, "
+        "signs in, or switches an account; it never reads a balance or changes execution mode.",
         badges=common.scope_badges(ctx)
         + (
             chip(f"{len(selected)} selected", "ok" if selected else "warn")

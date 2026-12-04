@@ -454,9 +454,9 @@ def prerequisite_help(report: EnvironmentReport) -> list[dict[str, str]]:
                 "code": "mt5_terminal_not_found",
                 "title": "Install (or locate) the MetaTrader 5 terminal",
                 "detail": (
-                    "Install the terminal from your broker, then open it once and "
-                    "sign in. If it lives somewhere unusual, put its full path in "
-                    "the terminal_path field of mt5_settings.local.json and restart."
+                    "Install the terminal from your broker, then open it. Select its "
+                    "running process in MT5 connection setup; AXIOM saves the validated "
+                    "terminal path in the non-secret profile for you."
                 ),
             }
         )
@@ -467,8 +467,8 @@ def prerequisite_help(report: EnvironmentReport) -> list[dict[str, str]]:
                 "title": "Remove the password from the local settings file",
                 "detail": (
                     "mt5_settings.local.json must never contain a password or token. "
-                    "Delete that key; AXIOM uses the terminal's own signed-in "
-                    "session and never asks you for the MT5 password."
+                    "Delete that key; only the exact Setup Connect form may use a password "
+                    "transiently, with optional OS-vault remembering."
                 ),
             }
         )
@@ -484,10 +484,10 @@ def prerequisite_help(report: EnvironmentReport) -> list[dict[str, str]]:
         help_items.append(
             {
                 "code": "settings_missing",
-                "title": "Create mt5_settings.local.json",
+                "title": "Save a connection profile in Setup",
                 "detail": (
-                    "Copy the template shown below into a file next to the "
-                    "launcher. It holds no secret, and it is already ignored by git."
+                    "Open MT5 connection setup, choose one running terminal, and save its "
+                    "non-secret profile. AXIOM writes the local file atomically for you."
                 ),
             }
         )
@@ -495,7 +495,7 @@ def prerequisite_help(report: EnvironmentReport) -> list[dict[str, str]]:
 
 
 def settings_template(report: EnvironmentReport) -> str:
-    """A ready-to-paste settings document using what was detected."""
+    """A legacy illustrative profile; Setup writes the real document atomically."""
 
     terminal = report.terminal_path or "C:/Program Files/MetaTrader 5/terminal64.exe"
     server = report.settings_server or "<your broker server, e.g. Broker-Demo>"
