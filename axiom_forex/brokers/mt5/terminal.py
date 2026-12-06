@@ -13,6 +13,8 @@ Setup sign-in request and requires exact post-login identity readback.
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -23,6 +25,140 @@ from app.data.models import ForexQuote
 from app.universe.specs import CurrencyPairSpec
 
 from ...config.mt5 import MT5Settings
+
+
+# -- bounded API diagnostics -------------------------------------------------
+#
+# ``last_error()`` belongs to an external compiled module.  Its description is
+# useful to a local operator, but it is not a safe browser/log value: versions of
+# the terminal have included executable paths and an implementation could include
+# arbitrary text.  Keep the only rendered form intentionally small and redact
+# the few shapes that could name a machine, account, or secret.  The numeric code
+# is surfaced independently, so a redacted description does not hide the useful
+# API evidence.
+
+_MT5_ERROR_TEXT_LIMIT = 180
+_MT5_ERROR_CODE_MIN = -2_147_483_648
+_MT5_ERROR_CODE_MAX = 2_147_483_647
+_MT5_URL_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s,;]+")
+_MT5_EMAIL_RE = re.compile(r"(?i)\b[^\s@,;]+@[^\s@,;]+\b")
+# Keep the path matcher deliberately greedy until a quote/newline.  Over-redacting
+# a trailing fragment is preferable to leaving even part of a Windows path (which
+# may contain spaces) in a browser or workstation console.
+_MT5_WINDOWS_PATH_RE = re.compile(r'''(?i)(?:[a-z]:[\\/]|\\\\)[^"'\r\n]*''')
+_MT5_POSIX_PATH_RE = re.compile(r'''(?<![a-z0-9_.-])/(?:[^"'\r\n]*)''')
+_MT5_SECRET_ASSIGNMENT_RE = re.compile(
+    r"(?i)\b(?:password|pass|passphrase|passcode|pwd|secret|token|credential|login|account)\b"
+    r"(?:\s*(?:=|:|is)\s*|\s+)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+_MT5_LONG_NUMBER_RE = re.compile(r"\d{5,}")
+_MT5_SPACE_RE = re.compile(r"\s+")
+
+#: Generic categories documented by the official package's public result
+#: constants.  They are intentionally API-level categories only: no code here
+#: infers a terminal identity, account, broker state, or Windows root cause.
+_MT5_ERROR_CATEGORIES: dict[int, tuple[str, str]] = {
+    -10003: ("internal_initialization_failure", "internal initialization failure"),
+    -10004: ("internal_connection_failure", "internal connection failure"),
+    -10005: ("internal_timeout", "internal timeout"),
+}
+
+
+def _bounded_mt5_error_code(value: Any) -> int:
+    """Return one ordinary signed API result code, or ``0`` when malformed."""
+
+    if isinstance(value, bool):
+        return 0
+    try:
+        code = int(value)
+    except Exception:
+        return 0
+    if _MT5_ERROR_CODE_MIN <= code <= _MT5_ERROR_CODE_MAX:
+        return code
+    return 0
+
+
+def sanitize_mt5_error_text(value: Any) -> str:
+    """Make external ``last_error`` text safe for a local UI or console.
+
+    This is deliberately a lossy presentation value.  It normalizes whitespace,
+    removes control/non-ASCII characters, redacts URL/email/path/secret-shaped
+    fragments and long numeric identifiers, and caps the result.  It must never
+    be used as a machine-readable protocol value.
+    """
+
+    if value is None:
+        return ""
+    try:
+        text = str(value)
+    except Exception:
+        return ""
+    text = unicodedata.normalize("NFKC", text)
+    text = "".join(
+        character if character.isascii() and character.isprintable() else " "
+        for character in text
+    )
+    text = _MT5_SECRET_ASSIGNMENT_RE.sub("[redacted]", text)
+    text = _MT5_URL_RE.sub("[address]", text)
+    text = _MT5_EMAIL_RE.sub("[address]", text)
+    text = _MT5_WINDOWS_PATH_RE.sub("[path]", text)
+    text = _MT5_POSIX_PATH_RE.sub("[path]", text)
+    text = _MT5_LONG_NUMBER_RE.sub("[number]", text)
+    # Keep the final presentation vocabulary deliberately narrow.  In
+    # particular, do not retain quotes, equals signs, slashes, or backslashes
+    # that could carry a raw path or secret-shaped assignment missed above.
+    text = "".join(
+        character
+        if character.isalnum() or character in " .,:;()[]_-"
+        else " "
+        for character in text
+    )
+    text = _MT5_SPACE_RE.sub(" ", text).strip(" .")
+    if len(text) <= _MT5_ERROR_TEXT_LIMIT:
+        return text
+    return text[: _MT5_ERROR_TEXT_LIMIT - 3].rstrip() + "..."
+
+
+@dataclass(frozen=True)
+class MT5FailureDiagnostic:
+    """Safe evidence from one rejected official-MT5 API operation."""
+
+    operation: str
+    code: int
+    category: str
+    category_label: str
+    message: str
+
+    def audit_view(self) -> dict[str, Any]:
+        return {
+            "operation": self.operation,
+            "code": self.code,
+            "category": self.category,
+            "category_label": self.category_label,
+            "message": self.message,
+        }
+
+
+def mt5_failure_diagnostic(operation: str, code: Any, text: Any) -> MT5FailureDiagnostic:
+    """Build safe, generic diagnostic evidence without guessing a root cause."""
+
+    safe_code = _bounded_mt5_error_code(code)
+    category, category_label = _MT5_ERROR_CATEGORIES.get(
+        safe_code,
+        ("unclassified", "no documented generic category"),
+    )
+    try:
+        operation_name = str(operation)
+    except Exception:
+        operation_name = "operation"
+    return MT5FailureDiagnostic(
+        operation=operation_name if operation_name in {"initialize", "login"} else "operation",
+        code=safe_code,
+        category=category,
+        category_label=category_label,
+        message=sanitize_mt5_error_text(text),
+    )
+
 
 # -- constants from the official integration --------------------------------
 # Declared locally so a fake module (tests) never has to reproduce them, and so
@@ -79,9 +215,18 @@ TIMEFRAMES: dict[str, tuple[int, int]] = {
 class MT5Error(Exception):
     """Base class: a typed refusal from the MT5 integration."""
 
-    def __init__(self, reason: str, detail: str = ""):
+    def __init__(
+        self,
+        reason: str,
+        detail: str = "",
+        *,
+        diagnostic: MT5FailureDiagnostic | None = None,
+    ):
         self.reason = reason
         self.detail = detail
+        #: Optional safe evidence from the official API.  It is present only
+        #: when this wrapper created it from bounded ``last_error()`` values.
+        self.diagnostic = diagnostic
         super().__init__(reason if not detail else f"{reason}: {detail}")
 
 
@@ -472,7 +617,13 @@ class MT5Terminal:
             ) from exc
         if not initialized:
             code, text = self._last_error()
-            raise MT5TerminalUnavailable("mt5_initialize_refused", f"{code}:{text}")
+            diagnostic = mt5_failure_diagnostic("initialize", code, text)
+            detail = f"{diagnostic.code}:{diagnostic.message}"
+            raise MT5TerminalUnavailable(
+                "mt5_initialize_refused",
+                detail,
+                diagnostic=diagnostic,
+            )
         self._connected = True
         #: What ``initialize`` was asked for.  The terminal's own answer is
         #: compared against it by the caller, so a session that silently attached
@@ -571,6 +722,13 @@ class MT5Terminal:
             raise MT5NotConnected("mt5_not_connected")
 
     def _last_error(self) -> tuple[int, str]:
+        """Read bounded, display-safe evidence from the official API.
+
+        ``last_error`` text is not trusted diagnostic data.  Returning it through
+        this one choke point protects every refusal/audit path that includes a
+        broker error while preserving the numeric result code separately.
+        """
+
         try:
             error = self.module.last_error()
         except Exception:
@@ -578,15 +736,12 @@ class MT5Terminal:
         code = _field(error, "code", 0) if not isinstance(error, tuple) else (
             error[0] if error else 0
         )
-        text = ""
+        text: Any = ""
         if isinstance(error, tuple) and len(error) > 1:
-            text = str(error[1])
+            text = error[1]
         else:
-            text = str(_field(error, "description", "") or "")
-        try:
-            return (int(code), text[:200])
-        except (TypeError, ValueError):
-            return (0, text[:200])
+            text = _field(error, "description", "")
+        return (_bounded_mt5_error_code(code), sanitize_mt5_error_text(text))
 
     # -- status ---------------------------------------------------------
 

@@ -99,6 +99,7 @@ from .terminal import (
     TIMEFRAMES,
     MT5DataRefused,
     MT5Error,
+    MT5FailureDiagnostic,
     MT5ModuleUnavailable,
     MT5NotConnected,
     MT5SymbolInfo,
@@ -108,6 +109,8 @@ from .terminal import (
     MT5Tick,
     aggregate_ticks_to_bars,
     import_mt5,
+    mt5_failure_diagnostic,
+    sanitize_mt5_error_text,
 )
 
 __all__ = [name for name in globals() if not name.startswith("_")]

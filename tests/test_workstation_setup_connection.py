@@ -211,6 +211,48 @@ def test_setup_connect_refuses_mismatch_without_publishing_or_retaining_secret(t
     assert _SECRET not in settings_path.read_text(encoding="utf-8")
 
 
+def test_setup_connect_surfaces_only_a_sanitized_initialize_diagnostic(tmp_path: Path):
+    fake = FakeMT5(terminal_path=_PATH, terminal_pid=_PID)
+    fake.initialize_result = False
+    fake.last_error_value = (
+        -10003,
+        r"IPC initialize failed at C:\Private Terminal\terminal64.exe password=Never-Render-This account=55500123",
+    )
+    app, fake, _settings_path = _app(tmp_path, fake)
+    _select(app)
+
+    status, redirect, message = app.act("connect", _form(app))
+
+    assert int(status) == 303
+    assert redirect == "/setup"
+    assert "not verified" in message.lower()
+    assert "sanitized" in message.lower()
+    assert app.setup_result == {
+        "state": "refused",
+        "reason": "mt5_initialize_refused",
+        "diagnostic": {
+            "operation": "initialize",
+            "code": -10003,
+            "category": "internal_initialization_failure",
+            "category_label": "internal initialization failure",
+            "message": "IPC initialize failed at [path]",
+        },
+    }
+    assert app.wizard.session.connected is False
+    assert app.mode_view()["paper"] is True
+    assert app.mode_view()["live_effective"] is False
+    assert fake.login_calls == []
+    assert fake.send_requests == []
+
+    _status, html = app.page("/setup")
+    assert "API code -10003" in html
+    assert "internal initialization failure" in html
+    assert "IPC initialize failed at [path]" in html
+    for secret in ("Private Terminal", "Never-Render-This", "55500123"):
+        assert secret not in json.dumps(app.setup_result)
+        assert secret not in html
+
+
 def test_profile_save_drops_prior_live_authority_and_invokes_runtime_rebuilder(tmp_path: Path):
     class PriorLive:
         def __init__(self):

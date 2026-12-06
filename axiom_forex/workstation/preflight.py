@@ -195,8 +195,8 @@ CONNECT_FAILURE_HELP: dict[str, tuple[str, str]] = {
         "Open the intended terminal yourself, choose it on Setup, then use the explicit local Connect request. AXIOM never starts a terminal or guesses a process target.",
     ),
     "mt5_initialize_refused": (
-        "MetaTrader 5 refused to attach to the selected terminal path.",
-        "Open MetaTrader 5 yourself and leave the intended terminal running; then select it on Setup and make a new explicit Connect request.",
+        "MetaTrader 5 refused API initialization for the selected, already-running terminal.",
+        "Read the sanitized API code and message on Setup, resolve the terminal's own startup/update state, then make a new explicit Connect request. The generic API category never overrides selected-process or account checks.",
     ),
     "mt5_initialize_failed": (
         "The MetaTrader 5 package could not attach to the selected terminal.",

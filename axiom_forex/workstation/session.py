@@ -36,6 +36,7 @@ from ..brokers.mt5.identity import account_fingerprint
 from ..brokers.mt5.terminal import (
     MT5DataRefused,
     MT5Error,
+    MT5FailureDiagnostic,
     MT5ModuleUnavailable,
     MT5Terminal,
     MT5TerminalUnavailable,
@@ -75,14 +76,28 @@ def _utc_now() -> datetime:
 class ConnectionRefused(Exception):
     """Connect was attempted and refused, with an operator-readable reason."""
 
-    def __init__(self, reason: str, detail: str = "", hint: str = ""):
+    def __init__(
+        self,
+        reason: str,
+        detail: str = "",
+        hint: str = "",
+        *,
+        diagnostic: MT5FailureDiagnostic | None = None,
+    ):
         self.reason = reason
         self.detail = detail
         self.hint = hint
+        #: Only a bounded :class:`MT5FailureDiagnostic` may cross from the
+        #: official package into an operator-visible session view.  Raw external
+        #: exception text remains outside this object.
+        self.diagnostic = diagnostic
         super().__init__(reason if not detail else f"{reason}: {detail}")
 
     def audit_view(self) -> dict[str, Any]:
-        return {"reason": self.reason, "detail": self.detail, "hint": self.hint}
+        result = {"reason": self.reason, "detail": self.detail, "hint": self.hint}
+        if self.diagnostic is not None:
+            result["diagnostic"] = self.diagnostic.audit_view()
+        return result
 
 
 #: Reasons a Connect attempt can fail where the fix is in the terminal, not in
@@ -118,6 +133,13 @@ CONNECT_HINTS: dict[str, str] = {
     "mt5_login_identity_mismatch": (
         "MetaTrader 5 did not read back the configured server and account after the "
         "login attempt. AXIOM refused the connection; no trading authority changed."
+    ),
+    "mt5_initialize_refused": (
+        "MetaTrader 5 refused API initialization before AXIOM submitted the Setup "
+        "password. Setup records only the API code and a sanitized diagnostic. The "
+        "documented code category is generic, not proof of a terminal title, path, "
+        "account, or broker cause; finish the terminal's own startup/update state and "
+        "make a new explicit request."
     ),
     "mt5_terminal_selection_required": (
         "Choose one unique, already-running MetaTrader 5 terminal in Setup before "
@@ -296,10 +318,14 @@ class MT5ObservationSource:
                 exc.reason,
                 exc.detail,
                 CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT),
+                diagnostic=exc.diagnostic,
             ) from exc
         except MT5Error as exc:
             raise ConnectionRefused(
-                exc.reason, exc.detail, CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT)
+                exc.reason,
+                exc.detail,
+                CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT),
+                diagnostic=exc.diagnostic,
             ) from exc
         if selection is not None:
             # The terminal names the folder it runs from.  When that is not the
@@ -435,6 +461,7 @@ class MT5ObservationSource:
                 exc.reason,
                 exc.detail,
                 CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT),
+                diagnostic=exc.diagnostic,
             ) from exc
         except MT5Error as exc:
             terminal.disconnect()
@@ -442,6 +469,7 @@ class MT5ObservationSource:
                 exc.reason,
                 exc.detail,
                 CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT),
+                diagnostic=exc.diagnostic,
             ) from exc
         except Exception as exc:
             terminal.disconnect()
@@ -530,6 +558,7 @@ class MT5ObservationSource:
                 exc.reason,
                 exc.detail,
                 CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT),
+                diagnostic=exc.diagnostic,
             ) from exc
         except MT5Error as exc:
             terminal.disconnect()
@@ -537,6 +566,7 @@ class MT5ObservationSource:
                 exc.reason,
                 exc.detail,
                 CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT),
+                diagnostic=exc.diagnostic,
             ) from exc
         # The source is connected only as a read-only, unverified bootstrap.
         # It is never surfaced as a normal ObservationSession connection until
@@ -574,7 +604,10 @@ class MT5ObservationSource:
             status = terminal.status()
         except MT5Error as exc:
             raise ConnectionRefused(
-                exc.reason, exc.detail, CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT)
+                exc.reason,
+                exc.detail,
+                CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT),
+                diagnostic=exc.diagnostic,
             ) from exc
         problem = attach_path_problem(selection, status)
         if problem is not None:

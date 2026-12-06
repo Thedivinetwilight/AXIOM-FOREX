@@ -56,7 +56,11 @@ from axiom_forex.brokers.mt5 import (
     send_protection_modification,
     to_broker_volume,
 )
-from axiom_forex.brokers.mt5.terminal import MT5Terminal
+from axiom_forex.brokers.mt5.terminal import (
+    MT5Terminal,
+    mt5_failure_diagnostic,
+    sanitize_mt5_error_text,
+)
 from axiom_forex.config.vault import SecureStorageUnavailable
 from axiom_forex.database.repository import ForexRepository
 from tests.fake_mt5 import (
@@ -296,13 +300,48 @@ def test_connect_requires_matching_account(harness):
         other.repository.close()
 
 
+def test_mt5_error_text_sanitizer_bounds_and_redacts_external_values():
+    text = sanitize_mt5_error_text(
+        "IPC failed password=Never-Render-This login 55500123 account: 55500123 "
+        "https://example.invalid/private ops@example.invalid"
+    )
+    assert text == "IPC failed [redacted] [redacted] [redacted] [address] [address]"
+    assert "Never-Render-This" not in text
+    assert "55500123" not in text
+    assert "example.invalid" not in text
+    assert sanitize_mt5_error_text(r"IPC failed path C:\\Private Terminal\\terminal64.exe") == (
+        "IPC failed path [path]"
+    )
+    assert len(sanitize_mt5_error_text("A" * 240)) == 180
+    unknown = mt5_failure_diagnostic("initialize", -44444, "unmapped error")
+    assert unknown.category == "unclassified"
+    assert unknown.category_label == "no documented generic category"
+
+
 def test_connect_refusal_is_reported(harness):
     fake = FakeMT5()
     fake.initialize_result = False
+    fake.last_error_value = (
+        -10005,
+        r"IPC timeout at C:\Private Terminal\terminal64.exe password=Never-Render-This login=55500123",
+    )
     terminal = MT5Terminal(harness.settings, module=fake)
     with pytest.raises(Exception) as excinfo:
         terminal.connect()
-    assert getattr(excinfo.value, "reason", "") == "mt5_initialize_refused"
+    error = excinfo.value
+    assert getattr(error, "reason", "") == "mt5_initialize_refused"
+    diagnostic = error.diagnostic.audit_view()
+    assert diagnostic == {
+        "operation": "initialize",
+        "code": -10005,
+        "category": "internal_timeout",
+        "category_label": "internal timeout",
+        "message": "IPC timeout at [path]",
+    }
+    assert "Private Terminal" not in error.detail
+    assert "Never-Render-This" not in error.detail
+    assert "55500123" not in error.detail
+    assert fake.login_calls == []
     assert fake.send_requests == []
 
 

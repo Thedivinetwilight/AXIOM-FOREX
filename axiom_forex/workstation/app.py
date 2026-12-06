@@ -65,6 +65,7 @@ from urllib.parse import parse_qs, urlparse
 
 from app.audit.log import sanitize_audit_value
 
+from ..brokers.mt5.terminal import mt5_failure_diagnostic
 from ..brokers.mt5.terminals import (
     MT5TerminalChoiceRefused,
     discovery_report,
@@ -366,6 +367,25 @@ SETUP_CONNECT_FIELDS: frozenset[str] = frozenset(
 )
 
 MAX_BODY_BYTES = 64 * 1024
+
+
+def _setup_initialize_diagnostic(error: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the one safe API diagnostic that Setup may render or log.
+
+    The terminal wrapper creates a bounded diagnostic from ``last_error()``.
+    Rebuild it here rather than trusting an arbitrary session mapping, so neither
+    a raw path nor credential-shaped text can escape through an unexpected source.
+    """
+
+    if str(error.get("reason") or "") != "mt5_initialize_refused":
+        return {}
+    raw = error.get("diagnostic")
+    if not isinstance(raw, Mapping) or str(raw.get("operation") or "") != "initialize":
+        return {}
+    return mt5_failure_diagnostic(
+        "initialize", raw.get("code"), raw.get("message")
+    ).audit_view()
+
 
 #: Operator-readable reasons a confirmation can be refused.
 CONFIRM_REFUSALS = {
@@ -2413,12 +2433,30 @@ class WorkstationApp:
         if not view.get("connected"):
             error = dict(view.get("error") or {})
             reason = str(error.get("reason") or "mt5_login_unverified")
+            diagnostic = _setup_initialize_diagnostic(error)
             self.setup_result = {"state": "refused", "reason": reason}
-            self._log(f"setup sign-in refused: {reason}")
+            if diagnostic:
+                self.setup_result["diagnostic"] = diagnostic
+                self._log(
+                    "setup sign-in refused: "
+                    f"{reason} (MT5 initialize code={diagnostic['code']}; "
+                    f"category={diagnostic['category']}; "
+                    f"message={diagnostic['message'] or 'not supplied'})"
+                )
+            else:
+                self._log(f"setup sign-in refused: {reason}")
+            diagnostic_note = (
+                " The sanitized MetaTrader 5 initialization diagnostic is shown on Setup."
+                if diagnostic
+                else ""
+            )
             return (
                 HTTPStatus.SEE_OTHER,
                 "/setup",
-                "Connection was not verified (" + reason + "). AXIOM remains disconnected, unarmed, and in PAPER mode.",
+                "Connection was not verified ("
+                + reason
+                + "). AXIOM remains disconnected, unarmed, and in PAPER mode."
+                + diagnostic_note,
             )
         execution_link_note = ""
         if self.live is not None:

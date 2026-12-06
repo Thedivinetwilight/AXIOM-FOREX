@@ -12,6 +12,7 @@ from __future__ import annotations
 from html import escape
 from typing import Any, Mapping, Sequence
 
+from ....brokers.mt5.terminal import mt5_failure_diagnostic
 from ..components import (
     action_form,
     button_link,
@@ -35,6 +36,35 @@ _STATE_TONE = {
     "saved": "paper",
     "refused": "warn",
 }
+
+
+def _initialize_diagnostic_detail(result: Mapping[str, Any]) -> str:
+    """Format only the bounded MT5 attach evidence accepted by Setup.
+
+    Rebuilding the diagnostic here is defense in depth for render callers: this
+    page never treats arbitrary error text as safe, even when a test or another
+    in-process caller constructs its view directly.
+    """
+
+    if str(result.get("reason") or "") != "mt5_initialize_refused":
+        return ""
+    raw = result.get("diagnostic")
+    if not isinstance(raw, Mapping) or str(raw.get("operation") or "") != "initialize":
+        return ""
+    diagnostic = mt5_failure_diagnostic(
+        "initialize", raw.get("code"), raw.get("message")
+    ).audit_view()
+    message = str(diagnostic.get("message") or "no diagnostic text was supplied")
+    return (
+        " MetaTrader 5 attach diagnostic: API code "
+        + escape(str(diagnostic["code"]))
+        + " ("
+        + escape(str(diagnostic["category_label"]))
+        + "). Sanitized message: "
+        + escape(message)
+        + ". This documented API category is generic; it does not identify a "
+        "terminal title, executable path, account, or broker cause."
+    )
 
 
 def _machine_checks(view: Mapping[str, Any]) -> str:
@@ -82,6 +112,7 @@ def _state_notice(setup: Mapping[str, Any]) -> str:
     }.get(state, "")
     if reason:
         detail += f" Reason: {escape(reason)}."
+    detail += _initialize_diagnostic_detail(result)
     return notice(title, detail, tone=_STATE_TONE.get(state, "info"), role="status")
 
 

@@ -115,6 +115,17 @@ It is not:
    or a plaintext file. A successful connection needs fresh selected-process
    evidence and exact terminal readback of the configured server and account.
 
+   If the official API rejects `initialize()`, Setup and the local workstation
+   console show only a bounded diagnostic: the numeric `last_error()` code, one
+   documented generic API category when the code has one (`-10003` internal
+   initialization failure, `-10004` internal connection failure, or `-10005`
+   internal timeout), and a shortened sanitized message. Paths, URLs, long
+   numeric identifiers (including account numbers), and credential-shaped values
+   are redacted. These categories do **not** identify a terminal by window title,
+   prove a broker/account cause, or relax the selected-process and exact identity
+   checks; finish the terminal's own startup/update state and make a fresh
+   explicit request after reading the diagnostic.
+
    **Remember password securely** is optional. It writes only to the operating
    system credential vault, keyed by `server` **and** `login`
    (`terminal_login:<server>:<login>`), so a password saved for one account can
