@@ -173,7 +173,7 @@ def _terminal_section(ctx: Any) -> str:
                 fmt.text(error.get("hint") or error.get("detail") or ""),
                 tone="danger",
             )
-            + f"<div class='actions'>{button_link('/setup', 'Open connection setup', tone='primary')}"
+            + f"<div class='actions'>{button_link('/setup', 'Open MT5 attachment', tone='primary')}"
             + "</div>",
             id="terminal",
         )
@@ -182,9 +182,9 @@ def _terminal_section(ctx: Any) -> str:
             "Terminal session",
             empty_state(
                 "No terminal connected",
-                "AXIOM has not opened a terminal session. Select a running terminal and use "
-                "the explicit identity-readback flow in MT5 connection setup.",
-                actions=button_link("/setup", "Open connection setup", tone="primary"),
+                "AXIOM has not opened a terminal session. Select a running terminal, attach "
+                "to its existing session, and confirm its masked identity in Setup.",
+                actions=button_link("/setup", "Open MT5 attachment", tone="primary"),
             ),
             note="Nothing on this page starts a session by itself.",
             id="terminal",

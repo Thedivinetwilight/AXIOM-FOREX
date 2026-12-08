@@ -17,8 +17,9 @@ a new process until it is confirmed again.
 
 What this launcher does not do: install packages, edit the registry, open a
 firewall port, open a terminal session, or place an order. The local Setup page
-can explicitly save a non-secret profile and perform one selected-terminal
-sign-in request; it never arms a session as part of that connection.
+can attach to one selected already-running terminal, show its masked existing
+identity, and save a non-secret profile only after explicit confirmation; it
+never signs in, switches accounts, or arms a session as part of that attachment.
 """
 
 from __future__ import annotations
@@ -1217,7 +1218,7 @@ def main(argv: list[str] | None = None) -> int:
             f"{args.paper_runner_source}, candidate={args.paper_runner_candidate}"
         )
         print("             it never sends an order and never arms live execution")
-    print("  It never reconnects. Setup accepts an MT5 password only for one explicit local sign-in request.")
+    print("  It never reconnects. Setup attaches only to the account already open in a selected MT5 terminal.")
     print("  Connecting happens only when you press Connect in the browser;")
     print("  switching execution mode never places an order.")
     print("")

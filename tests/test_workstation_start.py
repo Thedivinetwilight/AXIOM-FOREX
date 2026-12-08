@@ -141,7 +141,7 @@ def test_a_cold_start_shows_the_five_steps_and_one_next_action(tmp_path):
     assert "LIVE is never started here" in text
     # The live-terminal flow deliberately opens the narrow Setup sign-in boundary;
     # it is not a generic credential-bearing Connect form on the start page.
-    assert "href='/setup'>Open connection setup</a>" in html
+    assert "href='/setup'>Open MT5 attachment</a>" in html
     assert "action='/actions/connect'" not in html
     assert "catalog-paper-start" not in html
 

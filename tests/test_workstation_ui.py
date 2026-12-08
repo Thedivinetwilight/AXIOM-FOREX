@@ -1048,7 +1048,7 @@ def test_error_state_names_the_reason_and_routes_retry_to_connection_setup():
     html = overview_page.render_overview(errored)
     assert "terminal_unavailable" in html
     assert "Open MetaTrader 5 first." in html
-    assert "Open connection setup" in html
+    assert "Open MT5 attachment" in html
     assert "href='/setup'" in html
 
 

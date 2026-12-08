@@ -31,23 +31,19 @@ The surface is deliberately tiny:
     switch away; those checks refuse orders, with their reasons, further down.
 
 Anything else is a 405/404. There is no JSON API, no generic order endpoint,
-and no background timer. The one `switch-configured-account` form lives beside
-the selected-terminal control in Setup: it takes only a fixed confirmation
-phrase, never account fields or a password, and can use only the account already
-declared in local settings. It refuses active workers, broker exposure, recovery
-uncertainty, and selected-process ambiguity; its outcome is accepted only after
-selected-terminal account readback. The LIVE arming actions exist only on the
-/live route and are guarded by the live workflow and the exact typed-intent
-bridge; they are not reachable from any paper page. A request renders the
-current state and then the process waits. Nothing polls or reconnects.
+and no background timer. The legacy `switch-configured-account` POST name is an
+explicit refusal only: Setup instructs the operator to change accounts inside
+MetaTrader 5 and never invokes a browser-triggered account switch. The LIVE
+arming actions exist only on the /live route and are guarded by the live workflow
+and the exact typed-intent bridge; they are not reachable from any paper page. A
+request renders the current state and then the process waits. Nothing polls or
+reconnects.
 
-The explicit Setup sign-in form is the one exception to the normal
-no-credential surface: it accepts a masked MT5 password only with one local
-Connect request, uses it synchronously against the selected running terminal,
-and releases it before rendering a response. It is never logged, returned,
-written to settings/recovery/journals, or accepted by any other action. A
-separate opt-in may write it to the operating-system credential vault; an
-unavailable vault refuses that opt-in with no plaintext fallback.
+Setup is not a credential boundary. Its Attach request has no server, account,
+or password value: it opens only the selected already-running terminal, reads its
+existing identity, displays a mask, and requires a separate confirmation before
+writing a first non-secret profile. It never calls MT5 login, reads/writes vault
+material, changes an account, arms execution, or places an order.
 """
 
 from __future__ import annotations
@@ -74,11 +70,9 @@ from ..brokers.mt5.terminals import (
 from ..config.mt5 import (
     MT5ExecutionMode,
     MT5Settings,
-    make_password_store,
     mask_account_login,
     write_settings_file,
 )
-from ..config.vault import SecureStorageUnavailable, default_vault
 from .context import PaperSnapshot, PageContext, build_context, read_paper_snapshot
 from .mode import (
     REASON_SESSION_ENDED,
@@ -87,13 +81,11 @@ from .mode import (
     default_mode_view,
 )
 from axiom_forex.paper_runner.accounting import write_capital
-from axiom_forex.paper_runner.live_workflow import ACCOUNT_SWITCH_CONFIRMATION_PHRASE
-
 from .paper_account import paper_root, read_paper_account
 from .preflight import LivePreflight, StrategyBinding, facts_from
 from .probes import TerminalCandidate as EnvironmentTerminalCandidate
 from .setup import SetupWizard
-from .session import ConnectionRefused, MT5ObservationSource
+from .session import ConnectionRefused, ExistingSessionIdentity, MT5ObservationSource
 from .symbols import build_catalogue
 from .ui import render_message, render_page
 
@@ -130,8 +122,8 @@ GET_ROUTES: dict[str, tuple[str, str]] = {
 #:
 #: Grouped by what they touch:
 #:   * ``connect`` / ``disconnect`` -- the session, on an explicit click only;
-#:     Setup's Connect form is the one narrow local sign-in boundary, while the
-#:     ordinary button remains an attach/preview action;
+#:     Setup's Connect form is a two-phase existing-session attach/confirmation
+#:     boundary, while the ordinary button remains an attach/preview action;
 #:   * ``confirm`` / ``unconfirm`` -- the local record that a real account and
 #:     symbol set were reviewed;
 #:   * ``symbols``                -- which symbols to observe;
@@ -152,14 +144,11 @@ GET_ROUTES: dict[str, tuple[str, str]] = {
 #:     stopping ends it and disarms.  None of them connects, signs in, changes
 #:     the mode, or picks a strategy, symbol, size, or limit.
 #:
-#: A generic account-switch surface remains absent by construction. The one
-#: exception is ``switch-configured-account`` below: it has no account or
-#: credential fields, targets only the configured account through the selected
-#: terminal, and is pinned by dedicated fake-MT5 safety coverage. Separately,
-#: Setup's exact-field Connect form is the only accepted transient password
-#: boundary. Note what the mode actions do *not* do: they never connect, never
-#: arm, never submit, and never touch the account. Switching modes cannot place
-#: an order.
+#: A generic account-switch surface remains absent by construction. The legacy
+#: ``switch-configured-account`` name remains only to return an explicit
+#: attach-only refusal; no Setup POST can invoke MT5 login or change an account.
+#: Note what the mode actions do *not* do: they never connect, never arm, never
+#: submit, and never touch the account. Switching modes cannot place an order.
 POST_ACTIONS: frozenset[str] = frozenset(
     {
         "connect",
@@ -169,9 +158,8 @@ POST_ACTIONS: frozenset[str] = frozenset(
         # a session, and the choice is refused while one is open.
         "select-terminal",
         "clear-terminal",
-        # The only explicit account-switch route. It accepts no account fields
-        # or credentials; its target is the configured account and it is bound
-        # to the selected existing terminal.
+        # Retained only so stale local forms receive an explicit attach-only
+        # refusal. It never calls MT5 login or changes an account.
         "switch-configured-account",
         "confirm",
         "unconfirm",
@@ -331,9 +319,10 @@ def _feedback_tone(status: int, message: str) -> str:
     return "warn" if any(marker in lowered for marker in _FEEDBACK_REFUSAL_MARKERS) else "ok"
 
 
-#: Credential-shaped fields rejected by every generic action.  The Setup Connect
-#: form uses its own deliberately namespaced field set below and is validated
-#: before any value is inspected; no other route may receive that material.
+#: Credential- and browser-profile-shaped fields rejected by every action.
+#: Setup no longer has an exception: it attaches only to the account MT5 already
+#: has open, so a browser cannot smuggle in a server, identity, password, vault,
+#: or profile declaration and have it ignored by an ordinary Connect request.
 CREDENTIAL_FIELDS: frozenset[str] = frozenset(
     {
         "password",
@@ -341,30 +330,47 @@ CREDENTIAL_FIELDS: frozenset[str] = frozenset(
         "pwd",
         "pass",
         "login",
+        "account",
+        "account_id",
         "account_login",
+        "account_number",
+        "server",
         "investor_password",
         "token",
         "access_token",
         "market_access_token",
         "api_key",
         "secret",
-    }
-)
-
-#: Exact fields the local Setup profile form may carry.  Keeping this small and
-#: action-specific prevents a browser from turning the form into a generic MT5
-#: login/account mutation endpoint.
-SETUP_CONNECT_FIELDS: frozenset[str] = frozenset(
-    {
-        "nonce",
-        "setup_intent",
-        "mt5_server",
-        "mt5_account_number",
-        "mt5_profile_mode",
+        "vault",
+        "vault_entry",
+        "credential_vault",
+        "profile",
+        # Former Setup fields are explicitly credential/account/profile-shaped
+        # too. They must never fall through to ordinary Connect and be ignored.
         "mt5_password",
+        "mt5_account_number",
+        "mt5_server",
+        "mt5_profile_mode",
         "remember_password",
     }
 )
+
+#: Exact non-secret fields the two-phase Setup attach flow may carry. A browser
+#: cannot declare an account/server, request a login, or choose a profile mode:
+#: Attach reads the selected terminal, and Confirm persists only that readback.
+SETUP_ATTACH_FIELDS: frozenset[str] = frozenset(
+    {"nonce", "setup_intent", "attach_confirmation"}
+)
+
+#: Recognized only so old credential/profile form posts are rejected by the
+#: attach validator instead of being treated as an ordinary Connect request.
+_RETIRED_SETUP_CONNECT_FIELDS: frozenset[str] = frozenset(
+    {"mt5_server", "mt5_account_number", "mt5_profile_mode", "mt5_password", "remember_password"}
+)
+
+#: Kept as the common recognizer for POST routing. Only
+#: :data:`SETUP_ATTACH_FIELDS` passes the attach action's exact validation.
+SETUP_CONNECT_FIELDS: frozenset[str] = SETUP_ATTACH_FIELDS | _RETIRED_SETUP_CONNECT_FIELDS
 
 MAX_BODY_BYTES = 64 * 1024
 
@@ -440,6 +446,30 @@ def _has_open_items(value: Any) -> bool:
         return bool(value)
 
 
+@dataclass(frozen=True)
+class _PendingSetupAttach:
+    """One local attach read awaiting an operator's explicit confirmation.
+
+    The raw login is deliberately private and excluded from ``repr``. It exists
+    only for exact equality checks during the immediately following confirmation;
+    every UI model uses :meth:`view`, which carries a fixed mask instead.
+    """
+
+    server: str
+    account_login: int = field(repr=False)
+    terminal_key: str
+    terminal_path: str = field(repr=False)
+    terminal_label: str
+
+    def view(self) -> dict[str, Any]:
+        return {
+            "server": str(self.server or "not available"),
+            "account": mask_account_login(self.account_login),
+            "terminal": str(self.terminal_label or "selected terminal"),
+            "selected": True,
+        }
+
+
 @dataclass
 class WorkstationApp:
     """Wires a wizard and a paper platform to the pages and actions."""
@@ -473,11 +503,10 @@ class WorkstationApp:
     #: it was started with; bare tests may leave it unset and get an explicit
     #: refusal instead of writing beside an arbitrary working directory.
     settings_path: Any = None
-    #: Test injection points for the local Setup flow.  Production leaves these
-    #: empty and uses the official MT5 module, the Windows process probe, and the
-    #: platform credential vault only after an operator explicitly asks.
+    #: Test injection points for the local Setup flow. Production leaves these
+    #: empty and uses the official MT5 module plus the Windows process probe for
+    #: attach-only identity readback; Setup has no credential-vault path.
     setup_source_factory: Callable[[MT5Settings], Any] | None = None
-    setup_vault: Any = None
     mt5_module: Any = None
     terminal_process_lister: Any = None
     terminal_title_lookup: Any = None
@@ -485,11 +514,22 @@ class WorkstationApp:
     #: LIVE wiring. It runs only after Setup has replaced the observation source
     #: and retired all old authority; the browser layer never constructs an adapter.
     setup_runtime_rebuilder: Callable[[MT5Settings], None] | None = None
-    #: Process-lifetime-only selected terminal before a profile exists.  It is a
-    #: key containing the current pid/path evidence, never written to settings.
+    #: Process-lifetime-only selected terminal before a profile exists. It is a
+    #: private key containing the current pid/path evidence, never written to
+    #: settings or rendered in a browser view.
     setup_terminal_key: str = ""
-    #: Safe UI state only: no credential value, full login, or vault entry.
-    setup_vault_saved: bool = False
+    #: Browser-facing selection tokens map to private pid/path keys only in this
+    #: workstation process. A form therefore never carries a raw local path.
+    _setup_terminal_tokens: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    _setup_terminal_token_by_key: dict[str, str] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    #: A successful path-bound attach read that has not yet been confirmed. The
+    #: raw login stays private to this process and is never put in setup_result,
+    #: a view, an audit record, a URL, or a settings document before confirmation.
+    setup_pending_attach: _PendingSetupAttach | None = field(default=None, repr=False)
+    #: The latest safe (masked) identity readback, including a mismatch refusal.
+    setup_observed_identity: dict[str, Any] = field(default_factory=dict)
     setup_result: dict[str, Any] = field(default_factory=dict)
     #: Where execution_mode.local.json lives.  ``None`` keeps the choice in
     #: memory only; the launcher always passes its settings directory.
@@ -958,6 +998,67 @@ class WorkstationApp:
         now = self.clock() if callable(self.clock) else None
         return read_paper_account(self, now=now)
 
+    def _terminal_choice_token(self, raw_key: Any) -> str:
+        """Return an opaque browser token for one private pid/path selection key."""
+
+        key = str(raw_key or "")
+        if not key:
+            return ""
+        selection_token = self._setup_terminal_token_by_key.get(key)
+        if selection_token:
+            return selection_token
+        selection_token = "terminal-" + secrets.token_urlsafe(12)
+        while selection_token in self._setup_terminal_tokens:
+            selection_token = "terminal-" + secrets.token_urlsafe(12)
+        self._setup_terminal_tokens[selection_token] = key
+        self._setup_terminal_token_by_key[key] = selection_token
+        return selection_token
+
+    def _raw_terminal_choice_key(self, token: Any) -> str:
+        """Resolve a browser token without accepting a raw path-shaped fallback."""
+
+        return str(self._setup_terminal_tokens.get(str(token or ""), "") or "")
+
+    @staticmethod
+    def _private_terminal_candidate(candidate: Any) -> dict[str, Any]:
+        """Build in-process selection evidence; never return it to a browser."""
+
+        if isinstance(candidate, Mapping):
+            return dict(candidate)
+        return {
+            "key": str(getattr(candidate, "key", "") or ""),
+            "label": str(getattr(candidate, "label", "") or ""),
+            "folder": str(getattr(candidate, "folder", "") or ""),
+            "pid": int(getattr(candidate, "pid", 0) or 0),
+            "state": str(getattr(candidate, "state", "") or ""),
+            "ambiguous": bool(getattr(candidate, "ambiguous", False)),
+            "path_known": bool(getattr(candidate, "path_known", False)),
+            "selectable": bool(getattr(candidate, "selectable", False)),
+            "processes": tuple(getattr(candidate, "processes", ()) or ()),
+            "path_key": str(getattr(candidate, "path_key", "") or ""),
+            "executable_path": str(getattr(candidate, "executable_path", "") or ""),
+        }
+
+    def _safe_terminal_candidate(self, candidate: Mapping[str, Any]) -> dict[str, Any]:
+        """Render only label/PID/state evidence, never a local executable path."""
+
+        item = dict(candidate or {})
+        raw_key = str(item.get("key") or "")
+        processes = tuple(item.get("processes") or ())
+        return {
+            "key": self._terminal_choice_token(raw_key),
+            "label": str(item.get("label") or item.get("folder") or "MetaTrader 5"),
+            "folder": str(item.get("folder") or ""),
+            "pid": int(item.get("pid") or 0),
+            "state": str(item.get("state") or "unknown"),
+            "ambiguous": bool(item.get("ambiguous")),
+            "path_known": bool(item.get("path_known", False)),
+            "selectable": bool(item.get("selectable")),
+            # The view needs only a running-count signal; individual process
+            # paths and their normalized keys stay inside discovery/session code.
+            "process_count": len(processes),
+        }
+
     def terminal_choice_view(self) -> dict[str, Any]:
         """Installed/running terminal evidence for Setup, without connecting.
 
@@ -987,6 +1088,14 @@ class WorkstationApp:
                     }
             else:
                 payload = {"candidates": [], "errors": []}
+            # ``terminals()`` intentionally returns safe presentation records.
+            # Keep the live source's private candidate objects only long enough
+            # to mint browser tokens and resolve a later selection POST.
+            private_candidates = tuple(getattr(source, "_candidates", ()) or ())
+            if private_candidates:
+                payload["candidates"] = [
+                    self._private_terminal_candidate(item) for item in private_candidates
+                ]
             payload["selected_key"] = str(
                 payload.get("selected_key")
                 or getattr(source, "selected_terminal_key", lambda: "")()
@@ -1002,10 +1111,11 @@ class WorkstationApp:
                     title_lookup=self.terminal_title_lookup,
                 )
                 payload = {
-                    "candidates": [item.audit_view() for item in report["candidates"]],
+                    "candidates": [
+                        self._private_terminal_candidate(item)
+                        for item in report["candidates"]
+                    ],
                     "errors": [item.audit_view() for item in report["errors"]],
-                    "ambiguous_paths": list(report["ambiguous_paths"]),
-                    "configured_path": report["configured_path"],
                     "selected_key": self.setup_terminal_key,
                 }
             except Exception as exc:
@@ -1016,18 +1126,27 @@ class WorkstationApp:
                     ],
                     "selected_key": self.setup_terminal_key,
                 }
-        candidates = tuple(payload.get("candidates") or ())
+        # Discovery/session code keeps private pid/path keys so it can bind and
+        # revalidate a process. The browser gets only random selection tokens and
+        # safe label/PID/state facts; raw executable paths and normalized keys are
+        # never serialized into a page, form, result, or diagnostic.
+        raw_candidates = tuple(payload.get("candidates") or ())
+        raw_selected_key = str(payload.get("selected_key") or "")
+        candidates = tuple(
+            self._safe_terminal_candidate(dict(candidate or {}))
+            for candidate in raw_candidates
+        )
         installed: list[dict[str, Any]] = []
         seen_paths: set[str] = set()
-        for candidate in candidates:
-            item = dict(candidate or {})
-            key = str(item.get("path_key") or item.get("executable_path") or "")
-            if key and key not in seen_paths:
-                seen_paths.add(key)
+        for raw_candidate, candidate in zip(raw_candidates, candidates):
+            item = dict(raw_candidate or {})
+            private_key = str(item.get("path_key") or item.get("executable_path") or "")
+            if private_key and private_key not in seen_paths:
+                seen_paths.add(private_key)
                 installed.append(
                     {
-                        "label": str(item.get("folder") or item.get("label") or "MetaTrader 5"),
-                        "state": "running" if item.get("processes") else "not running",
+                        "label": str(candidate.get("folder") or candidate.get("label") or "MetaTrader 5"),
+                        "state": "running" if int(candidate.get("process_count") or 0) else "not running",
                         "source": "running-terminal-discovery",
                     }
                 )
@@ -1051,44 +1170,28 @@ class WorkstationApp:
         payload["candidates"] = candidates
         payload["installed"] = tuple(installed)
         payload["running"] = tuple(
-            item for item in candidates if tuple(dict(item).get("processes") or ())
+            item for item in candidates if int(dict(item).get("process_count") or 0) > 0
         )
-        payload["selected_key"] = str(payload.get("selected_key") or "")
+        payload["selected_key"] = self._terminal_choice_token(raw_selected_key)
         payload["errors"] = tuple(payload.get("errors") or ())
-        # This is a fixed confirmation phrase, not an account identifier or a
-        # credential. The switch endpoint has no target-account form fields.
-        if kind == "LIVE_TERMINAL":
-            payload["switch_confirmation_phrase"] = ACCOUNT_SWITCH_CONFIRMATION_PHRASE
+        # These fields carry raw paths in low-level discovery reports. The Setup
+        # page has no need for either fact once candidate state is rendered.
+        payload.pop("configured_path", None)
+        payload.pop("ambiguous_paths", None)
         return payload
 
     def mt5_setup_view(self, terminal_choice: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """The safe, non-secret read model for the in-app MT5 Setup flow."""
+        """The safe, non-secret read model for Setup's attach/confirm flow."""
 
         choice = dict(terminal_choice or self.terminal_choice_view())
         current = self.settings if isinstance(self.settings, MT5Settings) else None
         source = getattr(self.wizard.session, "source", None)
-        observation = dict(getattr(source, "login_observation", {}) or {})
-        vault = self.setup_vault if self.setup_vault is not None else default_vault()
-        try:
-            available = bool(vault.available())
-        except Exception:
-            available = False
-        try:
-            described = dict(vault.describe())
-        except Exception:
-            described = {"backend": "unavailable"}
-        vault_view = {
-            "available": available,
-            "backend": str(described.get("backend") or "unavailable"),
-            "secure": bool(described.get("secure", True)),
-            "plaintext_fallback": False,
-            "saved_this_process": bool(self.setup_vault_saved),
-            "note": (
-                "Remembering is optional and uses the operating-system credential vault only."
-                if available
-                else "No usable operating-system credential vault is available. AXIOM will not save a plaintext password."
-            ),
-        }
+        # App-owned observation takes precedence because it may describe a
+        # refused mismatch. It is already masked; no raw login is copied from a
+        # source or pending state into this browser-facing model.
+        observation = dict(self.setup_observed_identity or {})
+        if not observation:
+            observation = dict(getattr(source, "attach_observation", {}) or {})
         selected = str(choice.get("selected_key") or "")
         selected_label = ""
         for item in tuple(choice.get("candidates") or ()):
@@ -1096,6 +1199,7 @@ class WorkstationApp:
             if str(row.get("key") or "") == selected:
                 selected_label = str(row.get("label") or row.get("folder") or "")
                 break
+        pending = self.setup_pending_attach
         return {
             "profile": {
                 "configured": current is not None,
@@ -1105,8 +1209,9 @@ class WorkstationApp:
             },
             "terminals": choice,
             "selected_terminal": selected_label,
-            "vault": vault_view,
             "observed_identity": observation,
+            "pending_identity": pending.view() if pending is not None else {},
+            "confirmation_required": pending is not None,
             "settings_reason": str(self.settings_reason or ""),
             "result": dict(self.setup_result or {}),
             "connected": bool(self.wizard.session.connected),
@@ -1132,7 +1237,7 @@ class WorkstationApp:
         # may not count the same fills differently.
         account = self.paper_account()
         # Setup is deliberately the one place that reads terminal-process evidence.
-        # Build it once: the installed/running split and the sign-in form must refer
+        # Build it once: the installed/running split and the attach form must refer
         # to the same process-table snapshot, never two racing snapshots.
         terminal_choice = self.terminal_choice_view() if page == "setup" else {}
         mt5_setup = self.mt5_setup_view(terminal_choice) if page == "setup" else {}
@@ -1167,9 +1272,9 @@ class WorkstationApp:
                 # The running-terminal chooser, read (never connected) only by the
                 # page that offers it.
                 "terminal_choice": terminal_choice,
-                # In-app connection profile, selected-running-terminal evidence,
-                # transient-sign-in state, and vault availability.  It contains no
-                # password, vault entry name, or full account number.
+                # In-app attach/profile state and selected-running-terminal
+                # evidence. It contains only masked identity readback: no password,
+                # vault entry name, terminal path, or full account number.
                 "mt5_setup": mt5_setup,
                 # The mode page shows the broker positions that stay open when LIVE
                 # is switched off, so it reads the same read-only view.
@@ -1764,11 +1869,10 @@ class WorkstationApp:
             return HTTPStatus.NOT_FOUND, "/", "unknown action"
         if str((form.get("nonce") or [""])[0]) != self.nonce:
             return HTTPStatus.FORBIDDEN, "/", "this form is stale; reload the page and try again"
-        # This is deliberately an action-specific credential boundary, not a
-        # relaxation of the normal credential rejection.  The namespaced Setup
-        # fields may travel only to ``connect`` and only then to the exact-field
-        # validator in ``_setup_connect_action``.  Raw/generic credential names
-        # remain refused even on that form, before any value is inspected.
+        # Setup is attach-only. Its small field set can reach ``connect`` only
+        # for the two-phase read/confirmation validator below; credential and
+        # browser-declared account fields remain refused before any value is
+        # inspected, including on Setup itself.
         setup_connect = action == "connect" and self._setup_form_present(form)
         generic_credentials = set(form) & CREDENTIAL_FIELDS
         setup_fields = (set(form) - {"nonce"}) & (SETUP_CONNECT_FIELDS - {"nonce"})
@@ -1777,13 +1881,13 @@ class WorkstationApp:
                 return (
                     HTTPStatus.BAD_REQUEST,
                     "/setup",
-                    "this action does not accept generic credential fields; use only the exact local Setup Connect form fields",
+                    "this action does not accept server, account, credential, vault, or profile fields; Setup attaches only to the account already open in MetaTrader 5",
                 )
         elif generic_credentials:
             return (
                 HTTPStatus.BAD_REQUEST,
                 "/setup",
-                "this form must not carry credentials; use only the explicit local Setup Connect form",
+                "this form must not carry credentials, browser-declared server/account, vault data, or profile values; Setup attaches only to the account already open in MetaTrader 5",
             )
         elif setup_fields:
             return (
@@ -1837,6 +1941,8 @@ class WorkstationApp:
                 if callable(clearer):
                     clearer()
                 self.setup_terminal_key = ""
+                self.setup_pending_attach = None
+                self.setup_observed_identity = {}
             except Exception as exc:
                 reason = str(getattr(exc, "reason", "") or type(exc).__name__)
                 self._log(f"terminal choice not cleared: {reason}")
@@ -1845,9 +1951,17 @@ class WorkstationApp:
             return (
                 HTTPStatus.SEE_OTHER,
                 "/setup",
-                "Choice cleared. Select one currently running terminal before an in-app sign-in.",
+                "Choice cleared. Select one currently running terminal before attaching its existing MT5 session.",
             )
-        key = str((form.get("terminal_key") or [""])[0])
+        selection_token = str((form.get("terminal_key") or [""])[0])
+        key = self._raw_terminal_choice_key(selection_token)
+        if not key:
+            self._log("terminal choice refused: mt5_terminal_not_listed")
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "Terminal not selected: mt5_terminal_not_listed. Reload Setup and choose a currently listed terminal.",
+            )
         if callable(chooser):
             try:
                 chooser(key)
@@ -1881,6 +1995,11 @@ class WorkstationApp:
             except Exception as exc:
                 self._log(f"terminal choice refused: {type(exc).__name__}")
                 return HTTPStatus.CONFLICT, "/setup", "Terminal not selected: mt5_terminal_probe_failed."
+        # Selection is process-bound evidence. Even reselecting the same row
+        # gets a fresh process-table observation, so any prior attach read must
+        # be confirmed only after a new Attach click.
+        self.setup_pending_attach = None
+        self.setup_observed_identity = {}
         self._log("running terminal selected for Setup")
         return (
             HTTPStatus.SEE_OTHER,
@@ -2146,7 +2265,8 @@ class WorkstationApp:
         self.demo_test_result = {}
         self.kronos_result = {}
         self.data_result = {}
-        self.setup_vault_saved = False
+        self.setup_pending_attach = None
+        self.setup_observed_identity = {}
         self.wizard.reset_for_profile_change()
         return ""
 
@@ -2176,42 +2296,270 @@ class WorkstationApp:
             return "profile_runtime_rebuild_unavailable"
         return ""
 
-    def _setup_connect_action(
-        self, form: Mapping[str, list[str]]
+    def _setup_selected_running_terminal(self) -> tuple[str, Any]:
+        """Resolve the in-memory selection against fresh process evidence."""
+
+        terminal_key = self._setup_selected_terminal_key()
+        if not terminal_key:
+            raise ConnectionRefused(
+                "mt5_terminal_selection_required",
+                "no selected running terminal",
+                "Select one currently running terminal first. AXIOM will not guess a process or start a terminal.",
+            )
+        source = getattr(self.wizard.session, "source", None)
+        report = discovery_report(
+            configured_path="",
+            process_lister=(
+                self.terminal_process_lister
+                if self.terminal_process_lister is not None
+                else getattr(source, "process_lister", None)
+            ),
+            title_lookup=(
+                self.terminal_title_lookup
+                if self.terminal_title_lookup is not None
+                else getattr(source, "title_lookup", None)
+            ),
+        )
+        errors = tuple(report.get("errors") or ())
+        if errors:
+            first = errors[0]
+            raise ConnectionRefused(
+                str(getattr(first, "reason", "") or "mt5_terminal_probe_failed"),
+                str(getattr(first, "detail", "") or ""),
+            )
+        selected = resolve_terminal_choice(tuple(report["candidates"]), terminal_key)
+        if selected is None:
+            raise ConnectionRefused("mt5_terminal_not_listed")
+        return terminal_key, selected
+
+    def _observe_setup_existing_identity(
+        self, terminal_key: str, selected: Any
+    ) -> ExistingSessionIdentity:
+        """Use a disposable source to read (not adopt) the selected MT5 identity."""
+
+        current = self.settings if isinstance(self.settings, MT5Settings) else None
+        if current is None:
+            # This is an inert construction seed only. The attach-only source
+            # creates an MT5AttachTarget for its API call, so these values are
+            # never passed to MT5, never rendered, and never persisted.
+            seed = MT5Settings(
+                terminal_path=str(selected.executable_path),
+                server="AXIOM_ATTACH_ONLY",
+                account_login=1,
+                mode=MT5ExecutionMode.OBSERVE_ONLY,
+            )
+        else:
+            # Retain the current timeout and non-identity defaults, but narrow
+            # the disposable source to the process the operator just selected.
+            seed = replace(current, terminal_path=str(selected.executable_path))
+        source = self._setup_source(seed)
+        try:
+            source.select_terminal(terminal_key)
+            observer = getattr(source, "observe_existing_selected_identity", None)
+            if not callable(observer):
+                raise ConnectionRefused(
+                    "mt5_attach_unavailable",
+                    "the selected terminal source has no attach-only identity reader",
+                    "Restart the workstation and attach again; AXIOM will not fall back to a login request.",
+                )
+            identity = observer()
+            if not isinstance(identity, ExistingSessionIdentity):
+                raise ConnectionRefused(
+                    "mt5_attach_unavailable",
+                    "the attach-only identity reader returned no verified identity",
+                    "Restart the workstation and attach again; AXIOM will not guess an account.",
+                )
+            return identity
+        finally:
+            # The observer itself releases its temporary MT5 session. Repeat the
+            # best-effort disconnect here so a custom test source cannot retain a
+            # pre-confirmation terminal attachment accidentally.
+            try:
+                source.disconnect()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _attach_key(selected: Any) -> str:
+        return f"{str(getattr(selected, 'path_key', '') or '')}#{int(getattr(selected, 'pid', 0) or 0)}"
+
+    @staticmethod
+    def _identity_matches_settings(identity: ExistingSessionIdentity, settings: MT5Settings) -> bool:
+        return (
+            int(identity.account_login) == int(settings.account_login)
+            and str(identity.server) == str(settings.server)
+        )
+
+    @staticmethod
+    def _settings_from_attached_identity(
+        selected: Any, identity: ExistingSessionIdentity
+    ) -> MT5Settings | None:
+        """Turn a confirmed terminal readback into a new observe-only profile."""
+
+        candidate = MT5Settings(
+            terminal_path=str(getattr(selected, "executable_path", "") or ""),
+            server=str(identity.server or ""),
+            account_login=int(identity.account_login or 0),
+            # A first attach never makes a profile trading-eligible. LIVE review,
+            # mode, approval, arming and start remain later, separate actions.
+            mode=MT5ExecutionMode.OBSERVE_ONLY,
+            use_existing_session=True,
+        )
+        return candidate if candidate.validate().valid else None
+
+    def _record_setup_attach_refusal(
+        self,
+        reason: str,
+        *,
+        clear_pending: bool = True,
+        observation: Mapping[str, Any] | None = None,
+    ) -> None:
+        if observation is not None:
+            self.setup_observed_identity = dict(observation)
+        if clear_pending:
+            self.setup_pending_attach = None
+        self.setup_result = {"state": "refused", "reason": str(reason or "mt5_attach_refused")}
+        self._log(f"setup attach refused: {self.setup_result['reason']}")
+
+    def _setup_attach_action(self) -> tuple[int, str, str]:
+        """Phase one: attach path-only and show MT5's existing masked identity."""
+
+        if self.wizard.session.connected:
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "Disconnect before attaching another terminal identity. AXIOM never swaps a process under an open session.",
+            )
+        try:
+            terminal_key, selected = self._setup_selected_running_terminal()
+            identity = self._observe_setup_existing_identity(terminal_key, selected)
+        except (MT5TerminalChoiceRefused, ConnectionRefused) as exc:
+            reason = str(getattr(exc, "reason", "") or type(exc).__name__)
+            self._record_setup_attach_refusal(reason)
+            raw_diagnostic = getattr(exc, "diagnostic", None)
+            if raw_diagnostic is not None and hasattr(raw_diagnostic, "audit_view"):
+                diagnostic = _setup_initialize_diagnostic(
+                    {"reason": reason, "diagnostic": raw_diagnostic.audit_view()}
+                )
+                if diagnostic:
+                    self.setup_result["diagnostic"] = diagnostic
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "Selected terminal was refused ("
+                + reason
+                + "). AXIOM remains disconnected, unarmed, and in PAPER mode; no login or account switch was attempted."
+                + (
+                    " The sanitized MetaTrader 5 initialization diagnostic is shown on Setup."
+                    if self.setup_result.get("diagnostic")
+                    else ""
+                ),
+            )
+        except Exception as exc:
+            self._record_setup_attach_refusal("mt5_attach_refused")
+            self._log(f"setup attach identity read failed: {type(exc).__name__}")
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "The selected terminal could not be read safely. AXIOM remains disconnected, unarmed, and in PAPER mode; no login or account switch was attempted.",
+            )
+
+        observation = identity.view()
+        self.setup_observed_identity = dict(observation)
+        current = self.settings if isinstance(self.settings, MT5Settings) else None
+        if current is not None and not self._identity_matches_settings(identity, current):
+            self._record_setup_attach_refusal(
+                "mt5_saved_identity_mismatch", observation=observation
+            )
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "The selected terminal reports a different saved identity. Switch to the saved account inside MetaTrader 5, then attach again. AXIOM did not overwrite the expected profile, call login, or switch accounts.",
+            )
+        if current is None and self._settings_from_attached_identity(selected, identity) is None:
+            self._record_setup_attach_refusal(
+                "mt5_attach_identity_invalid", observation=observation
+            )
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "The selected terminal did not report a usable server and account identity. No profile was saved; resolve it inside MetaTrader 5 and attach again.",
+            )
+
+        canonical_key = self._attach_key(selected)
+        self.setup_pending_attach = _PendingSetupAttach(
+            server=str(identity.server),
+            account_login=int(identity.account_login),
+            terminal_key=canonical_key,
+            terminal_path=str(selected.executable_path),
+            terminal_label=str(getattr(selected, "label", "") or "selected terminal"),
+        )
+        self.setup_result = {"state": "attached", "reason": "identity_observed"}
+        self._log("setup attached to selected existing terminal; confirmation required")
+        return (
+            HTTPStatus.SEE_OTHER,
+            "/setup",
+            "AXIOM read the account already open in the selected terminal. Review the masked identity and explicitly confirm it before any non-secret profile is saved. No login, account switch, arming, or order was attempted.",
+        )
+
+    def _setup_confirm_existing_profile(
+        self, current: MT5Settings, pending: _PendingSetupAttach
     ) -> tuple[int, str, str]:
-        """Save a non-secret profile and optionally sign in to one selected terminal.
+        """Publish an already-saved matching profile without rewriting it."""
 
-        This method is the sole browser credential boundary.  It validates the
-        exact field set before looking at the transient value; never logs, stores,
-        or returns it; and invokes no execution/arming route.  A successful
-        result is impossible until selected process, server, and account all read
-        back exactly from the terminal.
-        """
+        source = getattr(self.wizard.session, "source", None)
+        if not isinstance(source, MT5ObservationSource) or source.settings != current:
+            self._record_setup_attach_refusal("mt5_attach_source_unavailable")
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "The saved profile source is unavailable for this confirmation. No profile was changed; restart the workstation and attach again.",
+            )
+        try:
+            source.select_terminal(pending.terminal_key)
+        except (MT5TerminalChoiceRefused, ConnectionRefused) as exc:
+            reason = str(getattr(exc, "reason", "") or "mt5_terminal_selection_lost")
+            self._record_setup_attach_refusal(reason)
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "The selected terminal could not be revalidated. No profile was changed; attach again after resolving the terminal selection.",
+            )
+        view = self.wizard.session.connect()
+        if not view.get("connected"):
+            error = dict(view.get("error") or {})
+            reason = str(error.get("reason") or "mt5_attach_refused")
+            diagnostic = _setup_initialize_diagnostic(error)
+            try:
+                self.wizard.session.disconnect()
+            except Exception:
+                pass
+            self._record_setup_attach_refusal(reason)
+            if diagnostic:
+                self.setup_result["diagnostic"] = diagnostic
+            return (
+                HTTPStatus.SEE_OTHER,
+                "/setup",
+                "The confirmation recheck was not verified ("
+                + reason
+                + "). AXIOM left the saved expected identity unchanged, disconnected, unarmed, and in PAPER mode; no login or order was attempted.",
+            )
+        self.setup_pending_attach = None
+        self.setup_result = {"state": "connected", "reason": "saved_identity_verified"}
+        self._log("setup attach confirmed against saved selected-terminal identity")
+        return (
+            HTTPStatus.SEE_OTHER,
+            "/setup",
+            "Connected to the already-open selected terminal after a fresh identity recheck. The saved profile was not changed. AXIOM remains unarmed and PAPER mode remains active; no login or order was attempted.",
+        )
 
-        if set(form) - SETUP_CONNECT_FIELDS or any(
-            not isinstance(values, (list, tuple)) or len(values) != 1
-            for values in form.values()
-        ):
-            return (
-                HTTPStatus.BAD_REQUEST,
-                "/setup",
-                "The Setup connection form is invalid. No settings were changed and no login was attempted.",
-            )
-        intent = str((form.get("setup_intent") or [""])[0]).strip().lower()
-        if intent not in {"save", "connect"}:
-            return (
-                HTTPStatus.BAD_REQUEST,
-                "/setup",
-                "Choose Save profile or Connect. No login was attempted.",
-            )
-        raw_setup_password = str((form.get("mt5_password") or [""])[0])
-        remember_requested = str((form.get("remember_password") or [""])[0]) == "1"
-        if intent == "save" and (raw_setup_password or remember_requested):
-            return (
-                HTTPStatus.BAD_REQUEST,
-                "/setup",
-                "Password material and password remembering are accepted only by the exact Setup Connect request. No settings were changed.",
-            )
+    def _setup_confirm_new_profile(
+        self,
+        settings: MT5Settings,
+        pending: _PendingSetupAttach,
+    ) -> tuple[int, str, str]:
+        """Persist a newly confirmed, observe-only identity and then attach it."""
+
         blocker = self._settings_change_blocker()
         if blocker:
             return HTTPStatus.CONFLICT, "/setup", blocker
@@ -2220,110 +2568,32 @@ class WorkstationApp:
             return (
                 HTTPStatus.CONFLICT,
                 "/setup",
-                "This workstation has no local settings location configured, so the profile was not saved.",
-            )
-        terminal_key = self._setup_selected_terminal_key()
-        if not terminal_key:
-            return (
-                HTTPStatus.CONFLICT,
-                "/setup",
-                "Select one currently running terminal first. AXIOM will not guess a process or start a terminal.",
-            )
-        try:
-            report = discovery_report(
-                configured_path="",
-                process_lister=self.terminal_process_lister,
-                title_lookup=self.terminal_title_lookup,
-            )
-            errors = tuple(report.get("errors") or ())
-            if errors:
-                first = errors[0]
-                raise ConnectionRefused(
-                    str(getattr(first, "reason", "") or "mt5_terminal_probe_failed"),
-                    str(getattr(first, "detail", "") or ""),
-                )
-            selected = resolve_terminal_choice(tuple(report["candidates"]), terminal_key)
-            if selected is None:
-                raise ConnectionRefused("mt5_terminal_not_listed")
-        except (MT5TerminalChoiceRefused, ConnectionRefused) as exc:
-            reason = str(getattr(exc, "reason", "") or type(exc).__name__)
-            self.setup_result = {"state": "refused", "reason": reason}
-            self._log(f"setup terminal check refused: {reason}")
-            return HTTPStatus.CONFLICT, "/setup", f"Selected terminal was refused: {reason}. No login was attempted."
-        except Exception as exc:
-            self.setup_result = {"state": "refused", "reason": "mt5_terminal_probe_failed"}
-            self._log(f"setup terminal check failed: {type(exc).__name__}")
-            return HTTPStatus.CONFLICT, "/setup", "Selected terminal could not be rechecked. No login was attempted."
-
-        server = str((form.get("mt5_server") or [""])[0])
-        raw_account = str((form.get("mt5_account_number") or [""])[0]).strip()
-        if not raw_account.isascii() or not raw_account.isdigit():
-            return (
-                HTTPStatus.CONFLICT,
-                "/setup",
-                "Enter a valid account number. No settings were changed and no login was attempted.",
-            )
-        try:
-            account_number = int(raw_account)
-        except ValueError:
-            return (
-                HTTPStatus.CONFLICT,
-                "/setup",
-                "Enter a valid account number. No settings were changed and no login was attempted.",
-            )
-        try:
-            profile_mode = MT5ExecutionMode(
-                str((form.get("mt5_profile_mode") or [MT5ExecutionMode.OBSERVE_ONLY.value])[0]).upper()
-            )
-        except ValueError:
-            return (
-                HTTPStatus.CONFLICT,
-                "/setup",
-                "Choose a valid local execution setting. No settings were changed and no login was attempted.",
-            )
-        settings = MT5Settings(
-            terminal_path=str(selected.executable_path),
-            server=server,
-            account_login=account_number,
-            mode=profile_mode,
-            use_existing_session=True,
-        )
-        validation = settings.validate()
-        if not validation.valid:
-            reason = str(validation.reason or "mt5_settings_invalid")
-            self.setup_result = {"state": "refused", "reason": reason}
-            return (
-                HTTPStatus.CONFLICT,
-                "/setup",
-                "The non-secret connection profile is invalid. No login was attempted.",
-            )
-        # Saving a profile has no use for the password field at all. Only an
-        # exact Connect request reads it, and it remains local to the final
-        # selected-terminal API call below.
-        credential_material = raw_setup_password if intent == "connect" else ""
-        if intent == "connect" and not credential_material:
-            return (
-                HTTPStatus.CONFLICT,
-                "/setup",
-                "Enter the terminal password to connect. It was not saved or sent anywhere else.",
+                "This workstation has no local settings location configured, so the confirmed profile was not saved.",
             )
         try:
             replacement = self._setup_source(settings)
-            replacement.select_terminal(terminal_key)
-        except Exception as exc:
-            reason = str(getattr(exc, "reason", "") or type(exc).__name__)
-            self.setup_result = {"state": "refused", "reason": reason}
-            self._log(f"setup replacement source refused: {reason}")
+            replacement.select_terminal(pending.terminal_key)
+        except (MT5TerminalChoiceRefused, ConnectionRefused) as exc:
+            reason = str(getattr(exc, "reason", "") or "mt5_terminal_selection_lost")
+            self._record_setup_attach_refusal(reason)
             return (
                 HTTPStatus.CONFLICT,
                 "/setup",
-                "The selected terminal could not be prepared for a new connection profile. No settings were changed and no login was attempted.",
+                "The selected terminal could not be prepared for the confirmed profile. No settings were changed; attach again after resolving the selection.",
+            )
+        except Exception as exc:
+            self._record_setup_attach_refusal("mt5_attach_source_unavailable")
+            self._log(f"setup confirmation source preparation failed: {type(exc).__name__}")
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "The selected terminal could not be prepared for the confirmed profile. No settings were changed and no login was attempted.",
             )
 
         # Retire every old-profile owner before the atomically written profile can
         # become visible. A failed retirement leaves the old profile intact rather
         # than risking a runner, approval, adapter, or process binding crossing
-        # the identity boundary.
+        # an identity boundary.
         retirement_reason = self._retire_profile_runtime()
         if retirement_reason:
             self.setup_result = {"state": "refused", "reason": retirement_reason}
@@ -2341,28 +2611,22 @@ class WorkstationApp:
                     "The previous profile retirement could not be recorded in the local audit log. "
                     "No settings were changed; restart or repair the local execution database before trying again."
                 )
-            elif retirement_reason == "profile_authority_runtime_clear_unavailable":
-                message = (
-                    "The previous profile's in-memory authority could not be cleared safely. "
-                    "No settings were changed; stop the local execution runtime and try again."
-                )
             return HTTPStatus.CONFLICT, "/setup", message
         try:
             write_settings_file(Path(location_value), settings)
         except Exception as exc:
             reason = str(getattr(exc, "reason", "") or type(exc).__name__)
-            self.setup_result = {"state": "refused", "reason": reason}
-            self._log(f"setup profile not saved: {reason}")
+            self._record_setup_attach_refusal(reason)
+            self._log(f"confirmed setup profile not saved: {reason}")
             return (
                 HTTPStatus.CONFLICT,
                 "/setup",
-                "The connection profile was not saved. Previous runtime authority remains retired; recheck local file permissions before continuing.",
+                "The confirmed connection profile was not saved. Previous runtime authority remains retired; reselect the terminal and attach again after checking local file permissions.",
             )
 
-        # The disk profile now names the new identity. If an unexpected session
-        # race prevents source replacement, leave every prior owner retired and
-        # disconnect the observation session rather than retaining a source for a
-        # different profile.
+        # The disk profile now names only the identity the operator just
+        # confirmed. If source replacement unexpectedly fails, leave all prior
+        # owners retired and disconnect rather than retaining cross-profile state.
         self.settings = settings
         self.settings_reason = ""
         try:
@@ -2374,21 +2638,33 @@ class WorkstationApp:
                 self.wizard.session.replace_source(replacement)
             except Exception:
                 self.setup_terminal_key = ""
-                self.setup_result = {"state": "refused", "reason": reason}
-                self._log(f"setup profile source replacement refused: {reason}")
-                return HTTPStatus.CONFLICT, "/setup", "The connection profile was saved, but its observation source could not be replaced. AXIOM remains disconnected, unarmed, and in PAPER mode; restart the workstation before connecting."
-        self.setup_terminal_key = str(replacement.selected_terminal_key() or terminal_key)
+                self._record_setup_attach_refusal(reason)
+                return (
+                    HTTPStatus.CONFLICT,
+                    "/setup",
+                    "The confirmed profile was saved, but its observation source could not be replaced. AXIOM remains disconnected, unarmed, and in PAPER mode; restart the workstation before attaching.",
+                )
+        self.setup_terminal_key = str(replacement.selected_terminal_key() or pending.terminal_key)
         self._refresh_setup_environment(settings)
-        # Only now can the launcher construct a fresh set of source-bound paper
-        # and LIVE objects. A rebuild failure leaves them absent rather than stale.
         runtime_reason = self._rebuild_profile_runtime(settings)
 
-        if intent == "save":
-            self.setup_result = {
-                "state": "saved",
-                "reason": runtime_reason or "profile_saved",
-            }
-            self._log("non-secret MT5 connection profile saved")
+        # This is the third fresh process/identity proof in the two-phase flow:
+        # attach for display, reattach for confirmation, then normal exact-profile
+        # Connect after persistence. It remains existing-session-only and has no
+        # login path. A failure disconnects and leaves the new expected identity
+        # in place rather than silently adopting whatever MT5 changed to.
+        view = self.wizard.session.connect()
+        if not view.get("connected"):
+            error = dict(view.get("error") or {})
+            reason = str(error.get("reason") or "mt5_attach_refused")
+            diagnostic = _setup_initialize_diagnostic(error)
+            try:
+                self.wizard.session.disconnect()
+            except Exception:
+                pass
+            self._record_setup_attach_refusal(reason)
+            if diagnostic:
+                self.setup_result["diagnostic"] = diagnostic
             runtime_note = (
                 " The optional LIVE runtime could not be rebuilt in this process, so it remains unavailable until the next launch."
                 if runtime_reason
@@ -2397,105 +2673,174 @@ class WorkstationApp:
             return (
                 HTTPStatus.SEE_OTHER,
                 "/setup",
-                "Connection profile saved locally. It contains no password. Enter a password and press Connect when you are ready; PAPER remains active."
+                "The confirmed profile was saved, but the final selected-terminal recheck was not verified ("
+                + reason
+                + "). AXIOM remains disconnected, unarmed, and in PAPER mode; no login or order was attempted."
                 + runtime_note,
             )
 
-        if remember_requested:
-            store = make_password_store(
-                settings,
-                vault=self.setup_vault if self.setup_vault is not None else default_vault(),
-            )
-            try:
-                store.save(credential_material)
-                self.setup_vault_saved = True
-            except SecureStorageUnavailable as exc:
-                reason = str(getattr(exc, "reason", "") or "secure_storage_unavailable")
-                self.setup_result = {"state": "refused", "reason": reason}
-                self._log(f"secure password save refused: {reason}")
-                return (
-                    HTTPStatus.SEE_OTHER,
-                    "/setup",
-                    "The operating-system credential vault is unavailable, so AXIOM refused the remember option. No plaintext fallback was used and no login was attempted.",
-                )
-            except Exception as exc:
-                self.setup_result = {"state": "refused", "reason": "secure_storage_write_failed"}
-                self._log(f"secure password save failed: {type(exc).__name__}")
-                return (
-                    HTTPStatus.SEE_OTHER,
-                    "/setup",
-                    "AXIOM could not save the password securely. No plaintext fallback was used and no login was attempted.",
-                )
-        try:
-            view = self.wizard.session.connect_with_transient_credentials(credential_material)
-        finally:
-            credential_material = ""
-        if not view.get("connected"):
-            error = dict(view.get("error") or {})
-            reason = str(error.get("reason") or "mt5_login_unverified")
-            diagnostic = _setup_initialize_diagnostic(error)
-            self.setup_result = {"state": "refused", "reason": reason}
-            if diagnostic:
-                self.setup_result["diagnostic"] = diagnostic
-                self._log(
-                    "setup sign-in refused: "
-                    f"{reason} (MT5 initialize code={diagnostic['code']}; "
-                    f"category={diagnostic['category']}; "
-                    f"message={diagnostic['message'] or 'not supplied'})"
-                )
-            else:
-                self._log(f"setup sign-in refused: {reason}")
-            diagnostic_note = (
-                " The sanitized MetaTrader 5 initialization diagnostic is shown on Setup."
-                if diagnostic
-                else ""
-            )
-            return (
-                HTTPStatus.SEE_OTHER,
-                "/setup",
-                "Connection was not verified ("
-                + reason
-                + "). AXIOM remains disconnected, unarmed, and in PAPER mode."
-                + diagnostic_note,
-            )
-        execution_link_note = ""
-        if self.live is not None:
-            try:
-                execution_link_outcome = dict(self.live.connect() or {})
-            except Exception as exc:
-                execution_link_outcome = {"connected": False, "reason": type(exc).__name__}
-            if not execution_link_outcome.get("connected"):
-                execution_link_reason = str(execution_link_outcome.get("reason") or "unavailable")
-                self._log(f"rebuilt live link did not attach: {execution_link_reason}")
-                execution_link_note = (
-                    " The separate LIVE execution link did not attach, so the Live execution page will show its blocker; nothing was armed or sent."
-                )
-        if runtime_reason:
-            execution_link_note += (
-                " The optional LIVE runtime could not be rebuilt in this process, so it remains unavailable until the next launch."
-            )
+        self.setup_pending_attach = None
         self.setup_result = {
             "state": "connected",
-            "reason": "identity_verified",
-            "runtime": runtime_reason or ("execution_link_detached" if execution_link_note else "ready"),
+            "reason": "identity_confirmed",
+            "runtime": runtime_reason or "ready",
         }
-        self._log("setup sign-in verified on selected terminal; execution remains PAPER")
+        self._log("setup attached to confirmed existing terminal; execution remains PAPER")
+        runtime_note = (
+            " The optional LIVE runtime could not be rebuilt in this process, so it remains unavailable until the next launch."
+            if runtime_reason
+            else ""
+        )
         return (
             HTTPStatus.SEE_OTHER,
             "/setup",
-            "Connected after selected-terminal server and account readback. AXIOM remains unarmed and PAPER mode remains active; no order was placed."
-            + execution_link_note,
+            "Connected to the account already open in the selected terminal after explicit identity confirmation. AXIOM remains unarmed and PAPER mode remains active; no login or order was attempted."
+            + runtime_note,
+        )
+
+    def _setup_confirm_attach_action(self) -> tuple[int, str, str]:
+        """Phase two: reattach, reject drift, then save or use the exact profile."""
+
+        pending = self.setup_pending_attach
+        if pending is None:
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "Attach to one selected already-running terminal first. AXIOM will not save a profile without a fresh masked identity readback.",
+            )
+        if self.wizard.session.connected:
+            self._record_setup_attach_refusal("mt5_terminal_already_connected")
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "Disconnect before confirming another terminal identity. AXIOM never swaps a process under an open session.",
+            )
+        try:
+            terminal_key, selected = self._setup_selected_running_terminal()
+        except (MT5TerminalChoiceRefused, ConnectionRefused) as exc:
+            reason = str(getattr(exc, "reason", "") or "mt5_terminal_selection_lost")
+            self._record_setup_attach_refusal(reason)
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "The selected terminal could not be revalidated. No profile was saved; select it again and make a new attach request.",
+            )
+        if self._attach_key(selected) != pending.terminal_key:
+            self._record_setup_attach_refusal("mt5_attach_identity_changed")
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "The selected terminal process changed after the attach read. No profile was saved; select the intended running terminal and attach again.",
+            )
+        try:
+            identity = self._observe_setup_existing_identity(terminal_key, selected)
+        except (MT5TerminalChoiceRefused, ConnectionRefused) as exc:
+            reason = str(getattr(exc, "reason", "") or "mt5_attach_refused")
+            self._record_setup_attach_refusal(reason)
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "The confirmation attach was refused ("
+                + reason
+                + "). AXIOM remains disconnected, unarmed, and in PAPER mode; no profile was saved.",
+            )
+        except Exception as exc:
+            self._record_setup_attach_refusal("mt5_attach_refused")
+            self._log(f"setup confirmation identity read failed: {type(exc).__name__}")
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "The confirmation attach could not be completed safely. AXIOM remains disconnected, unarmed, and in PAPER mode; no profile was saved.",
+            )
+
+        observation = identity.view()
+        self.setup_observed_identity = dict(observation)
+        if (
+            str(identity.server) != pending.server
+            or int(identity.account_login) != int(pending.account_login)
+        ):
+            self._record_setup_attach_refusal(
+                "mt5_attach_identity_changed", observation=observation
+            )
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "The selected terminal's identity changed after the attach read. No profile was saved; attach again and confirm a fresh masked identity.",
+            )
+
+        current = self.settings if isinstance(self.settings, MT5Settings) else None
+        if current is not None:
+            if not self._identity_matches_settings(identity, current):
+                self._record_setup_attach_refusal(
+                    "mt5_saved_identity_mismatch", observation=observation
+                )
+                return (
+                    HTTPStatus.CONFLICT,
+                    "/setup",
+                    "The selected terminal reports a different saved identity. Switch to the saved account inside MetaTrader 5, then attach again. AXIOM did not overwrite the expected profile, call login, or switch accounts.",
+                )
+            return self._setup_confirm_existing_profile(current, pending)
+
+        settings = self._settings_from_attached_identity(selected, identity)
+        if settings is None:
+            self._record_setup_attach_refusal(
+                "mt5_attach_identity_invalid", observation=observation
+            )
+            return (
+                HTTPStatus.CONFLICT,
+                "/setup",
+                "The selected terminal did not report a usable server and account identity. No profile was saved; resolve it inside MetaTrader 5 and attach again.",
+            )
+        return self._setup_confirm_new_profile(settings, pending)
+
+    def _setup_connect_action(
+        self, form: Mapping[str, list[str]]
+    ) -> tuple[int, str, str]:
+        """Run the explicit two-phase existing-session Setup attach flow."""
+
+        if set(form) - SETUP_ATTACH_FIELDS or any(
+            not isinstance(values, (list, tuple)) or len(values) != 1
+            for values in form.values()
+        ):
+            return (
+                HTTPStatus.BAD_REQUEST,
+                "/setup",
+                "The Setup attach form is invalid. AXIOM accepts no server, account, password, vault, or account-switch fields here.",
+            )
+        intent = str((form.get("setup_intent") or [""])[0]).strip().lower()
+        confirmation = str((form.get("attach_confirmation") or [""])[0])
+        if intent == "attach":
+            if "attach_confirmation" in form:
+                return (
+                    HTTPStatus.BAD_REQUEST,
+                    "/setup",
+                    "The Attach request is invalid. Review the identity only after AXIOM reads it from the selected terminal.",
+                )
+            return self._setup_attach_action()
+        if intent == "confirm":
+            if confirmation != "1":
+                return (
+                    HTTPStatus.CONFLICT,
+                    "/setup",
+                    "Tick the explicit identity confirmation before AXIOM can save a non-secret profile.",
+                )
+            return self._setup_confirm_attach_action()
+        return (
+            HTTPStatus.BAD_REQUEST,
+            "/setup",
+            "Choose Attach to open terminal identity or Confirm observed identity. No profile was saved and no login was attempted.",
         )
 
     def _switch_configured_account_action(
         self, form: Mapping[str, list[str]]
     ) -> tuple[int, str, str]:
-        """Run the narrow no-credential account-switch action from Setup.
+        """Refuse the retired browser account-switch route without touching MT5.
 
-        The target cannot be named by the form: it is the configured local
-        account. All runner checks are deliberately fail-closed; an unreadable
-        status is never interpreted as an idle worker while a terminal identity
-        could change underneath it.
+        The underlying adapter still retains its guarded recovery/authority
+        protections for legacy maintenance paths, but Setup is attach-only: a
+        browser request must never invoke MT5 ``login`` or change an account.
+        Keeping this named route as an explicit refusal avoids turning a stale
+        bookmark into an ambiguous unknown action and gives the safe next step.
         """
 
         allowed = {"nonce", "switch_confirmation"}
@@ -2506,117 +2851,13 @@ class WorkstationApp:
             return (
                 HTTPStatus.BAD_REQUEST,
                 "/setup",
-                "The account-switch form is invalid. No login was attempted.",
+                "The retired account-switch form is invalid. No login or account change was attempted.",
             )
-        confirmation = str((form.get("switch_confirmation") or [""])[0]).strip()
-        if confirmation != ACCOUNT_SWITCH_CONFIRMATION_PHRASE:
-            return (
-                HTTPStatus.CONFLICT,
-                "/setup",
-                f'Type "{ACCOUNT_SWITCH_CONFIRMATION_PHRASE}" exactly. No login was attempted.',
-            )
-        live = self.live
-        if live is None or self.wizard.simulated:
-            return (
-                HTTPStatus.CONFLICT,
-                "/setup",
-                "The selected-terminal account switch is unavailable in the simulator or without the shared live adapter.",
-            )
-        # The app lock serializes browser actions. Each owner-thread runner still
-        # has to report an idle/readable state before the adapter lock can start a
-        # switch; none is stopped, closed, or otherwise changed by this check.
-        try:
-            if self.runner is not None:
-                view = dict(self.runner.view() or {})
-                if view.get("available") is False or view.get("running"):
-                    return (
-                        HTTPStatus.CONFLICT,
-                        "/setup",
-                        "Stop the paper runner and wait for a readable idle status before switching accounts.",
-                    )
-            if self.autopilot is not None:
-                view = dict(self.autopilot.status() or {})
-                if view.get("running") or str(view.get("state") or "") in {
-                    "RUNNING", "PREPARING", "STARTING", "PAUSED"
-                }:
-                    return (
-                        HTTPStatus.CONFLICT,
-                        "/setup",
-                        "Stop the paper autopilot before switching accounts.",
-                    )
-            if self.catalog is not None:
-                view = dict(self.catalog.paper_view() or {})
-                if view.get("running"):
-                    return (
-                        HTTPStatus.CONFLICT,
-                        "/setup",
-                        "Stop the catalog paper session before switching accounts.",
-                    )
-            if self.scalper_paper is not None:
-                view = dict(self.scalper_paper.status() or {})
-                if (
-                    str(view.get("state") or "") in {"RUNNING", "STARTING", "PAUSED"}
-                    or view.get("recovery")
-                ):
-                    return (
-                        HTTPStatus.CONFLICT,
-                        "/setup",
-                        "Stop AX-SCALPER PAPER and resolve its recovery before switching accounts.",
-                    )
-            autonomous = self.scalper_autonomous_view()
-            if autonomous.get("available"):
-                if str(autonomous.get("state") or "") == "UNAVAILABLE":
-                    return (
-                        HTTPStatus.CONFLICT,
-                        "/setup",
-                        "The AX-SCALPER LIVE status is unreadable. Verify it is stopped before switching accounts.",
-                    )
-                if (
-                    str(autonomous.get("state") or "")
-                    in {"ARMED", "RUNNING", "PAUSED", "RECOVERY_REQUIRED"}
-                    or autonomous.get("owner_open")
-                    or autonomous.get("open_positions")
-                    or autonomous.get("pending_submission")
-                    or autonomous.get("order_sending")
-                ):
-                    return (
-                        HTTPStatus.CONFLICT,
-                        "/setup",
-                        "Stop AX-SCALPER LIVE and reconcile its managed positions or requests before switching accounts.",
-                    )
-            if self.autopilot_live is not None:
-                view = dict(self.autopilot_live.status() or {})
-                if view.get("running") or view.get("next_signal_sends_real_order"):
-                    return (
-                        HTTPStatus.CONFLICT,
-                        "/setup",
-                        "Stop the LIVE handoff session before switching accounts.",
-                    )
-        except Exception:
-            return (
-                HTTPStatus.CONFLICT,
-                "/setup",
-                "A runner status is unreadable. Stop every runner and verify its state before switching accounts.",
-            )
-
-        # Invalidate the Setup acknowledgement before the login attempt. The
-        # live controller invalidates its own mode/arm under the adapter lock.
-        self.wizard.reset_confirmation()
-        outcome = dict(live.switch_to_configured_account() or {})
-        reason = str(outcome.get("reason") or "mt5_account_switch_unverified")
-        self._log("configured account switch: " + ("verified" if outcome.get("ok") else reason))
-        if outcome.get("ok"):
-            return (
-                HTTPStatus.SEE_OTHER,
-                "/setup",
-                "Configured account verified on the selected terminal. LIVE is off; review, confirm and arm again before any order can be sent.",
-            )
+        self._log("setup account-switch request refused: attach_only")
         return (
             HTTPStatus.CONFLICT,
             "/setup",
-            "Account switch was not verified ("
-            + reason
-            + "). LIVE remains blocked; no order was sent.",
+            "Account switching is not available from AXIOM Setup. Change the account inside MetaTrader 5, then select the terminal and attach again. No login, account switch, arming, or order was attempted.",
         )
 
     def _record_feedback(
@@ -2679,6 +2920,12 @@ class WorkstationApp:
         if action == "connect":
             if self._setup_form_present(form):
                 return self._setup_connect_action(form)
+            if self.setup_pending_attach is not None:
+                return (
+                    HTTPStatus.CONFLICT,
+                    "/setup",
+                    "Confirm or discard the observed terminal identity first. AXIOM will not bypass the attach/confirm flow with a generic Connect request.",
+                )
             session = wizard.session
             simulated = wizard.simulated
             self._log(

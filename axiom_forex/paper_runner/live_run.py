@@ -7,7 +7,7 @@ risk controls are literally the same code in both modes.
 
 What it does **not** do
 -----------------------
-* It does not connect, sign in, or arm anything.  The caller must hand it an
+* It does not connect, call MT5 login, or arm anything. The caller must hand it an
   adapter that is already connected and already armed by an explicit operator
   confirmation, because arming is a decision, not a side effect of starting a
   runner.

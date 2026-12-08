@@ -5,10 +5,9 @@ which installed MT5 terminal and which account AXIOM-FOREX may use, plus the
 operator's explicit permission for live execution. They are validated before
 any connection attempt and they never carry the password: a remembered value
 lives in the operating-system credential vault, keyed by terminal/server/login.
-Normal Connect never reads it. Setup may accept transient password material for
-one explicit selected-terminal sign-in request and may write it to that vault
-only after the operator selects Remember password securely. The separately
-confirmed selected-terminal account switch is the only runtime vault read.
+Normal Connect never reads it. Setup is attach-only and never accepts, reads,
+or writes password material. A separately guarded lower-level account-switch
+boundary is the only runtime vault read; it is not a Setup browser flow.
 
 The password entry name deliberately includes the login and server, so a token
 saved for one account can never be silently reused for another.
@@ -165,7 +164,7 @@ class MT5Settings:
     #: Require an already-running terminal session. Ordinary Connect never supplies
     #: a login or password. ``True`` is the only execution-safe value; ``False``
     #: is still parsed for backward compatibility, but the adapter refuses it.
-    #: Setup's separate selected-terminal sign-in and configured-account switch
+    #: Setup's attach/confirm flow and any lower-level guarded maintenance path
     #: are explicit local boundaries, not a relaxation of this profile invariant.
     use_existing_session: bool = True
     #: Optional declaration of the account this deployment is validated for.
@@ -342,7 +341,7 @@ class MT5Settings:
             if _is_path(self.terminal_path)
             else str(self.terminal_path),
             "server": self.server,
-            "account_login": int(self.account_login),
+            "account_login": mask_account_login(self.account_login),
             "mode": self.mode_value,
             "trading_enabled": self.trading_enabled,
             "symbol_suffix": self.symbol_suffix,
@@ -433,10 +432,9 @@ class MT5PasswordStore:
       *before* the value is even validated;
     * nothing here returns the value to a UI/report: :meth:`status` reports a
       boolean and a fixed mask. The narrow :meth:`secret_for_login` accessor is
-      reserved for the separately confirmed selected-terminal account-switch
-      boundary; Setup may save a user-entered transient secret through the same
-      vault after explicit Remember password securely consent. Ordinary Connect
-      relies on the terminal's existing session.
+      reserved for a separately guarded lower-level account-switch boundary;
+      Setup never reads or writes it. Ordinary Connect and Setup attach both rely
+      on the terminal's existing session.
     """
 
     settings: MT5Settings
@@ -574,10 +572,9 @@ class MT5PasswordStore:
         """Read the password for one explicit, audited configured-account switch.
 
         This is the only vault read in the runtime path. Ordinary Connect never
-        calls it; the selected-terminal switch calls it only after its worker,
-        process, exposure, recovery, and durable-approval guards pass. Setup's
-        transient-password Connect path receives its one-use value directly and
-        does not read it here. A value is never returned to an interface,
+        calls it; the separately guarded lower-level switch calls it only after
+        its worker, process, exposure, recovery, and durable-approval guards
+        pass. Setup does not read it. A value is never returned to an interface,
         included in an audit payload, or retained after the official ``login``
         call that consumes it.
         """
@@ -691,9 +688,8 @@ def mt5_settings_document(settings: MT5Settings) -> dict[str, Any]:
         "protective_stops": dict(settings.protective_stop_view()),
         "timeout_ms": settings.timeout_ms,
         "note": (
-            "No secret belongs in this file. Setup may use a password transiently "
-            "for one selected-terminal sign-in and may remember it only in the "
-            "operating-system credential vault after explicit opt-in. "
+            "No secret belongs in this file. Setup attaches only to the account "
+            "already open in the selected terminal and never accepts password material. "
             "`protective_stops` maps a pair to a distance *with its unit*, e.g. "
             '{"EUR/USD": "20 pips"}; a live entry for a pair with no usable distance '
             "is refused rather than sent unprotected.  The older single "

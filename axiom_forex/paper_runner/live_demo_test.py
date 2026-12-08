@@ -523,7 +523,7 @@ class DemoExecutionTest:
                 DemoBlocker(
                     "mt5_not_connected",
                     "The MetaTrader 5 terminal is not connected.",
-                    "Press Connect and sign in to the terminal that holds your demo account.",
+                    "Open the intended demo account inside MetaTrader 5, then attach and confirm it in Setup.",
                 )
             )
         elif not account.get("confirmed"):
@@ -532,7 +532,7 @@ class DemoExecutionTest:
                     ACCOUNT_UNKNOWN,
                     "The terminal did not confirm the account type "
                     f"(reported: {account.get('mode') or 'nothing'}).",
-                    "A demo test needs MT5 to say DEMO. Sign in again and reconnect.",
+                    "A demo test needs MT5 to say DEMO. Select the intended demo account inside MetaTrader 5 and attach again.",
                 )
             )
         elif not account.get("is_demo"):
@@ -541,7 +541,7 @@ class DemoExecutionTest:
                     ACCOUNT_NOT_DEMO,
                     f"The connected account is {account.get('mode')}, not DEMO. This test "
                     "refuses to send to anything else.",
-                    "Sign the terminal in to your demo account. Nothing on this page can "
+                    "Select your demo account inside MetaTrader 5. Nothing on this page can "
                     "override that check.",
                 )
             )

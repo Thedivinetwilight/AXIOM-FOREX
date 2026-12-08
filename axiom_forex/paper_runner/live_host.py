@@ -8,7 +8,7 @@ submitted as small callables.
 
 What it will not do
 -------------------
-* It does not connect, sign in, arm, or change the execution mode.  It starts
+* It does not connect, call MT5 login, arm, or change the execution mode. It starts
   only when the adapter is already connected **and** armed by an explicit
   operator decision, and the mode object it is given already says LIVE and
   confirmed.

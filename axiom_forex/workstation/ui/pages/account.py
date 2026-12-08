@@ -4,7 +4,7 @@ Three full-width sections, in the order the operator needs them: the detected
 account, verified forex pairs that can be observed (each with its reason when it
 cannot), and the single confirmation that closes setup.
 
-The transient sign-in form lives only on the Setup page. Nothing here switches an
+The attach/confirm flow lives only on the Setup page. Nothing here switches an
 account, asks for credentials, reads a balance, or changes execution mode; the
 picker only offers symbols the terminal described with both currency legs under
 the broker's own name.
@@ -71,19 +71,25 @@ def _account_section(ctx: Any) -> str:
                     "This is the offline simulator: start the preview to see sample values, or "
                     "launch on the Windows machine without --simulate to read the real terminal."
                     if sample
-                    else "Connect to the terminal first. Use MT5 connection setup for an "
-                    "explicit selected-terminal sign-in request; this page never asks for credentials."
+                    else "Connect to the terminal first. Use Setup to attach to the account "
+                    "already open in one selected terminal; this page never asks for credentials."
                 ),
-                actions=action_form(
-                    "connect",
-                    ctx.action_nonce,
-                    "Start the simulator preview (not MT5)" if sample else "Connect to MetaTrader 5",
-                    tone="primary",
+                actions=(
+                    action_form(
+                        "connect",
+                        ctx.action_nonce,
+                        "Start the simulator preview (not MT5)",
+                        tone="primary",
+                    )
+                    if sample
+                    else button_link(
+                        "/setup", "Connect to the account already open in MT5", tone="primary"
+                    )
                 )
                 + button_link("/setup", "Setup steps", small=True),
             ),
             tools=chip("Not connected", "muted"),
-            note="What the terminal reports. Setup owns the narrow selected-terminal sign-in "
+            note="What the terminal reports. Setup owns the selected-terminal attach/confirm "
             "flow; this page never accepts credentials, switches an account, or changes mode.",
             id="account",
         )

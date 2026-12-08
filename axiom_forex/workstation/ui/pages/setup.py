@@ -1,10 +1,10 @@
-"""Institutional MT5 workstation setup and explicit local sign-in.
+"""Institutional MT5 workstation setup through an attach/confirm flow.
 
-This page is intentionally the only browser surface that can carry transient MT5
-password material.  It keeps discovery, terminal selection, non-secret profile
-persistence, optional OS-vault storage, and selected-terminal readback in one
-operator-visible sequence.  Nothing here arms an execution route or sends an
-order.
+Setup never accepts an MT5 password, server, or account number from the browser.
+The operator chooses one already-running process, AXIOM reads the identity that
+terminal already has open, displays only a masked account, and requires a second
+explicit confirmation before it saves a non-secret profile. Nothing on this page
+arms execution, starts LIVE work, switches accounts, or sends an order.
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ from ..components import (
     chip_row,
     deck,
     facts,
-    field,
     notice,
     page_head,
     readout,
@@ -32,19 +31,14 @@ from ..format import attr as hattr
 
 
 _STATE_TONE = {
+    "attached": "paper",
     "connected": "ok",
-    "saved": "paper",
     "refused": "warn",
 }
 
 
 def _initialize_diagnostic_detail(result: Mapping[str, Any]) -> str:
-    """Format only the bounded MT5 attach evidence accepted by Setup.
-
-    Rebuilding the diagnostic here is defense in depth for render callers: this
-    page never treats arbitrary error text as safe, even when a test or another
-    in-process caller constructs its view directly.
-    """
+    """Format only the bounded MT5 attach evidence accepted by Setup."""
 
     if str(result.get("reason") or "") != "mt5_initialize_refused":
         return ""
@@ -92,22 +86,22 @@ def _state_notice(setup: Mapping[str, Any]) -> str:
         return ""
     reason = str(result.get("reason") or "")
     title = {
+        "attached": "Observed identity awaits confirmation",
         "connected": "Identity verified on the selected terminal",
-        "saved": "Connection profile saved",
         "refused": "Setup request was refused",
     }.get(state, "Setup status")
     detail = {
-        "connected": (
-            "The terminal read back the configured server and masked account identity. "
-            "Execution remains separate: PAPER is active and nothing was armed."
+        "attached": (
+            "AXIOM read the identity already open in the selected terminal. "
+            "Review the masked account and explicitly confirm before any profile is saved."
         ),
-        "saved": (
-            "The local profile contains only terminal path, server, account number, "
-            "and observe-only settings. It contains no password."
+        "connected": (
+            "The selected terminal passed a fresh process and exact identity recheck. "
+            "Execution remains separate: PAPER is active and nothing was armed."
         ),
         "refused": (
             "AXIOM left the connection unverified. Resolve the named safety condition, "
-            "then make a new explicit request."
+            "then make a new explicit attach request."
         ),
     }.get(state, "")
     if reason:
@@ -120,12 +114,17 @@ def _profile_summary(setup: Mapping[str, Any]) -> str:
     profile = dict(setup.get("profile") or {})
     configured = bool(profile.get("configured"))
     terminal = str(setup.get("selected_terminal") or "")
-    vault = dict(setup.get("vault") or {})
-    observation = dict(setup.get("observed_identity") or {})
-    source = "Connected" if setup.get("connected") else "Profile saved" if configured else "Not configured"
+    pending = bool(setup.get("confirmation_required"))
+    source = (
+        "Connected"
+        if setup.get("connected")
+        else "Confirmation required"
+        if pending
+        else "Profile saved"
+        if configured
+        else "Not configured"
+    )
     account = str(profile.get("account") or "not saved")
-    if observation and not setup.get("connected"):
-        source = "Last sign-in not verified"
     return deck(
         "MT5 connection control",
         id="connection-control",
@@ -135,12 +134,12 @@ def _profile_summary(setup: Mapping[str, Any]) -> str:
         readouts=(
             readout("Terminal", escape(terminal or "Select a running terminal"), small=True),
             readout("Broker server", escape(str(profile.get("server") or "not saved")), small=True),
-            readout("Account", escape(account), small=True),
+            readout("Saved account", escape(account), small=True),
             readout(
-                "Secure vault",
-                "available" if vault.get("available") else "unavailable",
-                foot="optional; never plaintext",
-                tone="ok" if vault.get("available") else "warn",
+                "Attach flow",
+                "confirm identity" if pending else "ready to attach",
+                foot="existing terminal session only",
+                tone="paper" if pending else "ok",
                 small=True,
             ),
         ),
@@ -179,14 +178,14 @@ def _installed_terminals(terminal: Mapping[str, Any]) -> str:
         "Installed terminals",
         body,
         id="installed-terminals",
-        note="This inventory is separate from the sign-in target list below.",
+        note="This inventory is separate from the attach target list below.",
     )
 
 
 def _candidate_detail(item: Mapping[str, Any]) -> str:
     state = str(item.get("state") or "")
     if item.get("ambiguous"):
-        return "This target is ambiguous: more than one process shares this executable path. AXIOM refuses to guess which one would receive the sign-in."
+        return "This target is ambiguous: more than one process shares this executable path. AXIOM refuses to guess which one it would attach to."
     if not item.get("path_known", True):
         return "Windows could not provide this process executable path, so it cannot be targeted safely."
     if state == "not_running":
@@ -270,38 +269,39 @@ def _terminal_picker(ctx: Any, terminal: Mapping[str, Any]) -> str:
     else:
         controls = notice(
             "No selectable running terminal",
-            "A terminal must be running with one readable, unique executable path before Setup can connect.",
+            "A terminal must be running with one readable, unique executable path before Setup can attach.",
             tone="warn",
         )
     return section(
         "Running MetaTrader 5 terminals",
         running_table + "<div class='actions' style='margin-top:12px'>" + controls + "</div>" + notes,
         id="running-terminals",
-        note="Selection records process evidence for this workstation lifetime only. It does not connect, sign in, arm, or trade.",
+        note="Selection records process evidence for this workstation lifetime only. It does not attach, arm, switch accounts, or trade.",
     )
 
 
 def _connection_form(ctx: Any, setup: Mapping[str, Any]) -> str:
     profile = dict(setup.get("profile") or {})
-    vault = dict(setup.get("vault") or {})
     selected = str(setup.get("selected_terminal") or "")
     connected = bool(setup.get("connected"))
+    pending = bool(setup.get("confirmation_required"))
+    configured = bool(profile.get("configured"))
     if bool(setup.get("simulation")):
         return section(
-            "Connection profile",
+            "Attach an existing terminal session",
             notice(
-                "The simulator has no MetaTrader 5 sign-in",
-                "Start the workstation on the local Windows machine with MetaTrader 5 to use this form. The simulator never accepts a real terminal password.",
+                "The simulator has no MetaTrader 5 terminal",
+                "Start the workstation on the local Windows machine with MetaTrader 5 to attach an already-open account. The simulator accepts no broker identity fields.",
                 tone="warn",
             ),
             id="connection-profile",
         )
     if connected:
         return section(
-            "Connection profile",
+            "Attach an existing terminal session",
             notice(
                 "Selected terminal is connected",
-                "Disconnect before changing server, account, or terminal. Connect did not arm AXIOM and did not place an order.",
+                "Disconnect before selecting another process. Connecting did not arm AXIOM, switch accounts, or place an order.",
                 tone="ok",
             ),
             id="connection-profile",
@@ -309,88 +309,66 @@ def _connection_form(ctx: Any, setup: Mapping[str, Any]) -> str:
     selected_note = (
         f"Selected running terminal: {escape(selected)}."
         if selected
-        else "Select one currently running terminal above before saving or connecting."
+        else "Select one currently running terminal above before attaching."
     )
-    vault_note = (
-        "If selected, Remember password writes only to the operating-system credential vault."
-        if vault.get("available")
-        else "The credential vault is unavailable. You may connect without remembering; selecting Remember will be refused with no plaintext fallback."
-    )
-    # Password material is intentionally blank on every render.  The server never
-    # reflects the submitted value, including after a failed login.
+    if pending:
+        action_label = "Confirm observed identity and reconnect" if configured else "Confirm observed identity and save profile"
+        form = (
+            "<form class='form' method='post' action='/actions/connect'>"
+            f"<input type='hidden' name='nonce' value='{hattr(ctx.action_nonce)}'>"
+            "<input type='hidden' name='setup_intent' value='confirm'>"
+            "<div class='field check-field'><label for='attach-confirmation'>"
+            "<input id='attach-confirmation' name='attach_confirmation' type='checkbox' value='1' required> "
+            "I confirm that the masked identity above is the account already open in this selected terminal."
+            "</label><span class='hint'>Confirmation reattaches and revalidates the same process and identity. It never signs in, switches accounts, arms execution, or submits an order.</span></div>"
+            "<div class='actions'><button class='btn btn--primary' type='submit'>"
+            + escape(action_label)
+            + "</button></div></form>"
+        )
+        return section(
+            "Confirm existing terminal identity",
+            form,
+            id="connection-profile",
+            note="No profile is saved until this second explicit confirmation passes its fresh process and identity checks.",
+        )
     form = (
-        "<form class='form' method='post' action='/actions/connect' autocomplete='off'>"
+        "<form class='form' method='post' action='/actions/connect'>"
         f"<input type='hidden' name='nonce' value='{hattr(ctx.action_nonce)}'>"
-        "<div class='form-row'>"
-        + field(
-            "mt5_server",
-            "Broker server",
-            value=str(profile.get("server") or ""),
-            placeholder="Broker server name",
-            hint="Saved locally as a non-secret connection setting. Exact readback is required after sign-in.",
-            required=True,
-        )
-        + field(
-            "mt5_account_number",
-            "Account number",
-            kind="text",
-            value="",
-            placeholder="Account number",
-            hint="Saved locally, but always masked in workstation status displays.",
-            required=True,
-            field_id="mt5-account-number",
-        )
-        + field(
-            "mt5_password",
-            "Terminal password",
-            kind="password",
-            value="",
-            placeholder="Enter only to connect",
-            hint="Used only for this local request. Never displayed, logged, or written to settings.",
-            field_id="mt5-password",
-        )
-        + "</div>"
-        + "<div class='field'><label for='mt5-profile-mode'>Local execution setting</label>"
-        + "<select id='mt5-profile-mode' name='mt5_profile_mode'>"
-        + "<option value='OBSERVE_ONLY'" + (" selected" if str(profile.get("mode") or "") == "OBSERVE_ONLY" else "") + ">Observe only — LIVE cannot be enabled from this profile</option>"
-        + "<option value='TRADING_ENABLED'" + (" selected" if str(profile.get("mode") or "") == "TRADING_ENABLED" else "") + ">Trading eligible — still requires separate LIVE review and arming</option>"
-        + "</select><span class='hint'>This saved non-secret setting does not place an order, change the active execution mode, or arm a session.</span></div>"
-        + field(
-            "remember_password",
-            "Remember password securely",
-            kind="checkbox",
-            value="",
-            hint=vault_note,
-            field_id="remember-password",
-        )
-        + "<p class='inline-note'><strong>Selected terminal binding.</strong> "
+        "<div class='inline-note'><strong>Attach only.</strong> "
         + selected_note
-        + " AXIOM rechecks process evidence before and after sign-in."
-        + "</p><div class='actions'>"
-        "<button class='btn' type='submit' name='setup_intent' value='save'>Save connection profile</button>"
-        "<button class='btn btn--primary' type='submit' name='setup_intent' value='connect'>Connect to selected terminal</button>"
-        "</div></form>"
+        + " AXIOM reads the server and account currently open in MetaTrader 5; it does not ask for them, authenticate, or change them.</div>"
+        + "<div class='actions'><button class='btn btn--primary' type='submit' name='setup_intent' value='attach'>"
+        "Connect to the account already open in MT5</button></div></form>"
     )
     return section(
-        "Connection profile & sign-in",
+        "Attach an existing terminal session",
         form,
         id="connection-profile",
-        note="Save requires the password field to stay blank and writes non-secret settings only. Connect uses the masked-password field for that one request and keeps execution in PAPER mode.",
+        note="Attach shows only a masked identity first. You must explicitly confirm it before AXIOM saves a new non-secret profile. A different saved identity must be changed inside MetaTrader 5, then attached again.",
     )
 
 
 def _observed_identity(setup: Mapping[str, Any]) -> str:
-    observed = dict(setup.get("observed_identity") or {})
+    pending = dict(setup.get("pending_identity") or {})
+    observed = pending or dict(setup.get("observed_identity") or {})
     if not observed:
         return section(
             "Observed identity readback",
             notice(
-                "No sign-in readback yet",
-                "After a Connect request, this panel shows only the selected terminal, broker server, and masked account identity that MetaTrader 5 reported. AXIOM refuses success on a mismatch or uncertainty.",
+                "No attach readback yet",
+                "After an Attach request, this panel shows only the selected terminal, broker server, and masked account identity that MetaTrader 5 already reported. AXIOM refuses ambiguity, mismatch, or uncertainty.",
                 tone="info",
             ),
             id="identity-readback",
         )
+    verification = (
+        "awaiting confirmation"
+        if pending
+        else "connected"
+        if setup.get("connected")
+        else "not accepted"
+    )
+    verification_tone = "paper" if pending else "ok" if setup.get("connected") else "warn"
     return section(
         "Observed identity readback",
         facts(
@@ -398,61 +376,11 @@ def _observed_identity(setup: Mapping[str, Any]) -> str:
                 ("Selected terminal", escape(str(observed.get("terminal") or "not available"))),
                 ("Observed server", escape(str(observed.get("server") or "not available"))),
                 ("Observed account", escape(str(observed.get("account") or "not available"))),
-                ("Verification", chip("connected" if setup.get("connected") else "not accepted", "ok" if setup.get("connected") else "warn")),
+                ("Verification", chip(verification, verification_tone)),
             ]
         ),
         id="identity-readback",
-        note="Full account numbers and password material are never displayed in this panel.",
-    )
-
-
-def _vault_section(setup: Mapping[str, Any]) -> str:
-    vault = dict(setup.get("vault") or {})
-    available = bool(vault.get("available"))
-    saved = bool(vault.get("saved_this_process"))
-    body = facts(
-        [
-            ("Storage backend", escape(str(vault.get("backend") or "unavailable"))),
-            ("Availability", chip("available" if available else "unavailable", "ok" if available else "warn")),
-            ("Plaintext fallback", chip("never", "ok")),
-            (
-                "This Setup session",
-                chip("remembered securely" if saved else "not checked", "ok" if saved else "muted"),
-            ),
-        ]
-    ) + "<p class='inline-note'><strong>Vault boundary.</strong> " + escape(
-        str(vault.get("note") or "")
-    ) + "</p>"
-    return section(
-        "Credential vault",
-        body,
-        id="credential-vault",
-        note="AXIOM does not inspect existing vault entries while rendering Setup. Remembering requires an explicit checked box on a Connect request.",
-    )
-
-
-def _guarded_switch(ctx: Any, setup: Mapping[str, Any]) -> str:
-    terminals = dict(setup.get("terminals") or {})
-    phrase = str(terminals.get("switch_confirmation_phrase") or "")
-    if not phrase or not dict(setup.get("profile") or {}).get("configured"):
-        return ""
-    fields = (
-        "<div class='field'><label for='switch-confirmation'>Type confirmation phrase</label>"
-        f"<input id='switch-confirmation' name='switch_confirmation' autocomplete='off' required placeholder='{hattr(phrase)}'>"
-        "<span class='hint'>Uses a matching credential already in the OS vault. It does not use the browser password field above.</span></div>"
-    )
-    return section(
-        "Guarded configured-account switch",
-        "<p class='inline-note'><strong>Separate safety route.</strong> This legacy guarded switch remains available only for the already-saved configured account, a uniquely selected terminal, and an idle/no-exposure state. It invalidates approvals and does not arm or send an order.</p>"
-        + action_form(
-            "switch-configured-account",
-            ctx.action_nonce,
-            "Switch to configured account",
-            tone="danger",
-            fields=fields,
-            title="Requires exact phrase and all selected-terminal safety checks",
-        ),
-        id="guarded-switch",
+        note="The full account number, terminal path, and all credential material are never displayed in this panel.",
     )
 
 
@@ -461,18 +389,18 @@ def render_setup(ctx: Any) -> str:
     terminal = dict(setup.get("terminals") or (ctx.extra or {}).get("terminal_choice") or {})
     wizard = dict(ctx.wizard.view())
     profile = dict(setup.get("profile") or {})
-    vault = dict(setup.get("vault") or {})
+    pending = bool(setup.get("confirmation_required"))
     badges = chip_row(
         (
             chip("CONNECTED" if setup.get("connected") else "DISCONNECTED", "ok" if setup.get("connected") else "muted", dot=True),
             chip("PROFILE SAVED" if profile.get("configured") else "PROFILE REQUIRED", "paper" if profile.get("configured") else "warn"),
-            chip("VAULT AVAILABLE" if vault.get("available") else "VAULT UNAVAILABLE", "ok" if vault.get("available") else "warn"),
+            chip("CONFIRM IDENTITY" if pending else "ATTACH ONLY", "paper" if pending else "ok"),
         )
     )
     head = page_head(
         "Connectivity",
-        "MetaTrader 5 connection setup",
-        "Select one terminal that is already running, save the non-secret profile through AXIOM, then connect with an exact selected-terminal identity readback. Connection never authorizes execution.",
+        "Connect to the account already open in MT5",
+        "Select one terminal that is already running. AXIOM reads its existing identity, shows a masked account, and saves a non-secret profile only after your explicit confirmation. Connection never authorizes execution.",
         badges=badges,
         actions=button_link("/account", "Review account", small=True)
         + button_link("/mode", "Execution mode", small=True),
@@ -480,18 +408,16 @@ def render_setup(ctx: Any) -> str:
     main = (
         _profile_summary(setup)
         + _terminal_picker(ctx, terminal)
-        + _connection_form(ctx, setup)
         + _observed_identity(setup)
-        + _guarded_switch(ctx, setup)
+        + _connection_form(ctx, setup)
     )
     aside = (
         _installed_terminals(terminal)
-        + _vault_section(setup)
         + section(
             "Machine readiness",
             _machine_checks(wizard),
             id="machine-readiness",
-            note="Resolve machine blockers independently. AXIOM never installs packages, starts a terminal, or changes Windows permissions from this page.",
+            note="Resolve machine blockers independently. AXIOM never installs packages, starts a terminal, changes Windows permissions, signs in, or changes an MT5 account from this page.",
         )
         + section(
             "Execution boundary",
@@ -499,12 +425,13 @@ def render_setup(ctx: Any) -> str:
                 [
                     ("Connection", "selected terminal observation and identity readback"),
                     ("Execution mode", chip(str(ctx.execution_mode.get("mode") or "PAPER"), "paper")),
-                    ("Arming", chip("not changed by Connect", "ok")),
+                    ("Arming", chip("not changed by attach", "ok")),
+                    ("Account switching", chip("only inside MetaTrader 5", "ok")),
                     ("Order placement", chip("not available from Setup", "ok")),
                 ]
             ),
             id="execution-boundary",
-            note="PAPER/LIVE choice, approval, arming, and order workflows stay separate from terminal sign-in.",
+            note="PAPER/LIVE choice, approval, arming, and order workflows stay separate from terminal attachment.",
         )
     )
     return head + workgrid(main, aside)

@@ -86,7 +86,7 @@ FIXES: dict[str, tuple[str, str]] = {
     "live_autopilot_unavailable": ("Open the paper command center", "/autopilot"),
     "terminal_not_connected": ("Connect to MT5 explicitly", "/setup"),
     "live_mode_not_confirmed": ("Confirm LIVE mode", "/mode"),
-    "real_account_required": ("Sign in to the declared REAL account", "/setup"),
+    "real_account_required": ("Select the declared REAL account inside MT5", "/setup"),
     "account_identity_mismatch": ("Check the declared account", "/live#local-settings"),
     "scalper_settings_missing": ("Complete the local LIVE settings", "/live#local-settings"),
     "scalper_settings_schema_invalid": ("Repair the local LIVE settings", "/live#local-settings"),

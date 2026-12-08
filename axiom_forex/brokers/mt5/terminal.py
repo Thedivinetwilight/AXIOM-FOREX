@@ -7,8 +7,9 @@ missing function, a wrong-shaped result, or a terminal error becomes a typed
 refusal instead of an exception escaping the trading path.
 
 Nothing here sends or modifies an order. It reads terminal status, symbols, and
-market data; one narrow selected-terminal method also performs the explicit
-Setup sign-in request and requires exact post-login identity readback.
+market data; its attach-only primitive reads a selected already-running terminal
+without credentials or account mutation so Setup can confirm that existing
+identity before writing a profile.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from app.data.models import ForexQuote
 from app.universe.specs import CurrencyPairSpec
 
-from ...config.mt5 import MT5Settings
+from ...config.mt5 import MT5Settings, mask_account_login
 
 
 # -- bounded API diagnostics -------------------------------------------------
@@ -493,9 +494,9 @@ class MT5TerminalStatus:
             "terminal_name": self.terminal_name,
             "path_configured": self.path_configured,
             "server": self.server,
-            "account_login": self.account_login,
+            "account_login": mask_account_login(self.account_login),
             "account_server": self.account_server,
-            "account_name": self.account_name,
+            "account_name": "<withheld>" if self.account_name else "",
             "account_currency": self.account_currency,
             "currency_digits": self.currency_digits,
             "trade_mode": self.trade_mode,
@@ -506,20 +507,46 @@ class MT5TerminalStatus:
             "margin_mode_name": self.margin_mode_name,
             "leverage": self.leverage,
             "fifo_close": self.fifo_close,
-            "balance": self.balance,
-            "equity": self.equity,
-            "margin": self.margin,
-            "margin_free": self.margin_free,
-            "margin_level": self.margin_level,
-            "margin_so_call": self.margin_so_call,
-            "margin_so_so": self.margin_so_so,
+            # Raw balance/equity/margin values are execution-account facts, not
+            # browser/log/audit data. Consumers may report that they were withheld
+            # but cannot reconstruct a brokerage balance from a status payload.
+            "balance_reporting": "withheld",
             "error_code": self.error_code,
             "error_text": self.error_text,
             "module_version": self.module_version,
             "terminal_pid": self.terminal_pid,
-            "path": self.path,
+            "path": "<local-terminal-path>" if self.path else "",
             "source": "mt5_terminal_info",
         }
+
+
+@dataclass(frozen=True)
+class MT5AttachTarget:
+    """A path-only target for reading an already-open terminal identity.
+
+    This is deliberately *not* a connection profile.  Before Setup has read and
+    confirmed the account that MT5 already selected, there is no server/login
+    identity AXIOM is allowed to declare or persist.  The object carries only
+    the executable path and timeout needed for ``initialize(path=...)`` and can
+    never be used by :meth:`MT5Terminal.connect` or a login method.
+    """
+
+    terminal_path: str
+    timeout_ms: int = 60_000
+
+    def validate(self):
+        """Validate only the attach target, never invent an account identity."""
+
+        # Reuse the profile's path/timeout validator with inert internal values.
+        # Those values never leave this method, are never passed to MT5, and are
+        # never a profile candidate; the returned result proves only that the
+        # selected executable can be an already-running attach target.
+        return MT5Settings(
+            terminal_path=str(self.terminal_path or ""),
+            server="AXIOM_ATTACH_ONLY",
+            account_login=1,
+            timeout_ms=self.timeout_ms,
+        ).validate()
 
 
 class MT5Terminal:
@@ -527,7 +554,7 @@ class MT5Terminal:
 
     def __init__(
         self,
-        settings: MT5Settings,
+        settings: MT5Settings | MT5AttachTarget,
         *,
         module: Any,
         clock: Any | None = None,
@@ -593,15 +620,50 @@ class MT5Terminal:
         if not bool(getattr(candidate, "selectable", False)):
             raise MT5TerminalUnavailable("mt5_terminal_path_unavailable")
 
+    @classmethod
+    def attach_existing_session(
+        cls,
+        *,
+        terminal_path: str,
+        module: Any,
+        timeout_ms: int = 60_000,
+        clock: Any | None = None,
+        process_lister: Callable[[], Iterable[Any]] | None = None,
+    ) -> tuple["MT5Terminal", MT5TerminalStatus]:
+        """Read the identity of one already-running terminal without login.
+
+        Setup uses this only before an operator has confirmed a profile.  It
+        proves the selected process, calls the official API's ``initialize``
+        against that exact path, and reads the terminal's existing account.  It
+        has no server/login/password argument and never invokes ``MT5.login``.
+        The caller owns the returned terminal briefly and must disconnect it
+        after its readback; it cannot call :meth:`connect` because its settings
+        are path-only rather than a validated profile.
+        """
+
+        terminal = cls(
+            MT5AttachTarget(terminal_path=str(terminal_path or ""), timeout_ms=timeout_ms),
+            module=module,
+            clock=clock,
+            process_lister=process_lister,
+        )
+        try:
+            status = terminal._connect_existing_terminal()
+        except Exception:
+            terminal.disconnect()
+            raise
+        return terminal, status
+
     def _connect_existing_terminal(self) -> MT5TerminalStatus:
         """Attach to the proven already-running process and read its identity.
 
         This internal primitive deliberately does *not* authenticate or choose an
-        account.  ``connect()`` applies the normal configured-identity check on
-        top; the only other caller is the explicit account-switch boundary, which
-        must first read the currently selected terminal before it can safely ask
-        the official API to change anything.  Both paths retain the same
-        already-running and selected-path proof before ``initialize()``.
+        account. ``connect()`` applies the normal configured-identity check on
+        top; :meth:`attach_existing_session` uses it for path-only Setup identity
+        readback, and the explicit lower-level account-switch boundary uses it
+        before it can safely ask the official API to change anything. Every path
+        retains the same already-running and selected-path proof before
+        ``initialize()``.
         """
 
         result = self.settings.validate()
@@ -638,10 +700,11 @@ class MT5Terminal:
     def connect(self, *, password: str | None = None) -> MT5TerminalStatus:
         """Open the already-running terminal session.  Sends no order of any kind."""
 
+        if not isinstance(self.settings, MT5Settings):
+            raise MT5TerminalUnavailable("mt5_profile_required")
         if password:
-            # Ordinary Connect deliberately has no sign-in path. Setup uses the
-            # separate selected-terminal transient-login method, after its exact
-            # field, process-selection, and profile validation guards pass.
+            # Ordinary Connect and Setup attach are existing-session-only. No
+            # browser path may turn this wrapper into an MT5 sign-in surface.
             raise MT5TerminalUnavailable("mt5_existing_session_required")
         status = self._connect_existing_terminal()
         if status.account_login != int(self.settings.account_login):
@@ -668,45 +731,6 @@ class MT5Terminal:
         """
 
         return self._connect_existing_terminal()
-
-    def login_to_configured_identity(self, credential_material: Any) -> MT5TerminalStatus:
-        """Ask the already-attached terminal to sign in to this settings identity.
-
-        This narrow primitive exists for the local workstation Setup form.  It
-        accepts only opaque, transient material supplied by that form; account
-        and server come exclusively from :class:`MT5Settings`, and callers must
-        still prove selected-process binding before *and* after this call.  It
-        neither arms an adapter nor has any order surface.
-
-        The value is intentionally not retained on ``self`` and this method never
-        includes it in a refusal, status object, or audit view.
-        """
-
-        self._require_connection()
-        if not isinstance(credential_material, str) or not credential_material:
-            raise MT5TerminalUnavailable("mt5_login_material_missing")
-        try:
-            accepted = bool(
-                self.module.login(
-                    int(self.settings.account_login),
-                    credential_material,
-                    server=self.settings.server,
-                    timeout=int(self.settings.timeout_ms),
-                )
-            )
-        except Exception as exc:
-            raise MT5TerminalUnavailable("mt5_login_refused", type(exc).__name__) from exc
-        if not accepted:
-            code, text = self._last_error()
-            raise MT5TerminalUnavailable("mt5_login_refused", f"{code}:{text}")
-        status = self.status()
-        if not status.terminal_connected:
-            raise MT5TerminalUnavailable("mt5_terminal_not_connected")
-        if status.account_login != int(self.settings.account_login):
-            raise MT5TerminalUnavailable("mt5_login_identity_mismatch")
-        if status.account_server != self.settings.server:
-            raise MT5TerminalUnavailable("mt5_login_identity_mismatch")
-        return status
 
     def disconnect(self) -> None:
         if not self._connected:
@@ -767,7 +791,10 @@ class MT5Terminal:
             company=str(_field(account, "company", "") or _field(terminal, "company", "") or ""),
             terminal_name=str(_field(terminal, "name", "") or ""),
             path_configured=bool(str(self.settings.terminal_path).strip()),
-            server=str(self.settings.server),
+            # A pre-profile attach target intentionally has no declared server.
+            # The observed account_server below is the only identity fact Setup
+            # may use before the operator explicitly confirms a profile.
+            server=str(getattr(self.settings, "server", "") or ""),
             account_login=int(_field(account, "login", 0) or 0),
             account_server=str(_field(account, "server", "") or ""),
             account_name=str(_field(account, "name", "") or ""),

@@ -498,9 +498,9 @@ def collect_blockers(facts: PreflightFacts) -> list[LiveBlocker]:
                         "The connected terminal reports a different server than "
                         "mt5_settings.local.json names. AXIOM will not treat one account "
                         "as another.",
-                        "Return to MT5 connection setup, verify the selected terminal and "
-                        "server, then make a new explicit Connect request -- or correct the "
-                        "saved profile if that server is the one you meant.",
+                        "Change to the expected account/server inside MetaTrader 5, then "
+                        "return to Connect to the account already open in MT5 and attach "
+                        "again. Setup will not overwrite a different saved identity.",
                         category=CATEGORY_ACCOUNT,
                         where=WHERE_TERMINAL,
                     )

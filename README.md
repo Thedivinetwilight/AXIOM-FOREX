@@ -59,21 +59,21 @@ The `app/` package remains the strict M1 fail-closed safety/domain kernel. `axio
 
 ## MetaTrader 5
 
-[MetaTrader 5 integration](docs/MT5_INTEGRATION.md) replaces the generic external-broker placeholder with an adapter over the official `MetaTrader5` Python package and an installed terminal: terminal/account status, symbol discovery and broker-term cross-checks, bid/ask ticks and tick-built two-sided bars, account currency/leverage/margin reads, positions, order checks, market-deal submission, order/deal history, reconciliation, and restart recovery. The only secret is the terminal password: the exact local Setup Connect flow may use it transiently for one selected-terminal sign-in, and an explicit opt-in may remember it only in the operating-system credential vault. The local CLI (`python -m axiom_forex.cli mt5 --mt5-action set-password`) can also maintain that vault entry; no token field exists because MT5 has no separate API token. Live submission is off by default, requires an explicit local `TRADING_ENABLED` mode plus an in-process `arm_trading()` call naming the account, an allowed pre-trade decision, and an approved active strategy; nothing is sent on connect or at start, the durable order record is written before `order_send`, and an unknown outcome disarms trading and blocks further orders until reconciliation resolves it. A bounded session cycle (`python -m axiom_forex.cli mt5-session`) connects to the already-running terminal, detects and audits the account mode, and runs at most one gate-approved order. The default `SELECTED_ACCOUNT` policy routes only to the account the terminal has selected and AXIOM verified at Connect, demo or real, with the same adapter and workflow (`--mt5-account-mode-policy DEMO_ONLY` is an explicit opt-in for a demo-only run). Account mode is reported and audited but never substitutes for the separate trading-enabled setting; a terminal-side account identity change is shown in redacted form, clears account-scoped caches, immediately revokes the existing arm, and requires an explicit reconnect before any new authorization. AXIOM never silently adopts a changed account for execution. In the Windows Setup screen only, a fixed-phrase **Switch to configured account** action may make the one exception: it acts only on a uniquely selected already-running terminal, accepts no browser account/server/password fields, refuses active workers, broker positions/orders and unresolved recovery, obtains the configured vault secret only after those guards, and accepts success only after exact selected-terminal identity readback. It clears live/paper/scalper authority and writes an approval epoch, so signed authority created before an attempted switch cannot be reused. Before MT5 login it also proves any autonomous run state is stopped and resolved, then reserves the legacy run-state path for the current account; another account gets an opaque sibling path before the verified observation session is published, without moving, rewriting, or adopting the old state. Autonomous snapshots retain immutable run-bound identity rather than being relabeled from mutable terminal status. Order records and reconciliation are account-scoped, so no account's positions, reservations, risk state, or unresolved orders are reused by another. Reports redact the account identifier and never show balances, equity, or credentials. All tests use a fake `MetaTrader5` module: no real terminal, account, or credential is touched.
+[MetaTrader 5 integration](docs/MT5_INTEGRATION.md) replaces the generic external-broker placeholder with an adapter over the official `MetaTrader5` Python package and an installed terminal: terminal/account status, symbol discovery and broker-term cross-checks, bid/ask ticks and tick-built two-sided bars, account currency/leverage/margin reads, positions, order checks, market-deal submission, order/deal history, reconciliation, and restart recovery. The terminal password remains a credential-vault/CLI concern; the Windows Setup flow never requests, reads, or stores it. Setup is **attach-only**: choose one uniquely identified running terminal, attach to the account it already has open, review its masked identity, and explicitly confirm before AXIOM writes a first non-secret profile. AXIOM never calls MT5 `login()` or switches an account through Setup. A saved server/account mismatch is refused without overwrite; change the account inside MT5 and reconnect. Live submission is off by default, requires an explicit local `TRADING_ENABLED` mode plus an in-process `arm_trading()` call naming the account, an allowed pre-trade decision, and an approved active strategy; nothing is sent on attach or at start, the durable order record is written before `order_send`, and an unknown outcome disarms trading and blocks further orders until reconciliation resolves it. A bounded session cycle (`python -m axiom_forex.cli mt5-session`) connects to the already-running terminal, detects and audits the account mode, and runs at most one gate-approved order. The default `SELECTED_ACCOUNT` policy routes only to the account the terminal has selected and AXIOM verified at Connect, demo or real, with the same adapter and workflow (`--mt5-account-mode-policy DEMO_ONLY` is an explicit opt-in for a demo-only run). Account mode is reported and audited but never substitutes for the separate trading-enabled setting; a terminal-side identity change is shown in redacted form, clears account-scoped caches, immediately revokes the existing arm, and requires an explicit reconnect before any new authorization. AXIOM never silently adopts a changed account for execution. Order records and reconciliation are account-scoped, so no account's positions, reservations, risk state, or unresolved orders are reused by another. Reports redact the account identifier and never show balances, equity, or credentials. All tests use a fake `MetaTrader5` module: no real terminal, account, or credential is touched.
 
-For first-time workstation setup, the local **MT5 connection setup** page can save the non-secret terminal path, server, account number, and execution setting itself. It lists installed terminals separately from eligible running processes, never starts one, and uses a password only for one explicit local Connect request to the selected process. The password is neither rendered nor written to the settings file; **Remember password securely** is an explicit opt-in to the operating-system credential vault, with no plaintext fallback. A Connect result is accepted only after the selected terminal reads back the exact server and a masked configured account. It remains separate from PAPER/LIVE choice, review, arming, and any order workflow.
+For first-time workstation setup, the local **Connect to the account already open in MT5** page lists installed terminals separately from eligible running processes and never starts one. Attach reads the terminal-reported server and masked account; a separate explicit confirmation saves the resulting non-secret terminal path/server/account profile. It remains separate from PAPER/LIVE choice, review, arming, and every order workflow.
 
 ## Windows workstation (paper and live execution)
 
 `axiom_forex/workstation/` is a local interface over the paper platform and an
 already-running MetaTrader 5 terminal. It has no generic order-entry, arming,
 cancel/modify, account-target, or broker-settings form, no automatic reconnection, and no
-background polling. Setup contains two narrow, explicit identity boundaries: **Connect to
-selected terminal** accepts a transient password only with its exact profile fields, and **Switch
-to configured account** is fixed-phrase confirmed and uses only a matching vault entry. Neither
-is a generic account-target form; both are fail-closed behind selected-process and exact-readback
-checks, and the guarded switch additionally checks workers, exposure, recovery, and authority
-invalidation.
+background polling. Setup contains one explicit attach/confirm identity boundary:
+**Connect to the account already open in MT5** reads a uniquely selected running
+terminal's current identity and shows only a masked account. A second explicit
+confirmation is required before a first non-secret profile is saved. It accepts
+no account/server/password input, never invokes MT5 login, and never switches an
+account. Every process and exact-readback check fails closed.
 
 | Mode | What it does |
 | --- | --- |
@@ -84,10 +84,10 @@ Execution mode and account type are different things, and the interface never co
 them. The **mode** (paper/live) is your decision and is remembered in
 `execution_mode.local.json` beside your settings file. The **account type** (demo/real) and the
 **server** are read from the terminal and shown prominently. Ordinary observation Connect never
-logs in, picks a broker, or adopts a different terminal identity. The separate Setup Connect
-flow can sign in only to the selected running terminal using one explicit local request; it must
-read back the selected terminal's exact configured identity before AXIOM calls it connected. The
-separate guarded Setup switch remains vault-only and configured-target-only.
+logs in, picks a broker, or adopts a different terminal identity. Setup's attach/confirm flow
+uses only the selected running terminal's existing session, then repeats its exact process and
+identity checks before connecting it. A saved-profile mismatch must be corrected inside
+MetaTrader 5 and reattached; Setup never switches the account.
 
 ### Switching mode — the exact flow
 
@@ -187,9 +187,9 @@ monitoring page links there instead of restating a number.
 Every check is listed on the page with the step that clears it, and none of them touches the
 mode switch. Two commonly need real work:
 
-* `mt5_account_mismatch` / `mt5_server_mismatch` — MetaTrader 5 is signed in to a different
-  account or server than `mt5_settings.local.json` names. Sign in to the configured account
-  inside the terminal, then press Disconnect and Connect again. The identity check is **not**
+* `mt5_account_mismatch` / `mt5_server_mismatch` — MetaTrader 5 has a different account or
+  server open than `mt5_settings.local.json` names. Change to the configured account inside
+  the terminal, then press Disconnect and Connect again. The identity check is **not**
   relaxed: a different account is never treated as a match, and it is not the account the
   session confirmed either, so the order is refused on both counts.
 * `strategy_not_approved` — if a deployment attaches a strategy that is not approved and
@@ -222,25 +222,21 @@ mode switch. Two commonly need real work:
 2. Install MetaTrader 5 **from your broker** and open the terminal you intend to use. Leave it
    running. AXIOM never starts a terminal and never guesses between duplicate processes.
 
-3. Launch the workstation and open **MT5 connection setup**. Select exactly one eligible running
-   terminal, enter the broker server and account number, choose the local execution setting, and
-   press **Save connection profile**. AXIOM writes `mt5_settings.local.json` atomically beside the
-   launcher, using only allow-listed non-secret fields; no manual JSON editing is required.
+3. Launch the workstation and open **Connect to the account already open in MT5**. Select exactly
+   one eligible running terminal and press **Connect to the account already open in MT5**. AXIOM
+   attaches to that existing session only, reads the terminal-reported server and masked account,
+   and asks for a separate explicit confirmation. The page has no broker server, account number,
+   execution-mode, or password field.
 
-4. To sign in from Setup, enter the terminal password and press **Connect to selected terminal**.
-   The password is used for that local request only: it is not reflected in the page, logs,
-   settings file, recovery state, journal, report, or plaintext file. **Remember password
-   securely** is optional and stores it only in the operating-system credential vault. If that
-   vault is unavailable, AXIOM refuses the remember request and never falls back to plaintext.
-   Connection succeeds only after exact selected-process, server, and masked-account readback.
-
-   Choosing **Observe only** writes `OBSERVE_ONLY`; choosing **Trading eligible** writes
-   `TRADING_ENABLED`. This is an explicit local profile setting, but it does not switch the active
-   PAPER/LIVE mode, arm a session, or place an order. Leaving it observe-only keeps live mode
-   blocked with the reason listed on the Trading mode page. Replacing a saved profile is refused
-   while any paper/live runner, recovery, position, approval owner, or active terminal session
-   remains; once it is safe, AXIOM closes the old runtime, clears approvals and selection bindings,
-   forces PAPER, and builds only fresh profile-bound wiring.
+4. Confirm the masked identity. AXIOM repeats selected-process and exact-identity checks, then
+   writes `mt5_settings.local.json` atomically beside the launcher using only allow-listed
+   non-secret fields. A first profile is always `OBSERVE_ONLY`; this does not switch the active
+   PAPER/LIVE mode, arm a session, or place an order. If a saved profile names a different account
+   or server, AXIOM refuses to overwrite it: change the account inside MetaTrader 5 and attach
+   again. Replacing a saved profile is refused while any paper/live runner, recovery, position,
+   approval owner, or active terminal session remains; once it is safe, AXIOM closes the old
+   runtime, clears approvals and selection bindings, forces PAPER, and builds only fresh
+   profile-bound wiring.
 
 ### Launch
 
@@ -313,13 +309,15 @@ observation*, because only then has AXIOM actually read an account.
 1. **Check this machine** — Windows, Python ≥ 3.11, the `MetaTrader5` package, and the terminal
    are detected. If no profile exists, Setup stays repairable and names the next step instead of
    requiring a template file.
-2. **Select a running terminal and save the profile** — on **MT5 connection setup**, select one
-   unambiguous process, enter the server/account number and local execution setting, then save.
-   AXIOM writes only non-secret profile data and never launches a terminal.
-3. **Connect and verify identity** — enter the terminal password only in Setup when you explicitly
-   choose Connect. AXIOM binds the request to the selected running process and accepts it only
-   after exact server and masked-account readback. Connection never enables trading; the
-   execution mode is a separate decision.
+2. **Select a running terminal and attach** — on **Connect to the account already open in MT5**,
+   select one unambiguous process and attach to its existing session. AXIOM reads the terminal's
+   server and masked account; it accepts no browser server, account, or password field and never
+   launches a terminal.
+3. **Confirm and verify identity** — explicitly confirm the masked readback. AXIOM rebinds the
+   request to the selected running process, repeats exact server/account verification, and only
+   then writes a first non-secret observe-only profile. A saved-profile mismatch must be changed
+   inside MetaTrader 5 and attached again. Connection never enables trading; execution mode is a
+   separate decision.
 4. **Review the detected account** — broker/server, currency, leverage, margin accounting,
    account mode (demo or real, as *the terminal* reports it), terminal trading permission, and
    how many symbols are available. The login appears only as a short fingerprint; balances and
@@ -338,10 +336,10 @@ observation*, because only then has AXIOM actually read an account.
    listed explicitly (no order entry, no arming, no auto-reconnect) and a pointer to the
    Trading mode page where paper or live is chosen.
 
-If MetaTrader 5 is closed, the selected process cannot be proven, the sign-in cannot be
-verified, or the `MetaTrader5` package is missing, the explicit Setup **Connect** request fails
-with its reason. Nothing retries on its own, and pressing Disconnect stops the session until a
-new explicit request.
+If MetaTrader 5 is closed, the selected process cannot be proven, the existing-session
+attach cannot be verified, or the `MetaTrader5` package is missing, the explicit Setup Attach
+request fails with its reason. Nothing retries on its own, and pressing Disconnect stops the
+session until a new explicit request.
 
 ### What you are looking at
 
@@ -361,7 +359,7 @@ action. Work down the list and the page moves with you.
 
 | Step | What it does | The button |
 | --- | --- | --- |
-| 1 | Opens the selected-terminal profile and explicit identity-readback flow | **Open connection setup** |
+| 1 | Opens the selected-terminal profile and explicit identity-readback flow | **Open MT5 attachment** |
 | 2 | Chooses the forex symbols, verified from the terminal's own currency legs | **Select all verified forex pairs** (or *Choose individually*) |
 | 3 | Reads the terminal's own bars for those symbols and shows what it got, with a reason for anything unusable | the check runs on page load; **Re-check** refreshes it |
 | 4 | Evaluates the declared strategy catalog on that history | **Evaluate the strategies** |

@@ -269,7 +269,8 @@ def switch_world(*, positions=(), orders=(), credential_configured=True):
         module=fake,
         process_lister=lambda: [(101, TERMINAL_PATH)],
     )
-    chosen = source.terminals()["candidates"][0]["key"]
+    source.terminals()
+    chosen = source._candidates[0].key
     source.select_terminal(chosen)
     repository = ForexRepository(":memory:")
     audit = InMemoryAuditLog()
@@ -311,7 +312,8 @@ def assembled_switch_world(tmp_path, *, target_already_selected: bool = False):
         module=fake,
         process_lister=lambda: [(101, TERMINAL_PATH)],
     )
-    source.select_terminal(source.terminals()["candidates"][0]["key"])
+    source.terminals()
+    source.select_terminal(source._candidates[0].key)
     session = ObservationSession(source)
     mode = AssemblyMode()
     vault = AssemblyVault()
@@ -750,7 +752,7 @@ def test_live_assembly_isolates_autonomous_run_state_before_selected_terminal_lo
         close_assembled(session, live)
 
 
-def test_setup_switch_action_accepts_only_the_fixed_phrase_and_never_a_target_field(tmp_path):
+def test_setup_switch_route_is_retired_and_never_touches_the_guarded_adapter(tmp_path):
     fake, _source, session, mode, live = assembled_switch_world(tmp_path)
     app = WorkstationApp(
         wizard=SetupWizard(environment=SimpleNamespace(), session=session),
@@ -758,61 +760,27 @@ def test_setup_switch_action_accepts_only_the_fixed_phrase_and_never_a_target_fi
         settings=settings(),
     )
     try:
-        wrong = app.act(
-            "switch-configured-account",
+        for form in (
             {"nonce": [app.nonce], "switch_confirmation": ["wrong phrase"]},
-        )
-        assert int(wrong[0]) == 409
-        assert "No login was attempted" in wrong[2]
-        assert fake.initialize_calls == []
-        assert fake.login_calls == []
-
-        target_field = app.act(
-            "switch-configured-account",
-            {
-                "nonce": [app.nonce],
-                "switch_confirmation": ["SWITCH TO CONFIGURED MT5 ACCOUNT"],
-                "login": ["not-accepted"],
-            },
-        )
-        assert int(target_field[0]) == 400
-        assert fake.initialize_calls == []
-        assert fake.login_calls == []
-
-        server_field = app.act(
-            "switch-configured-account",
-            {
-                "nonce": [app.nonce],
-                "switch_confirmation": ["SWITCH TO CONFIGURED MT5 ACCOUNT"],
-                "server": ["not-accepted"],
-            },
-        )
-        assert int(server_field[0]) == 400
-        assert fake.initialize_calls == []
-        assert fake.login_calls == []
-
-        result = app.act(
-            "switch-configured-account",
             {
                 "nonce": [app.nonce],
                 "switch_confirmation": ["SWITCH TO CONFIGURED MT5 ACCOUNT"],
             },
-        )
-        assert int(result[0]) == 303
-        assert result[1] == "/setup"
-        assert "Configured account verified" in result[2]
-        assert session.connected is True
-        assert mode.mode == "PAPER"
-        assert fake.login_calls == [
-            {"login": TARGET_LOGIN, "server": TARGET_SERVER, "timeout": 60_000}
-        ]
+        ):
+            result = app.act("switch-configured-account", form)
+            assert int(result[0]) == 409
+            assert "inside metatrader 5" in result[2].lower()
+        assert session.connected is False
+        assert mode.mode == "LIVE"
+        assert fake.initialize_calls == []
+        assert fake.login_calls == []
         assert fake.send_requests == []
         assert fake.check_requests == []
     finally:
         close_assembled(session, live)
 
 
-def test_setup_switch_refuses_an_active_runner_before_any_terminal_or_vault_action(tmp_path):
+def test_retired_setup_switch_refuses_before_an_active_runner_or_terminal_action(tmp_path):
     fake, _source, session, mode, live = assembled_switch_world(tmp_path)
     app = WorkstationApp(
         wizard=SetupWizard(environment=SimpleNamespace(), session=session),
@@ -830,7 +798,7 @@ def test_setup_switch_refuses_an_active_runner_before_any_terminal_or_vault_acti
         )
 
         assert int(result[0]) == 409
-        assert "Stop the paper runner" in result[2]
+        assert "inside metatrader 5" in result[2].lower()
         assert fake.initialize_calls == []
         assert fake.login_calls == []
         assert mode.mode == "LIVE"

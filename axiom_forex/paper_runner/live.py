@@ -350,7 +350,7 @@ class LiveLeg:
                 LiveBlocker(
                     NOT_CONNECTED,
                     "The MT5 terminal is not connected.",
-                    "Press Connect and sign in to the terminal you want to trade.",
+                    "Open the intended account inside MetaTrader 5, then attach and confirm it in Setup.",
                 )
             )
             return tuple(blockers)
@@ -389,8 +389,8 @@ class LiveLeg:
                     ACCOUNT_MISMATCH,
                     "The account armed for trading is not the account the terminal has "
                     "selected now.",
-                    "Sign in to the intended account and connect again; the match is never "
-                    "relaxed to make an order possible.",
+                    "Change to the intended account inside MetaTrader 5 and attach again; "
+                    "the match is never relaxed to make an order possible.",
                 )
             )
         requirement = None
@@ -452,9 +452,9 @@ class LiveLeg:
                         account_reason,
                         f"This lane trades a verified real-money account only: "
                         f"{verdict.detail or 'the terminal did not identify it'}.",
-                        "Sign the terminal in to the exact real account this run was "
-                        "configured for, then connect again. AXIOM never switches "
-                        "accounts by itself.",
+                        "Select the exact real account this run was configured for inside "
+                        "MetaTrader 5, then attach again. AXIOM never switches accounts "
+                        "by itself.",
                     )
                 )
         if demo_test:
@@ -469,8 +469,8 @@ class LiveLeg:
                         DEMO_ACCOUNT_UNCONFIRMED,
                         "The terminal did not confirm the account type, so a demo test "
                         "cannot be sent.",
-                        "Sign in again and reconnect; only an account MT5 reports as DEMO "
-                        "is accepted.",
+                        "Select the intended demo account inside MetaTrader 5 and attach "
+                        "again; only an account MT5 reports as DEMO is accepted.",
                     )
                 )
             elif not bool(getattr(self.adapter, "account_is_demo", False)):
@@ -479,7 +479,7 @@ class LiveLeg:
                         DEMO_ACCOUNT_REQUIRED,
                         f"The connected account is {mode or 'not DEMO'}, not DEMO. A demo "
                         "execution test refuses to send to anything else.",
-                        "Sign the terminal in to a demo account. No setting on this page "
+                        "Select a demo account inside MetaTrader 5. No setting on this page "
                         "can override the check.",
                     )
                 )

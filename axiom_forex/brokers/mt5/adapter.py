@@ -48,6 +48,7 @@ from ...config.mt5 import (
     MT5Settings,
     MT5SettingsError,
     MT5TradingNotAuthorised,
+    mask_account_login,
     normalise_pair_key,
     parse_stop_distance,
 )
@@ -438,6 +439,28 @@ class MT5TradingAdapter:
         )
         problem: SelectionError | None = attach_path_problem(choice, info)
         return (problem.reason, problem.detail) if problem is not None else None
+
+    @staticmethod
+    def _selection_audit_view(binding: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Expose only safe selected-process facts outside the binding guard.
+
+        The private binding retains the executable path so order routes can prove
+        the official API did not attach elsewhere. Status/audit callers receive
+        a label, PID, and stable refusal category only; a local filesystem path
+        never crosses that boundary.
+        """
+
+        if not isinstance(binding, Mapping):
+            return {}
+        view: dict[str, Any] = {
+            "selected": bool(binding),
+            "label": str(binding.get("label") or "selected terminal"),
+            "pid": int(binding.get("pid") or 0),
+        }
+        problem = str(binding.get("problem") or "")
+        if problem:
+            view["problem"] = problem
+        return view
 
     def _read_selection_binding(self) -> dict[str, Any] | None:
         if self.terminal_selection_factory is None:
@@ -1244,7 +1267,7 @@ class MT5TradingAdapter:
             "conformance": conformance_requirements(),
             "no_order_on_connect": True,
             #: Which running terminal this adapter's orders would go through.
-            "terminal_selection": dict(self._selection_binding or {}),
+            "terminal_selection": self._selection_audit_view(self._selection_binding),
             #: Fresh binding evidence for the status/UI surface.  It is separate
             #: from the immutable connection-time binding above so an operator
             #: can see why authority is false instead of inferring it from a
@@ -2992,7 +3015,11 @@ class MT5TradingAdapter:
             "live",
         ):
             if key in fields:
-                payload[key] = fields[key]
+                payload[key] = (
+                    mask_account_login(fields[key])
+                    if key == "account_login"
+                    else fields[key]
+                )
         self.audit_log.record(payload)
 
 

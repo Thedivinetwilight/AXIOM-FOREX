@@ -117,6 +117,25 @@ def test_build_candidates_groups_and_flags_ambiguity():
     assert not candidates[1].selectable
 
 
+def test_terminal_selection_audit_views_never_include_local_paths():
+    path = "C:/Private Broker/terminal64.exe"
+    candidate = TerminalCandidate(
+        executable_path=path,
+        state="running",
+        processes=(RunningTerminal(pid=71, executable_path=path),),
+    )
+    choice = TerminalChoice.from_candidate(candidate)
+
+    candidate_view = candidate.audit_view()
+    process_view = candidate.processes[0].audit_view()
+    choice_view = choice.audit_view()
+    for view in (candidate_view, process_view, choice_view):
+        assert path not in repr(view)
+        assert "c:/private broker" not in repr(view).lower()
+    assert "key" not in candidate_view
+    assert "executable_path" not in choice_view
+
+
 def test_resolve_choice_refuses_ambiguity():
     candidates = (
         TerminalCandidate(executable_path="C:/MT5/terminal64.exe", state="running", processes=(
@@ -268,8 +287,8 @@ def test_session_selection_refuses_ambiguity():
     source = MT5ObservationSource(
         settings=settings, module=fake, process_lister=lambda: rows
     )
-    payload = source.terminals()
-    ambiguous_key = payload["candidates"][0]["key"]
+    source.terminals()
+    ambiguous_key = source._candidates[0].key
     with pytest.raises(Exception) as exc:
         source.select_terminal(ambiguous_key)
     assert exc.value.reason == "mt5_terminal_ambiguous"
@@ -287,8 +306,8 @@ def test_session_selection_reaches_adapter_binding():
     source = MT5ObservationSource(
         settings=settings, module=fake, process_lister=lambda: rows
     )
-    payload = source.terminals()
-    choice_key = payload["candidates"][0]["key"]
+    source.terminals()
+    choice_key = source._candidates[0].key
     chosen = source.select_terminal(choice_key)
     assert chosen["pid"] == 101
     binding = source.selection_binding()
@@ -361,10 +380,9 @@ def test_selected_session_and_live_adapter_share_one_terminal():
         module=fake,
         process_lister=lambda: [(101, configured_path), (202, selected_path)],
     )
+    source.terminals()
     alternate = next(
-        item["key"]
-        for item in source.terminals()["candidates"]
-        if item["executable_path"] == selected_path
+        item.key for item in source._candidates if item.executable_path == selected_path
     )
     source.select_terminal(alternate)
     source.connect()
@@ -383,8 +401,10 @@ def test_selected_session_and_live_adapter_share_one_terminal():
 
     assert fake.initialize_calls == [(selected_path, {"timeout": settings.timeout_ms})]
     assert adapter.terminal is source.terminal
-    assert adapter.status()["terminal_selection"]["pid"] == 202
-    assert adapter.status()["terminal_selection"]["executable_path"] == selected_path
+    selection_view = adapter.status()["terminal_selection"]
+    assert selection_view["pid"] == 202
+    assert selection_view["label"] == "MT5 202 — Pepperstone MetaTrader 5"
+    assert selected_path not in str(selection_view)
 
     adapter.disconnect()
     repo.close()
@@ -412,10 +432,9 @@ def test_selected_terminal_account_mismatch_is_not_adopted_or_claimed():
         module=fake,
         process_lister=lambda: [(101, configured_path), (202, selected_path)],
     )
+    source.terminals()
     selected_key = next(
-        item["key"]
-        for item in source.terminals()["candidates"]
-        if item["executable_path"] == selected_path
+        item.key for item in source._candidates if item.executable_path == selected_path
     )
     source.select_terminal(selected_key)
 
@@ -445,8 +464,8 @@ def test_session_selection_clear_restores_configured():
     source = MT5ObservationSource(
         settings=settings, module=fake, process_lister=lambda: rows
     )
-    payload = source.terminals()
-    choice_key = payload["candidates"][0]["key"]
+    source.terminals()
+    choice_key = source._candidates[0].key
     source.select_terminal(choice_key)
     assert source.selection_binding() is not None
     source.clear_terminal_choice()
@@ -468,7 +487,8 @@ def test_selection_binding_reports_lost_process_without_mutating_choice():
     source = MT5ObservationSource(
         settings=settings, module=fake, process_lister=lambda: rows
     )
-    choice_key = source.terminals()["candidates"][0]["key"]
+    source.terminals()
+    choice_key = source._candidates[0].key
     source.select_terminal(choice_key)
     assert source.selection_binding() is not None
     rows.clear()
@@ -647,7 +667,8 @@ def test_account_refresh_refuses_lost_selected_process_binding():
         module=fake,
         process_lister=lambda: rows,
     )
-    source.select_terminal(source.terminals()["candidates"][0]["key"])
+    source.terminals()
+    source.select_terminal(source._candidates[0].key)
     source.connect()
     repo = ForexRepository(":memory:")
     adapter = MT5TradingAdapter(
@@ -763,7 +784,8 @@ def test_adapter_refuses_new_same_path_process_before_submit():
     source = MT5ObservationSource(
         settings=settings, module=fake, process_lister=lambda: rows
     )
-    source.select_terminal(source.terminals()["candidates"][0]["key"])
+    source.terminals()
+    source.select_terminal(source._candidates[0].key)
     source.connect()
     adapter = MT5TradingAdapter(
         settings=settings,
@@ -876,13 +898,12 @@ def test_setup_page_renders_chooser_and_actions():
     assert "more than one process shares" in page_html
     assert "select-terminal" in page_html
     assert "clear-terminal" not in page_html  # nothing selected yet
-    assert "Switch to configured account" in page_html
-    assert "switch_confirmation" in page_html
-    assert "switch_login" not in page_html
-    assert "switch_password" not in page_html
+    assert "Switch to configured account" not in page_html
+    assert "switch_confirmation" not in page_html
+    assert "mt5_password" not in page_html
 
-    # The control carries only a fixed phrase. With no live controller wired,
-    # it cannot fall back to a terminal login or expose a credential field.
+    # The retired route cannot fall back to a terminal login or expose a
+    # credential/account-switch surface.
     status, _location, message = app.act(
         "switch-configured-account",
         {
@@ -891,14 +912,17 @@ def test_setup_page_renders_chooser_and_actions():
         },
     )
     assert status == 409
-    assert "unavailable" in message.lower()
+    assert "inside metatrader 5" in message.lower()
     assert fake.login_calls == []
 
     payload = source.terminals()
-    # select the unambiguous terminal
-    selected_key = payload["candidates"][0]["key"]
+    browser_choices = app.terminal_choice_view()["candidates"]
+    # The browser receives opaque selection tokens; the source retains private
+    # pid/path keys for its process-binding proof.
+    selected_token = browser_choices[0]["key"]
+    selected_key = source._candidates[0].key
     status, location, message = app.act(
-        "select-terminal", {"nonce": [app.nonce], "terminal_key": [selected_key]}
+        "select-terminal", {"nonce": [app.nonce], "terminal_key": [selected_token]}
     )
     assert status == 303
     assert "Terminal selected" in message
@@ -911,9 +935,9 @@ def test_setup_page_renders_chooser_and_actions():
     assert app.wizard.session.source.selected_terminal_key() == ""
 
     # ambiguous selection is refused
-    ambiguous_key = next(item["key"] for item in payload["candidates"] if item["ambiguous"])
+    ambiguous_token = next(item["key"] for item in browser_choices if item["ambiguous"])
     status, location, message = app.act(
-        "select-terminal", {"nonce": [app.nonce], "terminal_key": [ambiguous_key]}
+        "select-terminal", {"nonce": [app.nonce], "terminal_key": [ambiguous_token]}
     )
     assert status == 409
     assert "mt5_terminal_ambiguous" in message

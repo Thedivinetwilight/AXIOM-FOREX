@@ -390,7 +390,7 @@ def test_settings_document_round_trips(tmp_path):
     path.write_text(json.dumps(mt5_settings_document(settings())), encoding="utf-8")
     loaded = load_settings_file(path)
     assert loaded is not None
-    assert loaded.audit_view()["account_login"] == 55500123
+    assert loaded.audit_view()["account_login"] == "••••0123"
     assert loaded.symbol_suffix == ".pro"
 
 

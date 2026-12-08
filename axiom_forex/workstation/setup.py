@@ -1,9 +1,10 @@
 """Guided first-run setup: six derived readiness steps, never assumed.
 
-The wizard holds no secret and has no code path that can trade.  The surrounding
-Setup page owns the explicit local connection form: it writes non-secret profile
-settings and passes transient password material directly to one selected-terminal
-request without placing it in this wizard, a snapshot, or durable state.
+The wizard holds no secret and has no code path that can trade. The surrounding
+Setup page owns the explicit two-phase existing-session attach: it reads the
+selected terminal's current identity, displays only a mask, and writes a
+non-secret profile only after a separate confirmation. It never receives a
+password or browser-declared account/server value.
 
 Step statuses:
 
@@ -293,8 +294,8 @@ class SetupWizard:
             "is_real": detected == "REAL" and bool(account.get("sample", False)) is False,
             "note": (
                 "Detected from the terminal. If this is not the configured account, "
-                "use the guarded selected-terminal switch in Setup or change it inside "
-                "MetaTrader 5 and connect again."
+                "change it inside MetaTrader 5 and attach again. Setup never switches "
+                "accounts."
             ),
         }
 
@@ -357,23 +358,23 @@ class SetupWizard:
             )
         )
 
-        # 2. explicit local Setup sign-in
+        # 2. explicit existing-session Setup attach
         signed_in = self.live_terminal
         steps.append(
             SetupStep(
                 id="sign_in",
                 number=2,
-                title="Verify a terminal sign-in",
+                title="Verify the account already open in MT5",
                 summary=(
-                    "Use the Setup connection form to select one already-running terminal, "
-                    "enter its server, account number, and a transient masked password, then "
-                    "verify the terminal's exact identity readback."
+                    "Use Setup to select one already-running terminal, read its existing "
+                    "server and masked account identity, then explicitly confirm that "
+                    "readback before a first profile is saved."
                 ),
                 status=COMPLETE if signed_in else (ACTION_REQUIRED if env.is_windows else PENDING),
                 detail=(
                     "Connected only after selected-terminal server and account readback."
                     if self.live_terminal
-                    else "Setup never displays or persists the password; optional remembering uses only the operating-system credential vault."
+                    else "Setup never asks for a password, server, or account number and never switches the MT5 account."
                 ),
                 action="",
                 action_label="",
@@ -574,8 +575,8 @@ class SetupWizard:
                 status=BLOCKED,
                 detail=(
                     "The offline simulator can never reach observation mode. On the "
-                    "Windows machine: select a running terminal in Setup, save its profile, "
-                    "use the explicit identity-readback Connect request if sign-in is needed, "
+                    "Windows machine: select a running terminal in Setup, attach to the "
+                    "account it already has open, explicitly confirm its masked identity, "
                     "then review the detected account and confirm."
                 ),
             )
@@ -644,13 +645,12 @@ def safety_statement() -> dict[str, Any]:
         "execution_modes": ["PAPER", "LIVE"],
         "order_entry": False,
         "arming": False,
-        # One explicit, selected-terminal-bound configured-account switch exists
-        # in Setup. It has no password/account input and remains unavailable
-        # until every worker, exposure, recovery and readback guard passes.
-        "account_switching": "guarded_configured_account_only",
+        # Setup is attach-only. A different identity must be changed inside MT5
+        # and then attached again; no browser request can switch accounts.
+        "account_switching": "not_available_from_setup",
         "auto_reconnect": False,
-        "stores_credentials": "explicit_os_vault_only",
-        "asks_for_mt5_password": "transient_setup_connect_only",
+        "stores_credentials": "never_in_setup",
+        "asks_for_mt5_password": "never",
         "market_access_token": False,
         "lines": (
             "Paper mode simulates every fill locally and never sends an order.",
@@ -658,10 +658,10 @@ def safety_statement() -> dict[str, Any]:
             "confirmation phrase once; the switch itself places no order.",
             "In either mode an order must still pass the pre-trade gate, come from an "
             "approved active strategy, and match the account exactly.",
-            "Connects only when you explicitly save/connect on Setup; nothing reconnects automatically.",
-            "The Setup sign-in password is transient: it is never rendered, logged, returned, stored in settings, recovery, journals, reports, or plaintext files.",
-            "Remember password is optional and uses only the operating-system credential vault; an unavailable vault refuses the save with no plaintext fallback.",
-            "Connect never arms trading or places an order. Approval, arming, and order workflows remain separate.",
+            "Setup attaches only when you explicitly select, attach, and confirm a running terminal; nothing reconnects automatically.",
+            "Setup never asks for a password, server, or account number and never calls MT5 login or switches accounts.",
+            "A different saved identity must be changed inside MetaTrader 5 and attached again; AXIOM never overwrites it silently.",
+            "Attach never arms trading or places an order. Approval, arming, and order workflows remain separate.",
         ),
     }
 

@@ -71,12 +71,13 @@ def normalise_terminal_path(path: Any) -> str:
 
 
 def _masked_window_title(value: Any) -> str:
-    """A human hint that cannot expose the login a terminal title may contain."""
+    """A human hint that cannot expose login or local-path data from a title."""
 
     title = " ".join(str(value or "").split())
-    # Brokers commonly put a numeric login in the terminal window title.  Keep
-    # the broker/product words useful for distinguishing installations, but never
-    # place a likely login in the chooser or the status rail.
+    # A broker title is not identity proof and can contain arbitrary machine data.
+    # Keep only a bounded human hint; no path or likely account number belongs in
+    # the chooser, status rail, log, or audit payload.
+    title = re.sub(r"(?i)(?:[a-z]:[\\/]|\\\\)[^\r\n]*", "<local path>", title)
     return re.sub(r"(?<!\d)\d{4,}(?!\d)", "<redacted>", title)
 
 
@@ -126,11 +127,16 @@ class RunningTerminal:
         return f"MT5 {self.pid} — MetaTrader 5"
 
     def audit_view(self) -> dict[str, Any]:
+        """Safe process evidence for a UI, log, or audit record.
+
+        The executable path remains private process-binding data. A PID and the
+        masked human label are enough to explain which running terminal AXIOM
+        observed without disclosing a local filesystem layout.
+        """
+
         return {
             "pid": int(self.pid),
             "label": self.label,
-            "executable_path": self.executable_path,
-            "path_key": self.path_key,
             "path_known": bool(self.path_known),
         }
 
@@ -204,12 +210,16 @@ class TerminalCandidate:
         return self.folder or _basename(self.executable_path.replace("\\", "/"))
 
     def audit_view(self) -> dict[str, Any]:
+        """Safe candidate facts for UI/audit presentation.
+
+        The raw executable path and its normalized process-selection key stay in
+        memory only. A browser gets an app-issued opaque token instead of either
+        value, so this low-level presentation record deliberately has no key.
+        """
+
         return {
-            "key": self.key,
             "label": self.label,
             "folder": self.folder,
-            "executable_path": self.executable_path,
-            "path_key": self.path_key,
             "pid": self.pid,
             "state": self.state,
             "ambiguous": self.ambiguous,
@@ -239,7 +249,7 @@ class TerminalChoice:
         if candidate.ambiguous:
             raise MT5TerminalChoiceRefused(
                 "mt5_terminal_ambiguous",
-                f"{len(candidate.processes)} processes share {candidate.executable_path}",
+                "multiple running processes share one executable path",
             )
         if not candidate.path_known:
             raise MT5TerminalChoiceRefused(
@@ -279,13 +289,13 @@ class TerminalChoice:
         return replace(settings, terminal_path=str(self.executable_path))
 
     def audit_view(self) -> dict[str, Any]:
+        """Safe selected-process evidence for UI/audit presentation."""
+
         return {
             "label": self.label,
             "pid": self.pid,
             "source": self.source,
-            # The path is not a secret; the account login is.  Recording which
-            # folder was selected is what makes an audit trail useful.
-            "executable_path": self.executable_path,
+            "path_bound": bool(self.executable_path),
         }
 
 
@@ -449,8 +459,8 @@ def discovery_report(
     """What the chooser renders: the candidates, and any probe failure.
 
     A pure read: it contacts no terminal, writes nothing, and can be called on a
-    page render.  ``ambiguous_paths`` names the groups the API cannot split, so
-    the page can say why they cannot be chosen rather than just greying them out.
+    page render. ``ambiguous_paths`` is deliberately redacted presentation
+    evidence; candidates retain private paths only for in-process binding.
     """
 
     errors: list[SelectionError] = []
@@ -464,9 +474,10 @@ def discovery_report(
     return {
         "candidates": candidates,
         "running": running,
-        "ambiguous_paths": tuple(item.executable_path for item in ambiguous),
+        "ambiguous_paths": tuple("<local-terminal-path>" for _item in ambiguous),
+        "ambiguous_labels": tuple(item.label for item in ambiguous),
         "errors": tuple(errors),
-        "configured_path": str(configured_path or ""),
+        "configured_path": "<local-terminal-path>" if configured_path else "",
     }
 
 
@@ -490,7 +501,7 @@ def resolve(
         if candidate.ambiguous:
             raise MT5TerminalChoiceRefused(
                 "mt5_terminal_ambiguous",
-                f"{len(candidate.processes)} running terminals share {candidate.executable_path}",
+                "multiple running terminals share one executable path",
             )
         if not candidate.path_known:
             raise MT5TerminalChoiceRefused(
@@ -527,7 +538,7 @@ def attach_path_problem(selection: TerminalChoice | None, status: Any) -> Select
         if reported_key != selected_key and reported_key != selected_folder:
             return SelectionError(
                 "mt5_terminal_path_mismatch",
-                f"session={reported_key} selected={selected_key}",
+                "the attached terminal executable did not match the selected process",
             )
 
     # Current official builds document the executable path, but do not promise a

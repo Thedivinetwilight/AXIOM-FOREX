@@ -455,8 +455,9 @@ def prerequisite_help(report: EnvironmentReport) -> list[dict[str, str]]:
                 "title": "Install (or locate) the MetaTrader 5 terminal",
                 "detail": (
                     "Install the terminal from your broker, then open it. Select its "
-                    "running process in MT5 connection setup; AXIOM saves the validated "
-                    "terminal path in the non-secret profile for you."
+                    "running process in Connect to the account already open in MT5; "
+                    "AXIOM reads its masked existing identity before saving a non-secret "
+                    "profile after confirmation."
                 ),
             }
         )
@@ -467,8 +468,8 @@ def prerequisite_help(report: EnvironmentReport) -> list[dict[str, str]]:
                 "title": "Remove the password from the local settings file",
                 "detail": (
                     "mt5_settings.local.json must never contain a password or token. "
-                    "Delete that key; only the exact Setup Connect form may use a password "
-                    "transiently, with optional OS-vault remembering."
+                    "Delete that key; Setup attaches only to the account already open in "
+                    "MetaTrader 5 and never accepts credential material."
                 ),
             }
         )
@@ -486,8 +487,9 @@ def prerequisite_help(report: EnvironmentReport) -> list[dict[str, str]]:
                 "code": "settings_missing",
                 "title": "Save a connection profile in Setup",
                 "detail": (
-                    "Open MT5 connection setup, choose one running terminal, and save its "
-                    "non-secret profile. AXIOM writes the local file atomically for you."
+                    "Open Setup, choose one running terminal, attach to the account it already "
+                    "has open, and explicitly confirm its masked identity. AXIOM then writes the "
+                    "non-secret profile atomically for you."
                 ),
             }
         )

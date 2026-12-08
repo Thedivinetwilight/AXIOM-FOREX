@@ -29,9 +29,10 @@ never opens the handoff.
    installed as described in the [workstation setup](SCALPER_AUTOPILOT_SETUP.md)
    and the main `README.md`.
 2. Open MetaTrader 5 from your broker and leave the intended terminal running.
-   In **MT5 connection setup**, select that process and save the non-secret
-   profile. The exact Setup Connect form may use a password transiently for that
-   selected terminal; optional remembering uses only the OS credential vault.
+   In **Connect to the account already open in MT5**, select that process, attach
+   to its existing session, review the masked identity, and explicitly confirm it
+   before Setup saves the non-secret profile. Setup never accepts a password,
+   calls MT5 login, or switches an account.
 3. Keep the Setup-managed `mt5_settings.local.json` beside the settings file.
    Live execution needs `"mode": "TRADING_ENABLED"`; `OBSERVE_ONLY` leaves LIVE
    blocked. Broker-side stop distances are still configured from `/live`.
@@ -53,9 +54,8 @@ never opens the handoff.
    while a continuous session is running or could send on the next signal.
 
 All of these `*.local.json` files and the evidence directory are Git-ignored.
-They never contain an MT5 password or account number. The exact Setup Connect
-flow may use a password transiently for its selected terminal, and optional
-remembering belongs only to the OS vault.
+They never contain an MT5 password or account number. Setup attaches only to
+an existing selected terminal session and never accepts credential material.
 
 ## The six separate decisions on `/live`
 

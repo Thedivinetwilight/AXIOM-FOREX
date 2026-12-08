@@ -46,7 +46,7 @@ NAV: tuple[tuple[str, str, str], ...] = (
     ("positions", "/positions", "Positions"),
     ("activity", "/activity", "Activity"),
     ("health", "/health", "Health"),
-    ("setup", "/setup", "MT5 connection setup"),
+    ("setup", "/setup", "Connect MT5 account"),
     ("account", "/account", "Account & symbols"),
     ("mode", "/mode", "Trading mode"),
     ("data", "/data", "Data & evaluation"),

@@ -651,7 +651,7 @@ class ScalperLiveAutonomousHost:
             if not verdict.ok:
                 blockers.append(self._blocker("real_account_required" if verdict.mode != "REAL" else "account_identity_mismatch",
                                               verdict.detail or "The current terminal account does not match the declared REAL account.",
-                                              "Sign in to the declared REAL account in MT5, then use Connect."))
+                                              "Select the declared REAL account inside MetaTrader 5, then attach and confirm it in Setup."))
             if str(getattr(self.mode, "mode", "") or "").upper() != LIVE or not bool(getattr(self.mode, "live_effective", False)):
                 blockers.append(self._blocker("live_mode_not_confirmed", "LIVE mode is not selected and confirmed.", "Confirm LIVE mode on the Trading mode page."))
             if not eligible:

@@ -51,7 +51,7 @@ def test_the_paper_command_center_shows_the_whole_paper_flow():
     # boundary instead of exposing a generic Connect form on this page.
     assert "action='/actions/connect'" not in html
     assert "href='/setup'" in html
-    assert "Open connection setup" in plain
+    assert "Open MT5 attachment" in plain
     # The status ledger: label/value pairs, with unavailable values named rather
     # than zeroed.
     for label in (

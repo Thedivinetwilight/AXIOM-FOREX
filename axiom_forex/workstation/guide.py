@@ -91,8 +91,9 @@ class Step:
 STEP_WHY: dict[str, str] = {
     "connect": (
         "Setup lists installed and running MetaTrader 5 terminals separately, binds "
-        "one explicit running process, and verifies server plus masked account after "
-        "a local sign-in request. Connection does not choose PAPER/LIVE or arm anything."
+        "one explicit running process, reads its existing server plus masked account, "
+        "and requires confirmation before saving a profile. Attachment does not choose "
+        "PAPER/LIVE or arm anything."
     ),
     "symbols": (
         "Only symbols the terminal reports both currency legs for can be used. "
@@ -514,7 +515,7 @@ def build(
                     blockers=(f"{reason}",) if not hint else (),
                     action_kind="link",
                     action_target="/setup",
-                    action_label="Open connection setup",
+                    action_label="Open MT5 attachment",
                     links=(("Setup steps", "/setup"),),
                 )
             )
@@ -531,14 +532,14 @@ def build(
                         "Start the preview to see sample values, or launch on the Windows "
                         "machine that runs MetaTrader 5."
                         if simulated
-                        else "Open Setup to select a running terminal, save the local non-secret profile, and sign in with exact identity readback."
+                        else "Open Setup to select a running terminal, attach to its existing session, review its masked identity, and explicitly confirm it before saving a non-secret profile."
                     ),
                     action_kind="form" if simulated else "link",
                     action_target="connect" if simulated else "/setup",
                     action_label=(
                         "Start the simulator preview (not MT5)"
                         if simulated
-                        else "Open connection setup"
+                        else "Open MT5 attachment"
                     ),
                     links=(("Setup steps", "/setup"),) if not simulated else (),
                 )

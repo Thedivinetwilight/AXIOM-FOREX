@@ -23,16 +23,16 @@ the browser layer must not be able to name an arming or order-submitting API, so
 the object it holds can arm and stop a session but the UI code cannot construct
 one of those calls itself.
 
-* It does not connect, sign in, switch the execution mode, or start a runner.
+* It does not connect, call MT5 login, switch the execution mode, or start a runner.
   Enabling LIVE arms nothing; arming sends nothing; starting the session is a
   separate click.
 * It does not choose a strategy, a symbol, a size, or a limit.  Empty fields are
   named problems, not defaults.
 * It does not widen the provider setup.  A plan is a ceiling only if it is at or
   below the limits the risk gate already enforces.
-* It never reads, writes, or echoes a credential. Setup owns the narrow
-  selected-terminal transient-password sign-in path and optional OS-vault
-  remembering; this workflow only consumes already-verified session state.
+* It never reads, writes, or echoes a credential. Setup attaches only to the
+  existing session of a selected running terminal and requires identity
+  confirmation; this workflow only consumes already-verified session state.
 """
 
 from __future__ import annotations
@@ -414,8 +414,8 @@ class LiveTrading:
                 Blocker(
                     NOT_CONNECTED,
                     "The terminal is not connected.",
-                    "Open MT5 connection setup, select the running terminal, and complete "
-                    "its explicit identity-readback Connect request before reviewing again.",
+                    "Open Setup, select the running terminal, attach to its existing "
+                    "session, and explicitly confirm the masked identity before reviewing again.",
                 )
             )
             blockers.extend(self._plan_blockers(values, document))

@@ -150,13 +150,13 @@ There is no path from this page to an order. The page has four actions —
 
 ## 7. On a Windows machine with your terminal
 
-1. Start the terminal, then open **MT5 connection setup** in the workstation.
-   Select one running process and save its non-secret profile. The exact Setup
-   **Connect to selected terminal** form may use a password transiently for that
-   process and requires exact post-login readback; it neither arms nor changes
-   PAPER/LIVE. Normal observation Connect never changes an account. The separate
-   **Switch to configured account** action remains vault-only and requires its
-   fixed phrase plus no exposure, recovery, or worker state.
+1. Start the terminal, then open **Connect to the account already open in MT5**
+   in the workstation. Select one running process, attach to its existing session,
+   review the masked identity, and explicitly confirm it before Setup saves the
+   non-secret profile. It repeats exact process/identity readback but never asks
+   for a password, calls MT5 login, switches the account, arms, or changes
+   PAPER/LIVE. If the saved profile differs, change accounts inside MetaTrader 5
+   and attach again.
 2. Open **Quick setup**, tick your symbols, fill the five answers, save.
 3. Choose timeframes, press **Read and store that history**. Start with `1h`
    (about 6,200 bars) or `4h`; `1m` over a year is ~370,000 bars and takes longer

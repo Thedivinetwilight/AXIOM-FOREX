@@ -186,7 +186,7 @@ ERROR_HELP: dict[str, str] = {
     "provider_setup_not_an_object": "The file must be a JSON object.",
     "provider_setup_contains_credential_field": (
         "The document contains a credential field. AXIOM never stores a password, "
-        "token, or secret in a setup file. Remove it and sign in inside MetaTrader 5."
+        "token, or secret in a setup file. Remove it and select the account inside MetaTrader 5."
     ),
     "provider_setup_wrong_schema": f'The "schema" field must be exactly "{SCHEMA}".',
 }

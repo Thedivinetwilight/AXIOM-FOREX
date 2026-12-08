@@ -1260,10 +1260,10 @@ def test_the_setup_page_leads_with_the_explicit_connection_workflow(tmp_path):
     html = app_for(simulated_wizard()).page("/setup")[1]
     text = _text(html)
 
-    assert "MetaTrader 5 connection setup" in text
+    assert "Connect to the account already open in MT5" in text
     assert "Running MetaTrader 5 terminals" in text
-    assert "Connection profile" in text
-    assert "simulator has no MetaTrader 5 sign-in" in text
+    assert "Attach an existing terminal session" in text
+    assert "simulator has no MetaTrader 5 terminal" in text
     assert "Machine readiness" in text
     assert "6 plain steps" not in text
     assert "Seven plain steps" not in text
@@ -1528,7 +1528,7 @@ def test_every_home_page_note_names_the_control_it_is_about(tmp_path):
     items = re.findall(r"<li><strong>(.*?)</strong> (.*?)</li>", html, re.S)
     assert items, html
     labels = [re.sub(r"<[^>]+>", "", label) for label, _sentence in items]
-    assert any("Open MT5 connection setup" in label for label in labels)
+    assert any("Connect to the account already open in MT5" in label for label in labels)
     assert any(label.startswith("Start paper trading") for label in labels)
     # The reason is inside the Start item, not loose in a shared paragraph.
     start = [sentence for label, sentence in items if label.startswith("Start paper trading")]

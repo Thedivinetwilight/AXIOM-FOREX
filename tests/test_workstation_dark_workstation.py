@@ -119,11 +119,11 @@ def test_a_second_tier_page_is_named_on_the_closed_disclosure():
     """A page behind the menu must not look like no page is current."""
 
     _instance, app = _autopilot(__import__("pathlib").Path("/tmp/axiom-dark-tier"))
-    html = render_page(app._context("setup", "MT5 connection setup"))
+    html = render_page(app._context("setup", "Connect MT5 account"))
 
     assert "rail-more--current" in html
     assert "rail-more-current" in html
-    assert "MT5 connection setup" in html.split("<details class='rail-more")[1].split("</summary>")[0]
+    assert "Connect MT5 account" in html.split("<details class='rail-more")[1].split("</summary>")[0]
 
 
 # ---------------------------------------------------------------- continuous

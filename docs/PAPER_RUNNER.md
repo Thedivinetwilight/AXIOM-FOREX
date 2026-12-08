@@ -384,10 +384,12 @@ then reconciles positions and reports what was sent and booked.
 
 ### Operator steps to enable live execution
 
-1. Start the workstation (not `--simulate`), open **MT5 connection setup**, and
-   select the intended already-running terminal. Save the non-secret profile and,
-   if needed, use its explicit transient-password Connect request. It verifies
-   exact terminal/server/account readback and does not arm or select LIVE.
+1. Start the workstation (not `--simulate`), open **Connect to the account already
+   open in MT5**, and select the intended already-running terminal. Attach to its
+   existing session, review the masked identity, and explicitly confirm it before
+   Setup saves a first non-secret observe-only profile. It performs exact
+   terminal/server/account readback and does not call MT5 login, switch accounts, arm,
+   or select LIVE.
 2. Confirm the account shown is the one you intend to use.
 3. Import your tick history, run `paper-evaluate`, and get a candidate to
    `SELECTED_FOR_PAPER`. Live uses the same approved strategy as paper.

@@ -4,12 +4,12 @@ The workstation reads what the paper platform and an already-running MetaTrader
 5 terminal report, and it owns exactly one trading-shaped control: execution mode.
 Paper simulates every fill locally; live routes an approved order through the MT5
 execution path. There is no generic order entry, arming, account-target form, or
-automatic reconnection. Setup has two narrow identity boundaries: its exact
-Connect form may use a transient password for one selected terminal, and its
-separately confirmed switch can use a matching vault secret for the configured
-account. Both require selected-process and post-login readback guards; the switch
-also requires worker, exposure, and recovery guards. Neither changes mode, arms,
-or places an order.
+automatic reconnection. Setup has one attach/confirm identity boundary: it
+reads the account already open in one selected terminal, shows a masked identity,
+and writes a first non-secret profile only after a separate confirmation. It
+accepts no browser account/server/password value, never calls MT5 login, and
+never switches accounts. It requires selected-process and fresh identity-readback
+guards; it neither changes mode, arms, nor places an order.
 
 Modules
 -------
