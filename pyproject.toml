@@ -1,18 +1,9 @@
 [project]
 name = "axiom-forex"
-version = "0.2.0"
-description = "Provider-neutral forex research and paper-trading architecture adaptation"
+version = "0.3.0"
+description = "Attach-only LIVE MetaTrader 5 workstation"
 requires-python = ">=3.11"
-# AXIOM's own code is standard library only.  tzdata is the one exception, and
-# only on Windows: `zoneinfo` reads the system time-zone database, and Windows
-# ships none, so `ZoneInfo("America/New_York")` -- which the paper platform's
-# session calendar resolves at import -- raises ZoneInfoNotFoundError on a
-# machine that does not have it.  It belongs here rather than in the `dev`
-# extra, because `pip install -e .` is what the launcher instructions run and a
-# runtime need has to arrive with it.
-dependencies = [
-  "tzdata>=2024.1; platform_system == 'Windows'",
-]
+dependencies = []
 
 [project.optional-dependencies]
 dev = [
@@ -28,5 +19,5 @@ testpaths = ["tests"]
 addopts = "-ra"
 
 [tool.setuptools.packages.find]
-include = ["app*", "fixtures*", "axiom_forex*", "desktop*", "scripts*"]
+include = ["axiom_forex*", "scripts*"]
 exclude = ["tests*"]

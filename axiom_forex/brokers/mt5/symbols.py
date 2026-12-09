@@ -23,8 +23,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-from app.common.validation import ValidationResult
-from app.universe.specs import CurrencyPairSpec, QuantityUnit
+from ...live.instruments import CurrencyPairSpec, QuantityUnit
+from ...live.validation import ValidationResult
 
 from .terminal import MT5DataRefused, MT5SymbolInfo, symbol_trade_mode_name
 

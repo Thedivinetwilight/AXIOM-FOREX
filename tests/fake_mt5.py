@@ -117,8 +117,8 @@ class FakeMT5:
         self.ticks = [dict(item) for item in (ticks or [])]
         self.rates = [dict(item) for item in (rates or [])]
         self.positions = [dict(item) for item in (positions or [])]
-        #: Pending broker orders, distinct from order/deal history. Account-switch
-        #: coverage uses this to prove AXIOM refuses rather than cancelling them.
+        #: Pending broker orders, distinct from order/deal history. Tests use
+        #: these to prove AXIOM refuses unsafe actions rather than cancelling them.
         self.orders = [dict(item) for item in (orders or [])]
         self.history_orders = [dict(item) for item in (history_orders or [])]
         self.history_deals = [dict(item) for item in (history_deals or [])]
@@ -129,10 +129,8 @@ class FakeMT5:
         self.initialize_result = True
         self.initialize_calls: list[tuple[str, dict[str, Any]]] = []
         self.login_calls: list[dict[str, Any]] = []
-        #: The explicit-switch fake can model a successful API reply that either
-        #: does or does not change the terminal's subsequent account readback.
-        self.login_result = True
-        self.login_updates_identity = True
+        #: Any unexpected authentication call is recorded for safety assertions.
+        #: This fixture never changes the terminal's existing signed-in identity.
         self.shutdown_calls = 0
         self.send_requests: list[dict[str, Any]] = []
         #: Each entry is a result dict, ``None`` (module returns None), or a
@@ -210,14 +208,10 @@ class FakeMT5:
         server: str | None = None,
         timeout: int | None = None,
     ) -> bool:
-        # Deliberately never record the password: tests assert that no secret can
-        # escape through fake call history, logs, or UI state.
+        # Deliberately never record the password. The method exists only as a
+        # tripwire for tests proving AXIOM never asks the terminal to sign in.
         self.login_calls.append({"login": login, "server": server, "timeout": timeout})
-        if self.login_result and self.login_updates_identity:
-            self.account_login = int(login)
-            if server is not None:
-                self.account_server = str(server)
-        return bool(self.login_result)
+        return False
 
     def shutdown(self) -> None:
         self.shutdown_calls += 1

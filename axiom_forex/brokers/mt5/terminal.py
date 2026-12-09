@@ -22,8 +22,8 @@ from decimal import Decimal
 from os import name as _os_name
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from app.data.models import ForexQuote
-from app.universe.specs import CurrencyPairSpec
+from ...live.instruments import CurrencyPairSpec
+from ...live.market import ForexQuote
 
 from ...config.mt5 import MT5Settings, mask_account_login
 
@@ -153,7 +153,7 @@ def mt5_failure_diagnostic(operation: str, code: Any, text: Any) -> MT5FailureDi
     except Exception:
         operation_name = "operation"
     return MT5FailureDiagnostic(
-        operation=operation_name if operation_name in {"initialize", "login"} else "operation",
+        operation=operation_name if operation_name == "initialize" else "operation",
         code=safe_code,
         category=category,
         category_label=category_label,
@@ -660,10 +660,8 @@ class MT5Terminal:
         This internal primitive deliberately does *not* authenticate or choose an
         account. ``connect()`` applies the normal configured-identity check on
         top; :meth:`attach_existing_session` uses it for path-only Setup identity
-        readback, and the explicit lower-level account-switch boundary uses it
-        before it can safely ask the official API to change anything. Every path
-        retains the same already-running and selected-path proof before
-        ``initialize()``.
+        readback. Every supported path retains the same already-running and
+        selected-path proof before ``initialize()``.
         """
 
         result = self.settings.validate()
@@ -697,15 +695,11 @@ class MT5Terminal:
             raise MT5TerminalUnavailable("mt5_terminal_not_connected")
         return status
 
-    def connect(self, *, password: str | None = None) -> MT5TerminalStatus:
-        """Open the already-running terminal session.  Sends no order of any kind."""
+    def connect(self) -> MT5TerminalStatus:
+        """Open one already-running, selected terminal session without authentication."""
 
         if not isinstance(self.settings, MT5Settings):
             raise MT5TerminalUnavailable("mt5_profile_required")
-        if password:
-            # Ordinary Connect and Setup attach are existing-session-only. No
-            # browser path may turn this wrapper into an MT5 sign-in surface.
-            raise MT5TerminalUnavailable("mt5_existing_session_required")
         status = self._connect_existing_terminal()
         if status.account_login != int(self.settings.account_login):
             self.disconnect()
@@ -720,17 +714,6 @@ class MT5Terminal:
                 f"terminal={status.account_server} configured={self.settings.server}",
             )
         return status
-
-    def connect_for_explicit_account_switch(self) -> MT5TerminalStatus:
-        """Read a selected terminal before a guarded, explicit account switch.
-
-        This is intentionally not a general relaxed Connect mode: it neither
-        reads a credential nor calls ``login``.  The caller must prove the same
-        selected process before and after the later explicit login request, and
-        must verify the configured target identity before reporting success.
-        """
-
-        return self._connect_existing_terminal()
 
     def disconnect(self) -> None:
         if not self._connected:
@@ -1144,7 +1127,7 @@ def aggregate_ticks_to_bars(
     synthesised -- a gap must stay visible to the data quality layer.
     """
 
-    from app.data.models import ForexQuoteBar, QuoteSideBar  # local: avoid cycle
+    from ...live.market import ForexQuoteBar, QuoteSideBar  # local: avoid cycle
 
     if timeframe not in TIMEFRAMES:
         raise MT5DataRefused("unsupported_timeframe", timeframe)

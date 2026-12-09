@@ -39,21 +39,17 @@ data/cache/
 data/history/
 data/universe/
 data/datasets/
-# The catalog's evaluation record and the paper test's ledger/state.
+# Historical locally owned research records from earlier installations remain
+# ignored and untouched. The LIVE workstation neither reads nor rewrites them.
 data/catalog/
-# The AXIOM-managed Kronos install (weights, tokenizer, pinned source tree). It is
-# fetched by an explicit Install action and never belongs in Git.
 data/kronos/
 results/*
 !results/.gitkeep
 
-# Local lock files and signed PAPER admission artifacts (contain broker-derived data)
-*.paper.lock
-# A guarded MT5 account switch may reserve a legacy AX-SCALPER run-state path
-# with this opaque local marker; it is runtime state, never source.
+# Legacy locally owned run markers remain ignored and untouched.
 *.local.json.account-scoping
 scalper_evidence/
 
-# Local MT5 configuration (never contains the password; the password lives in the OS vault)
+# Local MT5 connection profile. It contains no credential material.
 mt5_settings.local.json
 *.local.json

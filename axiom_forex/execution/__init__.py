@@ -1,27 +1,8 @@
-"""Local paper execution, shared planning, recovery, and deterministic states."""
+"""Guarded LIVE execution routing helpers.
 
-from .config import ExecutionConfig
-from .paper_engine import (
-    PaperExecutionEngine,
-    PaperFill,
-    PaperOrderRecord,
-    RecoveredOrderIntent,
-)
-from .planner import ExecutionPlan, ExecutionRejection, ForexExecutionPlanner
-from .recovery import PaperStateRecovery, RecoveryResult
-from .states import FINAL_STATES, OrderState
+This package has no fill engine, local-fill venue, reservation book, or runner.
+"""
 
-__all__ = [
-    "FINAL_STATES",
-    "ExecutionConfig",
-    "ExecutionPlan",
-    "ExecutionRejection",
-    "ForexExecutionPlanner",
-    "OrderState",
-    "PaperExecutionEngine",
-    "PaperFill",
-    "PaperOrderRecord",
-    "PaperStateRecovery",
-    "RecoveredOrderIntent",
-    "RecoveryResult",
-]
+from .mode_router import ExecutionRouter, LiveRouteRefused
+
+__all__ = ["ExecutionRouter", "LiveRouteRefused"]

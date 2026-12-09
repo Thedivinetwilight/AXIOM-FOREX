@@ -29,6 +29,11 @@ from .terminal import (
 )
 
 
+def _mask_login(value: int) -> str:
+    text = str(value or "")
+    return "••••" + (text[-4:] if text else "")
+
+
 class MT5AccountMismatch(MT5Error):
     """Declared account terms and broker-reported terms disagree."""
 
@@ -70,7 +75,7 @@ class AccountTerms:
 
     def audit_view(self) -> dict[str, Any]:
         return {
-            "login": self.login,
+            "login": _mask_login(self.login),
             "server": self.server,
             "currency": self.currency,
             "currency_digits": self.currency_digits,
