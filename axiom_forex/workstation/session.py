@@ -1,27 +1,9 @@
-"""Observation-only terminal session.
+"""Attach-only observation session for an already-running MetaTrader 5 terminal.
 
-The workstation looks at a terminal; it never trades through one.  That is
-enforced structurally rather than by convention:
-
-* this module builds :class:`~axiom_forex.brokers.mt5.terminal.MT5Terminal`
-  directly -- the *data* half of the MT5 integration -- and never imports
-  :class:`MT5TradingAdapter`.  There is no arming flag, no ``submit``, no
-  ``order_send`` and no ``order_check`` anywhere in the object graph the UI holds;
-* connections happen only when :meth:`ObservationSession.connect` is called from
-  an explicit operator action; nothing reconnects on its own, and nothing
-  disconnects on its own;
-* the snapshot is redacted: account login becomes a fingerprint, and balances,
-  equity, margin and profit are never copied into it.
-
-``SimulatedObservationSource`` exists so the interface can be explored on a
-machine without MT5.  It is always labelled ``SIMULATED`` in every surface, it
-never contacts anything, and it is only ever selected by an explicit flag.
-
-The object *here* is still data-only.  Paper trading reads prices from the same
-terminal session through :meth:`MT5ObservationSource.market_data`, which wraps
-the terminal's quote/ticks surface -- never an order surface -- so paper mode
-can be priced from real broker data without any execution capability existing in
-this module.
+This module exposes terminal facts needed by Setup and the LIVE adapter. It has
+no credential input, account-switch operation, local fill source or local fill
+engine, or order-submission surface. A terminal connection occurs only after an
+explicit operator action and always binds to the selected running process.
 """
 
 from __future__ import annotations
@@ -34,11 +16,20 @@ from ..brokers.mt5.identity import account_fingerprint
 from ..brokers.mt5.terminal import (
     MT5DataRefused,
     MT5Error,
+    MT5FailureDiagnostic,
     MT5ModuleUnavailable,
     MT5Terminal,
     MT5TerminalUnavailable,
 )
-from ..config.mt5 import MT5Settings, MT5SettingsError
+from ..brokers.mt5.terminals import (
+    MT5TerminalChoiceRefused,
+    TerminalChoice,
+    attach_path_problem,
+    discovery_report,
+    normalise_terminal_path,
+    resolve as resolve_choice,
+)
+from ..config.mt5 import MT5Settings, mask_account_login
 
 #: States a session can be in.  The UI renders each one differently.
 DISCONNECTED = "DISCONNECTED"
@@ -62,17 +53,56 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+@dataclass(frozen=True)
+class ExistingSessionIdentity:
+    """Identity MT5 reported from one path-bound, attach-only read.
+
+    The raw login exists only long enough for Setup to compare it with a pending
+    confirmation or a saved expected profile.  Browser-facing code must use
+    :meth:`view`, which carries the stable mask instead of the full identifier.
+    """
+
+    server: str
+    account_login: int
+    terminal_label: str
+    selected_key: str
+
+    def view(self) -> dict[str, Any]:
+        return {
+            "server": str(self.server or "not available"),
+            "account": mask_account_login(self.account_login),
+            "terminal": str(self.terminal_label or "selected terminal"),
+            "selected": True,
+        }
+
+
 class ConnectionRefused(Exception):
     """Connect was attempted and refused, with an operator-readable reason."""
 
-    def __init__(self, reason: str, detail: str = "", hint: str = ""):
+    def __init__(
+        self,
+        reason: str,
+        detail: str = "",
+        hint: str = "",
+        *,
+        diagnostic: MT5FailureDiagnostic | None = None,
+    ):
         self.reason = reason
         self.detail = detail
         self.hint = hint
+        #: Only a bounded :class:`MT5FailureDiagnostic` may cross from the
+        #: official package into an operator-visible session view.  Raw external
+        #: exception text remains outside this object.
+        self.diagnostic = diagnostic
         super().__init__(reason if not detail else f"{reason}: {detail}")
 
     def audit_view(self) -> dict[str, Any]:
-        return {"reason": self.reason, "detail": self.detail, "hint": self.hint}
+        """Return only stable operator guidance, never internal detail text."""
+
+        result = {"reason": self.reason, "hint": self.hint}
+        if self.diagnostic is not None:
+            result["diagnostic"] = self.diagnostic.audit_view()
+        return result
 
 
 #: Reasons a Connect attempt can fail where the fix is in the terminal, not in
@@ -80,10 +110,10 @@ class ConnectionRefused(Exception):
 #: relaxing a check, and none echoes a value from the settings document.
 CONNECT_HINTS: dict[str, str] = {
     "mt5_account_mismatch": (
-        "MetaTrader 5 is signed in to a different account than the one "
-        "mt5_settings.local.json names. Sign in to the configured account inside "
-        "MetaTrader 5, then press Connect again. AXIOM will not accept a different "
-        "account, and it never switches accounts for you."
+        "MetaTrader 5 has a different account open than the one "
+        "mt5_settings.local.json names. Change to the configured account inside "
+        "MetaTrader 5, then attach again. Setup will not accept a different "
+        "account, overwrite the expected identity, or switch accounts."
     ),
     "mt5_server_mismatch": (
         "The terminal is connected to a different broker server than the one "
@@ -91,15 +121,95 @@ CONNECT_HINTS: dict[str, str] = {
         "server inside MetaTrader 5, then press Connect again -- or correct the "
         "settings document if that server is the one you meant."
     ),
+    "mt5_saved_identity_mismatch": (
+        "The selected terminal reports a different server or account from the "
+        "saved profile. Change the account inside MetaTrader 5, then attach again. "
+        "AXIOM will not overwrite the expected identity or switch accounts."
+    ),
+    "mt5_attach_identity_changed": (
+        "The selected terminal's reported identity changed before confirmation. "
+        "AXIOM did not save a profile; attach again and confirm a fresh readback."
+    ),
+    "mt5_attach_identity_invalid": (
+        "The selected terminal did not report a usable server and account identity. "
+        "Resolve that inside MetaTrader 5, then attach again."
+    ),
+    "mt5_initialize_refused": (
+        "MetaTrader 5 refused API initialization during the selected-terminal attach. "
+        "Setup records only the API code and a sanitized diagnostic. The documented "
+        "category is generic, not proof of a terminal title, path, account, or broker "
+        "cause; finish the terminal's own startup/update state and make a new request."
+    ),
+    "mt5_terminal_selection_required": (
+        "Choose one unique, already-running MetaTrader 5 terminal in Setup before "
+        "connecting. AXIOM will not guess a process or launch a terminal."
+    ),
     "mt5_terminal_not_connected": (
         "The terminal answered but is not connected to a broker. Reconnect inside "
         "MetaTrader 5, then press Connect here again."
     ),
+    "mt5_terminal_ambiguous": (
+        "More than one running MetaTrader 5 terminal shares the selected "
+        "executable path, and the official MetaTrader5 API selects a terminal by "
+        "path -- it cannot name which of those processes would receive an order. "
+        "AXIOM refuses instead of guessing. Close every copy but the one you "
+        "mean, then press Connect again."
+    ),
+    "mt5_terminal_path_mismatch": (
+        "The terminal session attached to a process that is not the one you "
+        "selected. Disconnect, close one of the terminals, and press Connect "
+        "again. No order may be sent until the session and the selection name "
+        "the same running terminal."
+    ),
+    "mt5_terminal_pid_mismatch": (
+        "The terminal session reported a different process than the one you "
+        "selected. Disconnect, refresh the list of running terminals, and choose "
+        "the intended terminal again. AXIOM will not route an order by guesswork."
+    ),
+    "mt5_terminal_not_running": (
+        "The configured or selected MetaTrader 5 terminal is not running. Open it "
+        "yourself, select the account inside MetaTrader 5 if needed, refresh Setup, "
+        "and attach again. AXIOM never starts a terminal for you."
+    ),
+    "mt5_terminal_path_unavailable": (
+        "Windows reported a MetaTrader 5 process but did not allow AXIOM to read "
+        "its executable path. Run AXIOM with permission to inspect that process or "
+        "use a terminal that can be identified unambiguously."
+    ),
+    "mt5_terminal_probe_failed": (
+        "AXIOM could not read the local list of running MetaTrader 5 processes, "
+        "so it cannot prove which terminal would answer. Resolve the Windows "
+        "permission issue and press Connect again."
+    ),
+    "mt5_selected_terminal_not_connected": (
+        "The selected terminal is not the open observation session. Connect the "
+        "selected terminal from Setup first; AXIOM will not create another terminal "
+        "connection for a live order route."
+    ),
+    "mt5_shared_terminal_not_connected": (
+        "The shared observation terminal is not connected. Connect it from Setup "
+        "first; AXIOM will not open a second terminal session."
+    ),
+    "mt5_existing_session_required": (
+        "AXIOM requires the selected MetaTrader 5 terminal to already be running. "
+        "Open it yourself, select it in Setup, then attach to its existing session; "
+        "AXIOM never starts a terminal, signs in, or guesses its process."
+    ),
+    "mt5_terminal_selection_lost": (
+        "The connected terminal is no longer bound to the choice made before "
+        "Connect. Disconnect and select the terminal again; AXIOM will not route "
+        "an order while that binding is missing."
+    ),
+    "mt5_terminal_selection_changed": (
+        "The terminal selection changed after Connect. Disconnect and reconnect "
+        "before trading so observation and order routing remain on one terminal."
+    ),
 }
 
 DEFAULT_CONNECT_HINT = (
-    "Open MetaTrader 5, sign in to the account you want, and leave it running; "
-    "then press Connect again."
+    "Open MetaTrader 5 and leave it running. In Setup, select the intended "
+    "terminal and use the explicit connection flow; AXIOM will not start or "
+    "guess a terminal."
 )
 
 
@@ -108,7 +218,7 @@ class ObservationSource(Protocol):
     """The narrow read-only surface the workstation may use."""
 
     source_id: str
-    kind: str  # "LIVE_TERMINAL" | "SIMULATED"
+    kind: str  # "LIVE_TERMINAL" for the attach-only product source
     label: str
 
     def connect(self) -> None: ...
@@ -116,8 +226,6 @@ class ObservationSource(Protocol):
     def disconnect(self) -> None: ...
 
     def snapshot(self) -> dict[str, Any]: ...
-
-    def symbol_records(self) -> Sequence[dict[str, Any]]: ...
 
 
 @dataclass
@@ -131,6 +239,23 @@ class MT5ObservationSource:
     kind: str = "LIVE_TERMINAL"
     label: str = "MetaTrader 5 terminal"
     _terminal: MT5Terminal | None = field(default=None, init=False, repr=False)
+    #: The operator's chosen running terminal, in force until this process ends
+    #: or the operator clears it. ``None`` is deliberately not connectable.
+    _selection: TerminalChoice | None = field(default=None, init=False, repr=False)
+    _candidates: tuple[Any, ...] = field(default=(), init=False, repr=False)
+    #: The last running-terminal read, kept for the page that renders it.
+    terminals_payload: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
+    #: What the connected session reported about the selected terminal;
+    #: separate from the process list above because one is a connection and the
+    #: other is only local process evidence.
+    observed_terminal: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
+    #: Sanitized identity from the attach-only Setup read. It has no full login,
+    #: credential material, or connection capability; a confirmation must still
+    #: reattach and revalidate before a profile can be written.
+    attach_observation: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
+    #: Injected process probe (tests only).  ``None`` uses the Windows one.
+    process_lister: Any = field(default=None, repr=False)
+    title_lookup: Any = field(default=None, repr=False)
 
     def _module(self) -> Any:
         if self.module is None:
@@ -151,6 +276,21 @@ class MT5ObservationSource:
                 validation.reason,
                 "Fix the local settings document, then try again.",
             )
+        selection, selection_error = self._selection_for_connect()
+        if selection_error is not None:
+            reason, detail = selection_error
+            raise ConnectionRefused(
+                reason, detail, CONNECT_HINTS.get(reason, DEFAULT_CONNECT_HINT)
+            )
+        if selection is None:
+            # Defensive: _selection_for_connect is fail-closed, but preserve the
+            # selected-process invariant if a future implementation changes it.
+            raise ConnectionRefused(
+                "mt5_terminal_selection_required",
+                "no selected running terminal",
+                CONNECT_HINTS["mt5_terminal_selection_required"],
+            )
+        settings = selection.settings_for(self.settings)
         try:
             module = self._module()
         except MT5ModuleUnavailable as exc:
@@ -159,20 +299,358 @@ class MT5ObservationSource:
                 exc.detail,
                 "Install the official package: py -m pip install MetaTrader5",
             ) from exc
-        terminal = MT5Terminal(self.settings, module=module, clock=self.clock)
+        terminal = MT5Terminal(
+            settings,
+            module=module,
+            clock=self.clock,
+            process_lister=self.process_lister,
+        )
         try:
-            terminal.connect()
+            status = terminal.connect()
         except MT5TerminalUnavailable as exc:
             raise ConnectionRefused(
                 exc.reason,
                 exc.detail,
                 CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT),
+                diagnostic=exc.diagnostic,
             ) from exc
         except MT5Error as exc:
             raise ConnectionRefused(
+                exc.reason,
+                exc.detail,
+                CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT),
+                diagnostic=exc.diagnostic,
+            ) from exc
+        if selection is not None:
+            # The terminal names the folder it runs from.  When that is not the
+            # selected terminal, this session is talking to another process, and
+            # an order routed through it could land somewhere nobody chose.
+            problem = attach_path_problem(selection, status)
+            if problem is not None:
+                terminal.disconnect()
+                raise ConnectionRefused(
+                    problem.reason,
+                    problem.detail,
+                    CONNECT_HINTS.get(problem.reason, DEFAULT_CONNECT_HINT),
+                )
+            self.observed_terminal = dict(selection.audit_view())
+        self._terminal = terminal
+        self._selection = selection
+
+    def observe_existing_selected_identity(self) -> ExistingSessionIdentity:
+        """Read the selected terminal's current identity without changing it.
+
+        This is the first half of Setup's attach/confirm flow.  It is deliberately
+        unavailable to normal Connect: a profile-bound connection still requires
+        its exact saved server/account.  Here no profile exists yet, so the method
+        performs a path-only attach, checks the selected process before and after
+        each status read, returns only a masked browser view, and always releases
+        the temporary API session.  It has no credential argument and never calls
+        ``MT5.login``.
+        """
+
+        selection, selection_error = self._selection_for_connect()
+        if selection_error is not None:
+            reason, detail = selection_error
+            raise ConnectionRefused(
+                reason, detail, CONNECT_HINTS.get(reason, DEFAULT_CONNECT_HINT)
+            )
+        if selection is None:
+            raise ConnectionRefused(
+                "mt5_terminal_selection_required",
+                "no selected running terminal",
+                CONNECT_HINTS["mt5_terminal_selection_required"],
+            )
+        try:
+            module = self._module()
+        except MT5ModuleUnavailable as exc:
+            raise ConnectionRefused(
+                "metatrader5_package_missing",
+                exc.detail,
+                "Install the official package: py -m pip install MetaTrader5",
+            ) from exc
+
+        terminal: MT5Terminal | None = None
+        try:
+            terminal, first = MT5Terminal.attach_existing_session(
+                terminal_path=selection.executable_path,
+                module=module,
+                timeout_ms=int(getattr(self.settings, "timeout_ms", 60_000) or 60_000),
+                clock=self.clock,
+                process_lister=self.process_lister,
+            )
+            problem = attach_path_problem(selection, first)
+            if problem is not None:
+                raise ConnectionRefused(
+                    problem.reason,
+                    problem.detail,
+                    CONNECT_HINTS.get(problem.reason, DEFAULT_CONNECT_HINT),
+                )
+            binding_problem = self._selection_binding_problem()
+            if binding_problem is not None:
+                reason, detail = binding_problem
+                raise ConnectionRefused(
+                    reason, detail, CONNECT_HINTS.get(reason, DEFAULT_CONNECT_HINT)
+                )
+
+            # A second read after a fresh process-table proof catches an account
+            # or server change during the attach itself.  The values are compared
+            # internally only; no full account identifier reaches a view, log, or
+            # error detail.
+            final = terminal.status()
+            problem = attach_path_problem(selection, final)
+            if problem is not None:
+                raise ConnectionRefused(
+                    problem.reason,
+                    problem.detail,
+                    CONNECT_HINTS.get(problem.reason, DEFAULT_CONNECT_HINT),
+                )
+            binding_problem = self._selection_binding_problem()
+            if binding_problem is not None:
+                reason, detail = binding_problem
+                raise ConnectionRefused(
+                    reason, detail, CONNECT_HINTS.get(reason, DEFAULT_CONNECT_HINT)
+                )
+            if (
+                int(getattr(first, "account_login", 0) or 0)
+                != int(getattr(final, "account_login", 0) or 0)
+                or str(getattr(first, "account_server", "") or "")
+                != str(getattr(final, "account_server", "") or "")
+            ):
+                raise ConnectionRefused(
+                    "mt5_attach_identity_changed",
+                    "the terminal identity changed while AXIOM was reading it",
+                    CONNECT_HINTS["mt5_attach_identity_changed"],
+                )
+            identity = ExistingSessionIdentity(
+                server=str(getattr(final, "account_server", "") or ""),
+                account_login=int(getattr(final, "account_login", 0) or 0),
+                terminal_label=str(getattr(selection, "label", "") or "selected terminal"),
+                selected_key=self.selected_terminal_key(),
+            )
+            self.attach_observation = identity.view()
+            return identity
+        except ConnectionRefused:
+            raise
+        except MT5TerminalUnavailable as exc:
+            raise ConnectionRefused(
+                exc.reason,
+                exc.detail,
+                CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT),
+                diagnostic=exc.diagnostic,
+            ) from exc
+        except MT5Error as exc:
+            raise ConnectionRefused(
+                exc.reason,
+                exc.detail,
+                CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT),
+                diagnostic=exc.diagnostic,
+            ) from exc
+        except Exception as exc:
+            raise ConnectionRefused(
+                "mt5_attach_refused",
+                "the attach identity read did not complete",
+                "Check the selected already-running terminal and attach again.",
+            ) from exc
+        finally:
+            if terminal is not None:
+                terminal.disconnect()
+
+    def _selection_binding_problem(self) -> tuple[str, str] | None:
+        """Fresh selected-process evidence, never a stale in-memory assertion."""
+
+        binding = self.selection_binding()
+        if binding is None:
+            return ("mt5_terminal_selection_required", "no selected running terminal")
+        reason = str(binding.get("problem") or "")
+        if not reason:
+            return None
+        return reason, str(binding.get("problem_detail") or "")
+
+    def _selection_for_connect(self) -> tuple[TerminalChoice | None, tuple[str, str] | None]:
+        """The running terminal to open, or why no safe connection exists.
+
+        This is the guard before the official API's ``initialize(path)`` call.
+        That API may start a terminal when the path is absent, which is not an
+        operation AXIOM is allowed to perform.  A process-table read therefore
+        has to prove that the requested executable is already running before we
+        call it.  The selected process is also rechecked after connect.
+        """
+
+        self.terminals()  # refresh the running list; a read, never a connection
+        errors = tuple(self.terminals_payload.get("errors") or ())
+        if errors:
+            first = errors[0]
+            reason = str(first.get("reason") or "mt5_terminal_probe_failed")
+            detail = str(first.get("detail") or "")
+            return None, (reason, detail)
+
+        selection = self._selection
+        if selection is not None:
+            if not self.selected_terminal_running():
+                return None, (
+                    "mt5_terminal_not_running",
+                    "the selected terminal is no longer running or is ambiguous",
+                )
+            return selection, None
+        return None, (
+            "mt5_terminal_selection_required",
+            "select one currently running terminal before attaching",
+        )
+
+    def select_terminal(self, key: str) -> dict[str, Any]:
+        """Choose one running terminal, in place.  Connects nothing.
+
+        Refused while a session is open: the observation source, the live
+        adapter and every order route share the one session this object owns, so
+        the terminal is chosen before Connect and never swapped underneath them.
+        An ambiguous path is refused -- never resolved into a guess.
+        """
+
+        if self.connected:
+            raise ConnectionRefused(
+                "mt5_terminal_already_connected",
+                "disconnect before choosing a different terminal",
+                "Press Disconnect, choose the terminal, then press Connect.",
+            )
+        if self.kind != "LIVE_TERMINAL":
+            raise ConnectionRefused(
+                "mt5_terminal_choice_unavailable",
+                "this source has no terminal to choose",
+                "Terminal selection applies to a real MetaTrader 5 session only.",
+            )
+        self.terminals()
+        try:
+            choice = resolve_choice(self._candidates, key)
+        except MT5TerminalChoiceRefused as exc:
+            raise ConnectionRefused(
                 exc.reason, exc.detail, CONNECT_HINTS.get(exc.reason, DEFAULT_CONNECT_HINT)
             ) from exc
-        self._terminal = terminal
+        if choice is None:
+            raise ConnectionRefused(
+                "mt5_terminal_not_listed",
+                "no running terminal matches that selection",
+                "Reload the Setup page and choose from the terminals listed there.",
+            )
+        self._selection = choice
+        return choice.audit_view()
+
+    def clear_terminal_choice(self) -> None:
+        """Forget the selection while disconnected.  Connects nothing.
+
+        A connected session cannot be unbound underneath the shared live adapter:
+        changing or clearing the choice is deliberately a disconnect-first action.
+        """
+
+        if self.connected:
+            raise ConnectionRefused(
+                "mt5_terminal_already_connected",
+                "disconnect before clearing the terminal choice",
+                "Press Disconnect, then choose one currently running terminal.",
+            )
+        self._selection = None
+        self.observed_terminal = {}
+        self.terminals()
+
+    def terminals(self) -> dict[str, Any]:
+        """Every running terminal, read-only, for the chooser.
+
+        The same list is handed to the live adapter as its adoption filter, so
+        the observation session, the adapter and any order route can only ever
+        attach to the terminal that appears here and was selected.
+        """
+
+        report = discovery_report(
+            configured_path=str(self.settings.terminal_path),
+            process_lister=self.process_lister,
+            title_lookup=self.title_lookup,
+        )
+        self.terminals_payload = {
+            "candidates": [item.audit_view() for item in report["candidates"]],
+            "ambiguous_count": len(tuple(report["ambiguous_paths"])),
+            "errors": [item.audit_view() for item in report["errors"]],
+            "configured_path": bool(str(report["configured_path"] or "")),
+            "selection_present": bool(self._selection is not None),
+        }
+        self._candidates = tuple(report["candidates"])
+        return self.terminals_payload
+
+    def selected_terminal_key(self) -> str:
+        selection = self._selection
+        if selection is None:
+            return ""
+        return f"{selection.path_key}#{int(selection.pid or 0)}"
+
+    @property
+    def selected_terminal(self) -> dict[str, Any]:
+        selection = self._selection
+        return dict(selection.audit_view()) if selection is not None else {}
+
+    def selected_terminal_running(self) -> bool:
+        selection = self._selection
+        if selection is None:
+            return False
+        for candidate in self._candidates:
+            if normalise_terminal_path(candidate.executable_path) != selection.path_key:
+                continue
+            if candidate.ambiguous or not candidate.selectable:
+                return False
+            return any(int(item.pid) == int(selection.pid) for item in candidate.processes)
+        return False
+
+    def selection_binding(self) -> dict[str, Any] | None:
+        """The selected-process binding and its current safety state.
+
+        The live adapter calls this at connect and before every order route.  It
+        refreshes the process table so a second process that appears at the same
+        executable path after Connect turns into an explicit fail-closed binding
+        problem, rather than a stale PID/path assertion.
+        """
+
+        selection = self._selection
+        if selection is None:
+            return None
+        binding: dict[str, Any] = {
+            "executable_path": selection.executable_path,
+            "pid": int(selection.pid or 0),
+            "label": selection.label,
+        }
+        # Keep this read local rather than calling ``terminals()``: execution
+        # runs on its own worker thread, while a browser page can refresh the
+        # chooser at the same time.  The binding check needs fresh evidence, not
+        # a mutation of the UI's last-rendered payload.
+        report = discovery_report(
+            configured_path=str(self.settings.terminal_path),
+            process_lister=self.process_lister,
+            title_lookup=self.title_lookup,
+        )
+        errors = tuple(report.get("errors") or ())
+        if errors:
+            first = errors[0]
+            binding["problem"] = str(getattr(first, "reason", "") or "mt5_terminal_probe_failed")
+            binding["problem_detail"] = str(getattr(first, "detail", "") or "")
+            return binding
+        candidate = next(
+            (
+                item
+                for item in tuple(report.get("candidates") or ())
+                if normalise_terminal_path(item.executable_path) == selection.path_key
+            ),
+            None,
+        )
+        if candidate is None or not candidate.processes:
+            binding["problem"] = "mt5_terminal_not_running"
+            binding["problem_detail"] = "the selected terminal is no longer running"
+        elif candidate.ambiguous:
+            binding["problem"] = "mt5_terminal_ambiguous"
+            binding["problem_detail"] = "multiple running terminals share the selected executable path"
+        elif not candidate.selectable:
+            binding["problem"] = "mt5_terminal_path_unavailable"
+            binding["problem_detail"] = "the selected process no longer has a usable executable path"
+        elif not any(int(item.pid) == int(selection.pid) for item in candidate.processes):
+            binding["problem"] = "mt5_terminal_not_running"
+            binding["problem_detail"] = "the selected terminal process is no longer running"
+        return binding
 
     @property
     def terminal(self) -> MT5Terminal | None:
@@ -185,52 +663,6 @@ class MT5ObservationSource:
         if self._terminal is None or not self._terminal.connected:
             return None
         return self._terminal
-
-    def symbol_read(self) -> Any:
-        """The terminal's whole symbol list with its specifications, read-only.
-
-        Returns the :class:`~.symbols.SymbolRead`, which carries the records *and*
-        how much of the reported list they cover.  Read-only, and never filled in: a
-        symbol the terminal returns without a specification comes back with just its
-        name, so the page can say it could not be verified instead of guessing what
-        it is.  Broker names are kept byte for byte, suffixes included, and no call
-        here selects anything in Market Watch or changes the account.
-        """
-
-        if self._terminal is None or not self._terminal.connected:
-            from .symbols import SymbolRead
-
-            return SymbolRead()
-        from .symbols import records_from_terminal
-
-        return records_from_terminal(self._terminal, MAX_SYMBOL_READS)
-
-    def symbol_records(self) -> Sequence[dict[str, Any]]:
-        """The same read as :meth:`symbol_read`, without its coverage counts."""
-
-        return self.symbol_read().records
-
-    def market_data(self, freshness: Any) -> Any:
-        """The terminal's quote surface, wrapped for paper execution.
-
-        This is the *data* half of the terminal: ``quote``, ``ticks``, and
-        ``resolve_symbol``.  There is no order surface in the object returned, so
-        a paper decision can be priced from real broker ticks without gaining any
-        ability to send anything.
-        """
-
-        if self._terminal is None or not self._terminal.connected:
-            raise ConnectionRefused(
-                "not_connected",
-                "no terminal session is open",
-                "Press Connect first. Paper trading reads prices from the terminal "
-                "you connected; without it there is no price to use.",
-            )
-        from ..execution.live_data_paper import TerminalMarketData
-
-        return TerminalMarketData(
-            terminal=self._terminal, freshness=freshness, clock=self.clock
-        )
 
     def disconnect(self) -> None:
         if self._terminal is not None:
@@ -262,7 +694,7 @@ class MT5ObservationSource:
         return {
             "connected": True,
             "source_kind": self.kind,
-            #: Where a paper fill would be priced from.  Real ticks, or none.
+            #: Terminal ticks are available for read-only execution readiness.
             "market_data": "TERMINAL_TICKS",
             "terminal": {
                 "name": status.terminal_name,
@@ -271,6 +703,12 @@ class MT5ObservationSource:
                 "connected": status.terminal_connected,
                 "trade_allowed": status.trade_allowed,
                 "tradeapi_disabled": status.tradeapi_disabled,
+                #: Which running terminal this session is attached to: the
+                #: operator's choice, and the process id the terminal reports.
+                #: No account value is added here; the account stays below.
+                "selected": dict(self.observed_terminal),
+                "pid": status.terminal_pid,
+                "path": "<local-terminal-path>" if status.path else "",
             },
             "account": {
                 "login": "<redacted>",
@@ -295,91 +733,6 @@ class MT5ObservationSource:
             "symbol_error": symbol_error,
             "observed_at": status.time if hasattr(status, "time") else None,
         }
-
-
-#: The simulator's account is deliberately unlike a real one: an obviously fake
-#: server name, a demo mode, and round numbers.  It is never presented as real.
-SIMULATED_ACCOUNT = {
-    "login": "<redacted>",
-    "fingerprint": account_fingerprint(90000001),
-    "server": "SIMULATOR-DEMO",
-    "company": "AXIOM offline simulator",
-    "currency": "USD",
-    "currency_digits": 2,
-    "leverage": 100,
-    "mode": "DEMO",
-    "mode_confirmed": True,
-    "trade_mode": 0,
-    "margin_mode": "RETAIL_HEDGING",
-    "fifo_close": False,
-    "trade_allowed": False,
-    "balance_reporting": "withheld",
-    #: Marks every value above as an illustration. Nothing here was read from a
-    #: broker, and the interface must say so wherever it shows them.
-    "sample": True,
-}
-
-SIMULATED_SYMBOLS: tuple[dict[str, Any], ...] = (
-    {"name": "SAMPLE_EURUSD", "description": "Sample major pair", "digits": 5, "tradable": True},
-    {"name": "SAMPLE_GBPUSD", "description": "Sample major pair", "digits": 5, "tradable": True},
-    {"name": "SAMPLE_USDJPY", "description": "Sample major pair", "digits": 3, "tradable": True},
-    {"name": "SAMPLE_XAUUSD", "description": "Sample metal", "digits": 2, "tradable": False},
-)
-
-
-@dataclass
-class SimulatedObservationSource:
-    """A labelled stand-in so the interface can be explored without MT5."""
-
-    clock: Callable[[], datetime] | None = None
-    source_id: str = "offline-simulator"
-    kind: str = "SIMULATED"
-    label: str = "Offline simulator (no terminal attached)"
-    _connected: bool = field(default=False, init=False)
-
-    @property
-    def connected(self) -> bool:
-        return self._connected
-
-    def connect(self) -> None:
-        self._connected = True
-
-    def disconnect(self) -> None:
-        self._connected = False
-
-    def snapshot(self) -> dict[str, Any]:
-        clock = self.clock or _utc_now
-        if not self._connected:
-            return {"connected": False, "source_kind": self.kind}
-        return {
-            "connected": True,
-            "source_kind": self.kind,
-            "market_data": "SAMPLE",
-            "simulated": True,
-            "terminal": {
-                "name": "AXIOM offline simulator",
-                "build": 0,
-                "company": "AXIOM offline simulator",
-                "connected": True,
-                "trade_allowed": False,
-                "tradeapi_disabled": True,
-            },
-            "account": dict(SIMULATED_ACCOUNT),
-            "sample": True,
-            "symbols": [dict(item) for item in SIMULATED_SYMBOLS],
-            "symbols_reported": len(SIMULATED_SYMBOLS),
-            "symbols_carried": len(SIMULATED_SYMBOLS),
-            "symbol_error": "",
-            "observed_at": clock(),
-        }
-
-    def symbol_records(self) -> Sequence[dict[str, Any]]:
-        """Sample symbols only.  They carry no specification, so none of them can
-        be verified as a currency pair -- and none of them pretends to be one."""
-
-        if not self._connected:
-            return ()
-        return tuple(dict(item) for item in SIMULATED_SYMBOLS)
 
 
 @dataclass
@@ -425,6 +778,30 @@ class ObservationSession:
         self.connect_count += 1
         self.snapshot_data = self.source.snapshot()
         return self.view()
+
+    def replace_source(self, source: ObservationSource) -> None:
+        """Install a newly saved profile while no session is open.
+
+        The source object is replaced in place rather than replacing the
+        ``ObservationSession`` itself: read-only consumers retain their
+        one session reference and cannot keep a stale terminal behind a new
+        profile.  A connected source is never swapped underneath them.
+        """
+
+        if self.connected or self.state == CONNECTING:
+            raise ConnectionRefused(
+                "mt5_terminal_already_connected",
+                "disconnect before changing the connection profile",
+                "Disconnect first. A terminal selection is process-bound for this workstation lifetime.",
+            )
+        try:
+            self.source.disconnect()
+        except Exception:
+            pass
+        self.source = source
+        self.state = DISCONNECTED
+        self.last_error = None
+        self.snapshot_data = {}
 
     def disconnect(self) -> dict[str, Any]:
         """Disconnect because the operator asked.  Never called implicitly."""
@@ -474,8 +851,8 @@ class ObservationSession:
         """The connected source's read-only terminal surface, or ``None``.
 
         This is the *data* half of whatever is connected: symbol names, symbol
-        specs, and ticks.  The object has no order surface at all, so a runner
-        priced from it can read the broker's market without gaining any ability
+        specs, and ticks. The object has no order surface at all, so a consumer
+        can read the broker's market without gaining any ability
         to trade.  ``None`` means "not connected" or "this source has no
         terminal" -- both are reported as blockers, never worked around.
         """
@@ -486,40 +863,10 @@ class ObservationSession:
         # A property that refuses when disconnected is a refusal, not a crash.
         return candidate if candidate is not None else None
 
-    def market_data(self, freshness: Any = None) -> Any:
-        """The connected source's read-only quote surface.
-
-        Raises :class:`ConnectionRefused` with an operator-facing reason instead
-        of failing deep inside the runner, so the page can say what to do.
-        """
-
-        if not self.connected:
-            raise ConnectionRefused(
-                "terminal_not_connected",
-                "no terminal session is open",
-                "Press Connect on the Setup page, then start the runner again.",
-            )
-        provider = getattr(self.source, "market_data", None)
-        if provider is None:
-            raise ConnectionRefused(
-                "market_data_unavailable",
-                "this session exposes no live market data",
-                "A simulator preview has no terminal to price from. Start the "
-                "workstation against your terminal to run the live-tick lane.",
-            )
-        return provider(freshness)
-
     def market_data_class(self) -> str:
-        """Where prices would come from right now: terminal ticks, or nothing."""
+        """Report whether the selected terminal exposes its read-only tick surface."""
 
-        if not self.connected:
-            return "NONE"
-        kind = getattr(self.source, "kind", "")
-        if kind == "SIMULATED":
-            return "SAMPLE"
-        if kind == "LIVE_TERMINAL":
-            return "TERMINAL_TICKS"
-        return "NONE"
+        return "TERMINAL_TICKS" if self.connected and self.market_data_source() is not None else "NONE"
 
     @property
     def connected(self) -> bool:
@@ -546,48 +893,6 @@ class ObservationSession:
             return max(0, reported)
         return len(self.symbols())
 
-    def symbol_read(self) -> Any:
-        """What the source read, with how much of its list that covers.
-
-        Delegates to a source that can report its own coverage (the MT5 adapter
-        does), so the page can say how many reported names were examined.  A
-        source that only offers records is wrapped, and then nothing is claimed
-        about names it may hold beyond them.
-        """
-
-        from .symbols import SymbolRead
-
-        if not self.connected:
-            return SymbolRead()
-        reader = getattr(self.source, "symbol_read", None)
-        if callable(reader):
-            try:
-                read = reader()
-            except Exception:
-                read = None
-            if isinstance(read, SymbolRead):
-                return read
-        records = self.symbol_records()
-        return SymbolRead(records=tuple(records), reported=len(records), examined=len(records))
-
-    def symbol_records(self) -> Sequence[Mapping[str, Any]]:
-        """What the connected source reports for each symbol, for verification.
-
-        Falls back to the snapshot's names when a source cannot describe its
-        symbols; a name on its own is not enough to verify anything, so those
-        records stay unverified rather than being assumed to be a pair.
-        """
-
-        if not self.connected:
-            return ()
-        reader = getattr(self.source, "symbol_records", None)
-        if reader is not None:
-            try:
-                return tuple(reader())
-            except Exception:
-                return ()
-        return tuple(dict(item) for item in self.symbols())
-
     def view(self) -> dict[str, Any]:
         return {
             "state": self.state,
@@ -604,10 +909,39 @@ class ObservationSession:
             "auto_disconnect": False,
             "polling": False,
             "market_data": self.market_data_class(),
-            #: This object holds a data terminal only; execution mode decides
-            #: whether a strategy's order is simulated or routed elsewhere.
+            #: This object holds a data terminal only; it cannot submit orders.
             "trading_capability": "none",
             "market_data_available": self.market_data_source() is not None,
+        }
+
+    def terminal_view(self) -> dict[str, Any]:
+        """The terminal chooser and its state, read on demand.
+
+        Kept off :meth:`view` because it reads the process table, and a page that
+        renders on every request should be able to say so at the one place that
+        shows the choice.  Nothing here connects.
+        """
+
+        # A read of the process table, never a connection.  It runs on every call
+        # so a terminal the operator opens (or closes) after the page was loaded
+        # is reflected without a restart -- and so the list this session and the
+        # live adapter act on is the list as it is now.
+        payload: dict[str, Any] = {}
+        reader = getattr(self.source, "terminals", None)
+        if callable(reader) and getattr(self.source, "kind", "") == "LIVE_TERMINAL":
+            try:
+                payload = dict(reader() or {})
+            except Exception:
+                payload = {}
+        selected = dict(getattr(self.source, "selected_terminal", {}) or {})
+        return {
+            "terminals": payload,
+            "selected": selected,
+            # The chooser read above is the visible state.  Do not invoke the
+            # execution binding here: that performs its own fresh process-table
+            # read for the adapter worker and must not be duplicated by a page
+            # render.
+            "choice_bound": bool(selected),
         }
 
 
@@ -615,18 +949,19 @@ def session_from_settings(
     settings: MT5Settings,
     *,
     module: Any | None = None,
-    simulate: bool = False,
     clock: Callable[[], datetime] | None = None,
+    process_lister: Any = None,
+    title_lookup: Any = None,
 ) -> ObservationSession:
-    """Build the session the workstation uses.
+    """Build an unconnected attach-only session for one saved local profile."""
 
-    ``simulate=True`` is only passed by the launcher's explicit offline flag.
-    """
-
-    if simulate:
-        source: ObservationSource = SimulatedObservationSource(clock=clock)
-    else:
-        source = MT5ObservationSource(settings=settings, module=module, clock=clock)
+    source: ObservationSource = MT5ObservationSource(
+        settings=settings,
+        module=module,
+        clock=clock,
+        process_lister=process_lister,
+        title_lookup=title_lookup,
+    )
     return ObservationSession(source=source, clock=clock)
 
 
@@ -647,10 +982,10 @@ def locked_session(
     """
 
     resolved_detail = detail or (
-        "No mt5_settings.local.json was found next to the launcher."
+        "No MetaTrader 5 connection profile has been saved yet (mt5_settings.local.json)."
     )
     resolved_hint = hint or (
-        "Create the settings document from the template on the setup screen."
+        "Open Setup, select a running terminal, and save the non-secret connection profile."
     )
 
     class _Unavailable:
@@ -679,14 +1014,12 @@ __all__ = [
     "ConnectionRefused",
     "DISCONNECTED",
     "ERROR",
+    "ExistingSessionIdentity",
     "MAX_SYMBOLS",
     "MAX_SYMBOL_READS",
     "MT5ObservationSource",
     "ObservationSession",
     "ObservationSource",
-    "SIMULATED_ACCOUNT",
-    "SIMULATED_SYMBOLS",
-    "SimulatedObservationSource",
     "locked_session",
     "session_from_settings",
 ]

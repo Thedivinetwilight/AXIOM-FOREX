@@ -6,21 +6,160 @@ module load: the adapter receives the module object (production passes
 missing function, a wrong-shaped result, or a terminal error becomes a typed
 refusal instead of an exception escaping the trading path.
 
-Nothing here sends or modifies an order.  Terminal status, symbol discovery,
-and market data only.
+Nothing here sends or modifies an order. It reads terminal status, symbols, and
+market data; its attach-only primitive reads a selected already-running terminal
+without credentials or account mutation so Setup can confirm that existing
+identity before writing a profile.
 """
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Iterable, Mapping, Sequence
+from os import name as _os_name
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from app.data.models import ForexQuote
-from app.universe.specs import CurrencyPairSpec
+from ...live.instruments import CurrencyPairSpec
+from ...live.market import ForexQuote
 
-from ...config.mt5 import MT5Settings
+from ...config.mt5 import MT5Settings, mask_account_login
+
+
+# -- bounded API diagnostics -------------------------------------------------
+#
+# ``last_error()`` belongs to an external compiled module.  Its description is
+# useful to a local operator, but it is not a safe browser/log value: versions of
+# the terminal have included executable paths and an implementation could include
+# arbitrary text.  Keep the only rendered form intentionally small and redact
+# the few shapes that could name a machine, account, or secret.  The numeric code
+# is surfaced independently, so a redacted description does not hide the useful
+# API evidence.
+
+_MT5_ERROR_TEXT_LIMIT = 180
+_MT5_ERROR_CODE_MIN = -2_147_483_648
+_MT5_ERROR_CODE_MAX = 2_147_483_647
+_MT5_URL_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s,;]+")
+_MT5_EMAIL_RE = re.compile(r"(?i)\b[^\s@,;]+@[^\s@,;]+\b")
+# Keep the path matcher deliberately greedy until a quote/newline.  Over-redacting
+# a trailing fragment is preferable to leaving even part of a Windows path (which
+# may contain spaces) in a browser or workstation console.
+_MT5_WINDOWS_PATH_RE = re.compile(r'''(?i)(?:[a-z]:[\\/]|\\\\)[^"'\r\n]*''')
+_MT5_POSIX_PATH_RE = re.compile(r'''(?<![a-z0-9_.-])/(?:[^"'\r\n]*)''')
+_MT5_SECRET_ASSIGNMENT_RE = re.compile(
+    r"(?i)\b(?:password|pass|passphrase|passcode|pwd|secret|token|credential|login|account)\b"
+    r"(?:\s*(?:=|:|is)\s*|\s+)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+_MT5_LONG_NUMBER_RE = re.compile(r"\d{5,}")
+_MT5_SPACE_RE = re.compile(r"\s+")
+
+#: Generic categories documented by the official package's public result
+#: constants.  They are intentionally API-level categories only: no code here
+#: infers a terminal identity, account, broker state, or Windows root cause.
+_MT5_ERROR_CATEGORIES: dict[int, tuple[str, str]] = {
+    -10003: ("internal_initialization_failure", "internal initialization failure"),
+    -10004: ("internal_connection_failure", "internal connection failure"),
+    -10005: ("internal_timeout", "internal timeout"),
+}
+
+
+def _bounded_mt5_error_code(value: Any) -> int:
+    """Return one ordinary signed API result code, or ``0`` when malformed."""
+
+    if isinstance(value, bool):
+        return 0
+    try:
+        code = int(value)
+    except Exception:
+        return 0
+    if _MT5_ERROR_CODE_MIN <= code <= _MT5_ERROR_CODE_MAX:
+        return code
+    return 0
+
+
+def sanitize_mt5_error_text(value: Any) -> str:
+    """Make external ``last_error`` text safe for a local UI or console.
+
+    This is deliberately a lossy presentation value.  It normalizes whitespace,
+    removes control/non-ASCII characters, redacts URL/email/path/secret-shaped
+    fragments and long numeric identifiers, and caps the result.  It must never
+    be used as a machine-readable protocol value.
+    """
+
+    if value is None:
+        return ""
+    try:
+        text = str(value)
+    except Exception:
+        return ""
+    text = unicodedata.normalize("NFKC", text)
+    text = "".join(
+        character if character.isascii() and character.isprintable() else " "
+        for character in text
+    )
+    text = _MT5_SECRET_ASSIGNMENT_RE.sub("[redacted]", text)
+    text = _MT5_URL_RE.sub("[address]", text)
+    text = _MT5_EMAIL_RE.sub("[address]", text)
+    text = _MT5_WINDOWS_PATH_RE.sub("[path]", text)
+    text = _MT5_POSIX_PATH_RE.sub("[path]", text)
+    text = _MT5_LONG_NUMBER_RE.sub("[number]", text)
+    # Keep the final presentation vocabulary deliberately narrow.  In
+    # particular, do not retain quotes, equals signs, slashes, or backslashes
+    # that could carry a raw path or secret-shaped assignment missed above.
+    text = "".join(
+        character
+        if character.isalnum() or character in " .,:;()[]_-"
+        else " "
+        for character in text
+    )
+    text = _MT5_SPACE_RE.sub(" ", text).strip(" .")
+    if len(text) <= _MT5_ERROR_TEXT_LIMIT:
+        return text
+    return text[: _MT5_ERROR_TEXT_LIMIT - 3].rstrip() + "..."
+
+
+@dataclass(frozen=True)
+class MT5FailureDiagnostic:
+    """Safe evidence from one rejected official-MT5 API operation."""
+
+    operation: str
+    code: int
+    category: str
+    category_label: str
+    message: str
+
+    def audit_view(self) -> dict[str, Any]:
+        return {
+            "operation": self.operation,
+            "code": self.code,
+            "category": self.category,
+            "category_label": self.category_label,
+            "message": self.message,
+        }
+
+
+def mt5_failure_diagnostic(operation: str, code: Any, text: Any) -> MT5FailureDiagnostic:
+    """Build safe, generic diagnostic evidence without guessing a root cause."""
+
+    safe_code = _bounded_mt5_error_code(code)
+    category, category_label = _MT5_ERROR_CATEGORIES.get(
+        safe_code,
+        ("unclassified", "no documented generic category"),
+    )
+    try:
+        operation_name = str(operation)
+    except Exception:
+        operation_name = "operation"
+    return MT5FailureDiagnostic(
+        operation=operation_name if operation_name == "initialize" else "operation",
+        code=safe_code,
+        category=category,
+        category_label=category_label,
+        message=sanitize_mt5_error_text(text),
+    )
+
 
 # -- constants from the official integration --------------------------------
 # Declared locally so a fake module (tests) never has to reproduce them, and so
@@ -77,9 +216,18 @@ TIMEFRAMES: dict[str, tuple[int, int]] = {
 class MT5Error(Exception):
     """Base class: a typed refusal from the MT5 integration."""
 
-    def __init__(self, reason: str, detail: str = ""):
+    def __init__(
+        self,
+        reason: str,
+        detail: str = "",
+        *,
+        diagnostic: MT5FailureDiagnostic | None = None,
+    ):
         self.reason = reason
         self.detail = detail
+        #: Optional safe evidence from the official API.  It is present only
+        #: when this wrapper created it from bounded ``last_error()`` values.
+        self.diagnostic = diagnostic
         super().__init__(reason if not detail else f"{reason}: {detail}")
 
 
@@ -329,6 +477,11 @@ class MT5TerminalStatus:
     error_code: int
     error_text: str
     module_version: str
+    #: The process that answered, as the terminal reports it, and the folder it
+    #: runs from.  Read only to confirm the session attached to the terminal the
+    #: operator selected; neither value is a secret and neither is an account.
+    terminal_pid: int = 0
+    path: str = ""
 
     def audit_view(self) -> dict[str, Any]:
         return {
@@ -341,9 +494,9 @@ class MT5TerminalStatus:
             "terminal_name": self.terminal_name,
             "path_configured": self.path_configured,
             "server": self.server,
-            "account_login": self.account_login,
+            "account_login": mask_account_login(self.account_login),
             "account_server": self.account_server,
-            "account_name": self.account_name,
+            "account_name": "<withheld>" if self.account_name else "",
             "account_currency": self.account_currency,
             "currency_digits": self.currency_digits,
             "trade_mode": self.trade_mode,
@@ -354,18 +507,46 @@ class MT5TerminalStatus:
             "margin_mode_name": self.margin_mode_name,
             "leverage": self.leverage,
             "fifo_close": self.fifo_close,
-            "balance": self.balance,
-            "equity": self.equity,
-            "margin": self.margin,
-            "margin_free": self.margin_free,
-            "margin_level": self.margin_level,
-            "margin_so_call": self.margin_so_call,
-            "margin_so_so": self.margin_so_so,
+            # Raw balance/equity/margin values are execution-account facts, not
+            # browser/log/audit data. Consumers may report that they were withheld
+            # but cannot reconstruct a brokerage balance from a status payload.
+            "balance_reporting": "withheld",
             "error_code": self.error_code,
             "error_text": self.error_text,
             "module_version": self.module_version,
+            "terminal_pid": self.terminal_pid,
+            "path": "<local-terminal-path>" if self.path else "",
             "source": "mt5_terminal_info",
         }
+
+
+@dataclass(frozen=True)
+class MT5AttachTarget:
+    """A path-only target for reading an already-open terminal identity.
+
+    This is deliberately *not* a connection profile.  Before Setup has read and
+    confirmed the account that MT5 already selected, there is no server/login
+    identity AXIOM is allowed to declare or persist.  The object carries only
+    the executable path and timeout needed for ``initialize(path=...)`` and can
+    never be used by :meth:`MT5Terminal.connect` or a login method.
+    """
+
+    terminal_path: str
+    timeout_ms: int = 60_000
+
+    def validate(self):
+        """Validate only the attach target, never invent an account identity."""
+
+        # Reuse the profile's path/timeout validator with inert internal values.
+        # Those values never leave this method, are never passed to MT5, and are
+        # never a profile candidate; the returned result proves only that the
+        # selected executable can be an already-running attach target.
+        return MT5Settings(
+            terminal_path=str(self.terminal_path or ""),
+            server="AXIOM_ATTACH_ONLY",
+            account_login=1,
+            timeout_ms=self.timeout_ms,
+        ).validate()
 
 
 class MT5Terminal:
@@ -373,17 +554,23 @@ class MT5Terminal:
 
     def __init__(
         self,
-        settings: MT5Settings,
+        settings: MT5Settings | MT5AttachTarget,
         *,
         module: Any,
         clock: Any | None = None,
+        process_lister: Callable[[], Iterable[Any]] | None = None,
     ):
         if module is None:
             raise MT5ModuleUnavailable("metatrader5_module_not_supplied")
         self.settings = settings
         self.module = module
         self.clock = clock
+        #: Injected by the observation source in tests and used by the Windows
+        #: guard before initialize(). ``None`` means the native Windows probe.
+        self.process_lister = process_lister
         self._connected = False
+        #: The executable path this session asked ``initialize`` for.
+        self.selected_path = ""
 
     # -- lifecycle ------------------------------------------------------
 
@@ -391,19 +578,97 @@ class MT5Terminal:
     def connected(self) -> bool:
         return self._connected
 
-    def connect(self, *, password: str | None = None) -> MT5TerminalStatus:
-        """Open the terminal session.  Sends no order of any kind."""
+    def _require_running_terminal(self) -> None:
+        """Prove that initialize() cannot start a missing terminal.
+
+        The official API may launch a terminal when asked to initialize an absent
+        path.  AXIOM's Windows integration is intentionally already-running-only,
+        so the central terminal wrapper repeats the observation source's check.
+        On non-Windows the production MT5 integration is unsupported; leaving the
+        native probe off there preserves fake-module unit tests unless they supply
+        an explicit process list.
+        """
+
+        if self.process_lister is None and _os_name != "nt":
+            return
+        from .terminals import discovery_report, normalise_terminal_path
+
+        report = discovery_report(
+            configured_path=self.settings.terminal_path,
+            process_lister=self.process_lister,
+        )
+        errors = tuple(report.get("errors") or ())
+        if errors:
+            first = errors[0]
+            raise MT5TerminalUnavailable(
+                str(getattr(first, "reason", "") or "mt5_terminal_probe_failed"),
+                str(getattr(first, "detail", "") or ""),
+            )
+        wanted = normalise_terminal_path(self.settings.terminal_path)
+        candidate = next(
+            (
+                item
+                for item in tuple(report.get("candidates") or ())
+                if normalise_terminal_path(getattr(item, "executable_path", "")) == wanted
+            ),
+            None,
+        )
+        if candidate is None or not getattr(candidate, "processes", ()):
+            raise MT5TerminalUnavailable("mt5_terminal_not_running")
+        if bool(getattr(candidate, "ambiguous", False)):
+            raise MT5TerminalUnavailable("mt5_terminal_ambiguous")
+        if not bool(getattr(candidate, "selectable", False)):
+            raise MT5TerminalUnavailable("mt5_terminal_path_unavailable")
+
+    @classmethod
+    def attach_existing_session(
+        cls,
+        *,
+        terminal_path: str,
+        module: Any,
+        timeout_ms: int = 60_000,
+        clock: Any | None = None,
+        process_lister: Callable[[], Iterable[Any]] | None = None,
+    ) -> tuple["MT5Terminal", MT5TerminalStatus]:
+        """Read the identity of one already-running terminal without login.
+
+        Setup uses this only before an operator has confirmed a profile.  It
+        proves the selected process, calls the official API's ``initialize``
+        against that exact path, and reads the terminal's existing account.  It
+        has no server/login/password argument and never invokes ``MT5.login``.
+        The caller owns the returned terminal briefly and must disconnect it
+        after its readback; it cannot call :meth:`connect` because its settings
+        are path-only rather than a validated profile.
+        """
+
+        terminal = cls(
+            MT5AttachTarget(terminal_path=str(terminal_path or ""), timeout_ms=timeout_ms),
+            module=module,
+            clock=clock,
+            process_lister=process_lister,
+        )
+        try:
+            status = terminal._connect_existing_terminal()
+        except Exception:
+            terminal.disconnect()
+            raise
+        return terminal, status
+
+    def _connect_existing_terminal(self) -> MT5TerminalStatus:
+        """Attach to the proven already-running process and read its identity.
+
+        This internal primitive deliberately does *not* authenticate or choose an
+        account. ``connect()`` applies the normal configured-identity check on
+        top; :meth:`attach_existing_session` uses it for path-only Setup identity
+        readback. Every supported path retains the same already-running and
+        selected-path proof before ``initialize()``.
+        """
 
         result = self.settings.validate()
         if not result.valid:
             raise MT5TerminalUnavailable("mt5_settings_invalid", result.reason)
+        self._require_running_terminal()
         kwargs: dict[str, Any] = {"timeout": int(self.settings.timeout_ms)}
-        if password:
-            # Only passed when the terminal is not already logged in; the value
-            # is used in this call and never retained.
-            kwargs["login"] = int(self.settings.account_login)
-            kwargs["password"] = password
-            kwargs["server"] = self.settings.server
         try:
             initialized = self.module.initialize(self.settings.terminal_path, **kwargs)
         except Exception as exc:
@@ -412,19 +677,37 @@ class MT5Terminal:
             ) from exc
         if not initialized:
             code, text = self._last_error()
-            raise MT5TerminalUnavailable("mt5_initialize_refused", f"{code}:{text}")
+            diagnostic = mt5_failure_diagnostic("initialize", code, text)
+            detail = f"{diagnostic.code}:{diagnostic.message}"
+            raise MT5TerminalUnavailable(
+                "mt5_initialize_refused",
+                detail,
+                diagnostic=diagnostic,
+            )
         self._connected = True
+        #: What ``initialize`` was asked for.  The terminal's own answer is
+        #: compared against it by the caller, so a session that silently attached
+        #: to another running process is refused rather than trusted.
+        self.selected_path = str(self.settings.terminal_path)
         status = self.status()
         if not status.terminal_connected:
             self.disconnect()
             raise MT5TerminalUnavailable("mt5_terminal_not_connected")
+        return status
+
+    def connect(self) -> MT5TerminalStatus:
+        """Open one already-running, selected terminal session without authentication."""
+
+        if not isinstance(self.settings, MT5Settings):
+            raise MT5TerminalUnavailable("mt5_profile_required")
+        status = self._connect_existing_terminal()
         if status.account_login != int(self.settings.account_login):
             self.disconnect()
             raise MT5TerminalUnavailable(
                 "mt5_account_mismatch",
-                f"terminal={status.account_login} configured={self.settings.account_login}",
+                "the terminal login differs from the configured login",
             )
-        if status.account_server.strip().lower() != self.settings.server.strip().lower():
+        if status.account_server != self.settings.server:
             self.disconnect()
             raise MT5TerminalUnavailable(
                 "mt5_server_mismatch",
@@ -446,6 +729,13 @@ class MT5Terminal:
             raise MT5NotConnected("mt5_not_connected")
 
     def _last_error(self) -> tuple[int, str]:
+        """Read bounded, display-safe evidence from the official API.
+
+        ``last_error`` text is not trusted diagnostic data.  Returning it through
+        this one choke point protects every refusal/audit path that includes a
+        broker error while preserving the numeric result code separately.
+        """
+
         try:
             error = self.module.last_error()
         except Exception:
@@ -453,15 +743,12 @@ class MT5Terminal:
         code = _field(error, "code", 0) if not isinstance(error, tuple) else (
             error[0] if error else 0
         )
-        text = ""
+        text: Any = ""
         if isinstance(error, tuple) and len(error) > 1:
-            text = str(error[1])
+            text = error[1]
         else:
-            text = str(_field(error, "description", "") or "")
-        try:
-            return (int(code), text[:200])
-        except (TypeError, ValueError):
-            return (0, text[:200])
+            text = _field(error, "description", "")
+        return (_bounded_mt5_error_code(code), sanitize_mt5_error_text(text))
 
     # -- status ---------------------------------------------------------
 
@@ -487,7 +774,10 @@ class MT5Terminal:
             company=str(_field(account, "company", "") or _field(terminal, "company", "") or ""),
             terminal_name=str(_field(terminal, "name", "") or ""),
             path_configured=bool(str(self.settings.terminal_path).strip()),
-            server=str(self.settings.server),
+            # A pre-profile attach target intentionally has no declared server.
+            # The observed account_server below is the only identity fact Setup
+            # may use before the operator explicitly confirms a profile.
+            server=str(getattr(self.settings, "server", "") or ""),
             account_login=int(_field(account, "login", 0) or 0),
             account_server=str(_field(account, "server", "") or ""),
             account_name=str(_field(account, "name", "") or ""),
@@ -516,6 +806,8 @@ class MT5Terminal:
             error_code=code,
             error_text=text,
             module_version=str(getattr(self.module, "__version__", "") or ""),
+            terminal_pid=int(_field(terminal, "process_id", 0) or 0),
+            path=str(_field(terminal, "path", "") or ""),
         )
 
     # -- symbols --------------------------------------------------------
@@ -835,7 +1127,7 @@ def aggregate_ticks_to_bars(
     synthesised -- a gap must stay visible to the data quality layer.
     """
 
-    from app.data.models import ForexQuoteBar, QuoteSideBar  # local: avoid cycle
+    from ...live.market import ForexQuoteBar, QuoteSideBar  # local: avoid cycle
 
     if timeframe not in TIMEFRAMES:
         raise MT5DataRefused("unsupported_timeframe", timeframe)

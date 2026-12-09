@@ -9,7 +9,7 @@ Order of gates, in the order they are checked on every submission:
    server match;
 4. **reconciliation health** -- no unresolved or in-flight MT5 order;
 5. **strategy lifecycle** -- the owning strategy must be APPROVED *and* active;
-6. **the existing hard-risk gate** -- ``GateDecision.allowed`` with an intent
+6. **the existing hard-risk gate** -- ``LiveApprovalDecision.allowed`` with an intent
    that matches the one being submitted, field for field;
 7. **instrument terms** -- catalog spec agrees with the broker's symbol;
 8. **price and margin** -- fresh tick within the drift allowance, margin
@@ -34,18 +34,19 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
+from functools import wraps
+from threading import RLock
 from typing import Any, Callable, Mapping, Sequence
 
-from app.risk.models import ApprovedOrderIntent
-from app.risk.pretrade import GateDecision
-from app.universe.specs import CurrencyPairSpec
+from ...live.approval import LiveApprovalDecision, LiveOrderIntent
+from ...live.instruments import CurrencyPairSpec
 
 from ...config.mt5 import (
     MT5ExecutionMode,
-    MT5PasswordStore,
     MT5Settings,
     MT5SettingsError,
     MT5TradingNotAuthorised,
+    mask_account_login,
     normalise_pair_key,
     parse_stop_distance,
 )
@@ -91,21 +92,30 @@ from .terminal import (
     MT5Error,
     MT5Terminal,
     MT5TerminalStatus,
-    import_mt5,
 )
 
 CAPABILITY_VERSION = "1"
 BROKER_ID = "mt5_terminal"
 
+#: A durable epoch marks an identity-authority boundary before a connection
+#: profile can be replaced. The value is account-free: it records only that
+#: previously armed local authority was retired.
+PROFILE_AUTHORITY_EPOCH_ID = "axiom-profile-authority-epoch"
+PROFILE_AUTHORITY_EPOCH_KIND = "MT5_PROFILE_AUTHORITY_EPOCH"
+
+# Stable, non-sensitive diagnostics for the profile-replacement authority
+# boundary. These never contain a database path, terminal identity, account, or
+# exception message: callers may safely map them to an operator-facing Setup
+# refusal without leaking an implementation detail.
+PROFILE_AUTHORITY_RUNTIME_CLEAR_UNAVAILABLE = "mt5_profile_authority_runtime_clear_unavailable"
+PROFILE_AUTHORITY_EPOCH_CLOCK_UNAVAILABLE = "mt5_profile_authority_epoch_clock_unavailable"
+PROFILE_AUTHORITY_EPOCH_WRITE_UNAVAILABLE = "mt5_profile_authority_epoch_write_unavailable"
+PROFILE_AUTHORITY_AUDIT_UNAVAILABLE = "mt5_profile_authority_audit_unavailable"
+
 
 @dataclass(frozen=True)
 class MT5BrokerCapabilities:
-    """What this adapter can do.  Separate from the paper capability type.
-
-    ``BrokerCapabilities`` in the kernel is deliberately paper-only and rejects
-    live execution, so the live adapter declares its own capabilities instead of
-    loosening that guard.
-    """
+    """What the official MT5 adapter can do under the LIVE safety gates."""
 
     broker_id: str = BROKER_ID
     capability_version: str = CAPABILITY_VERSION
@@ -146,7 +156,7 @@ class MT5OrderReceipt:
     state: str
     live: bool
     mode: str
-    account_login: int
+    account_fingerprint: str
     account_server: str
     created_at: datetime
     decision_id: str
@@ -161,7 +171,7 @@ class MT5OrderReceipt:
             "state": self.state,
             "live": self.live,
             "mode": self.mode,
-            "account_login": self.account_login,
+            "account_fingerprint": self.account_fingerprint,
             "account_server": self.account_server,
             "created_at": self.created_at,
             "decision_id": self.decision_id,
@@ -179,6 +189,22 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _account_serialized(method):
+    """Keep account readback, arming, and broker mutation mutually exclusive.
+
+    MT5 has one process-wide Python connection. A terminal-side identity change
+    must not interleave with an order path authorized for the prior identity.
+    ``RLock`` deliberately permits guarded public methods to call helpers.
+    """
+
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self.account_identity_lock:
+            return method(self, *args, **kwargs)
+
+    return guarded
+
+
 class MT5TradingAdapter:
     """Metadata, market data, and live execution over one MT5 terminal."""
 
@@ -186,21 +212,30 @@ class MT5TradingAdapter:
         self,
         *,
         settings: MT5Settings,
-        password_store: MT5PasswordStore,
         repository: Any,
         audit_log: Any,
-        module: Any | None = None,
         lifecycle_lookup: Callable[[str], Any] | None = None,
         clock: Callable[[], datetime] | None = None,
         capabilities: MT5BrokerCapabilities | None = None,
         account_profile_check: Callable[[AccountTerms], Sequence[str]] | None = None,
         terminal_factory: Callable[[], Any] | None = None,
+        terminal_selection_factory: Callable[[], dict[str, Any] | None] | None = None,
     ):
+        # All adapter-side account readback, arming, and execution routes share
+        # one re-entrant critical section. AXIOM never asks MT5 to sign in or
+        # change the account selected in the terminal.
+        self.account_identity_lock = RLock()
+        #: True only while the account identity read at Connect remains the one
+        #: this adapter is willing to authorize.  A later terminal-side account
+        #: change is reported truthfully but requires disconnect/reconnect.
+        self._identity_verified = True
         self.settings = settings
-        self.password_store = password_store
         self.repository = repository
         self.audit_log = audit_log
-        self.module = module
+        # Set only to one of the stable PROFILE_AUTHORITY_* codes while Setup is
+        # retiring a profile. It is deliberately separate from generic broker
+        # errors so the UI never needs to inspect exception text.
+        self.profile_authority_invalidation_reason = ""
         self.lifecycle_lookup = lifecycle_lookup
         self.clock = clock or _utc_now
         self.capabilities = capabilities or MT5BrokerCapabilities()
@@ -212,6 +247,22 @@ class MT5TradingAdapter:
         #: the account is whichever one the terminal has selected.
         self._armed = False
         self._armed_fingerprint: str | None = None
+        #: An armed adapter is still unable to submit until the workstation has
+        #: explicitly started its injected execution session.  This closes the
+        #: gap between "arm" (a readiness validation) and "start" (the only
+        #: lifecycle transition that may permit a broker mutation).
+        self._execution_active = False
+        #: The workflow binds itself once by object identity.  A browser action
+        #: cannot manufacture this in-process capability, and an embedding that
+        #: does not provide the gate remains fail-closed.
+        self._execution_controller: object | None = None
+        #: Every broker mutation must also arrive through the workflow-owned
+        #: router.  This prevents an injected worker from treating a successful
+        #: Start as permission to call the low-level adapter directly.
+        self._execution_router: object | None = None
+        #: Login alone is not sufficient identity: the same numeric login on a
+        #: different server or account mode must never retain an old arm.
+        self._armed_identity: tuple[int, str, int] | None = None
         self._account_validated: dict[str, Any] | None = None
         self.account_profile_check = account_profile_check
         #: When supplied, :meth:`connect` adopts the terminal this callable
@@ -221,6 +272,12 @@ class MT5TradingAdapter:
         #: the same process-wide session and could tear down the operator's
         #: observation connection underneath them.
         self.terminal_factory = terminal_factory
+        #: Adoption is bound to one selected process: the adopted session's
+        #: terminal must report the selected executable's folder, and order
+        #: submission re-checks that binding. A missing selection fails closed;
+        #: this adapter never falls back to a configured path alone.
+        self.terminal_selection_factory = terminal_selection_factory
+        self._selection_binding: dict[str, Any] | None = None
         self._symbol_cache: dict[str, tuple[str, Any]] = {}
         self._last_recovery: tuple[RecoveryResult, ...] = ()
         #: ``(login, server, trade_mode)`` of the account last observed.
@@ -234,11 +291,6 @@ class MT5TradingAdapter:
         self._protection_modification_results: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
 
     # -- connection -----------------------------------------------------
-
-    def _module(self) -> Any:
-        if self.module is None:
-            self.module = import_mt5()
-        return self.module
 
     @property
     def terminal(self) -> MT5Terminal:
@@ -254,36 +306,128 @@ class MT5TradingAdapter:
     def armed(self) -> bool:
         return self._armed
 
+    @property
+    def execution_active(self) -> bool:
+        """Whether the bound workflow has explicitly started execution.
+
+        This is deliberately stricter than local arming.  It is checked at the
+        beginning of every broker mutation so no caller can turn a successful
+        attach, authorization, or arm action into an early order.
+        """
+
+        return bool(self._execution_active and self._armed)
+
+    @_account_serialized
+    def bind_execution_controller(self, controller: object) -> None:
+        """Bind the one LIVE workflow allowed to open the execution gate.
+
+        Binding is process-local and identity based.  It sends nothing, does not
+        connect a terminal, and refuses replacement while authority could exist.
+        """
+
+        if controller is None:
+            raise MT5SubmitRefused("mt5_execution_controller_invalid")
+        current = self._execution_controller
+        if current is not None and current is not controller:
+            raise MT5SubmitRefused("mt5_execution_controller_already_bound")
+        if self._execution_active:
+            raise MT5SubmitRefused("mt5_execution_already_started")
+        self._execution_controller = controller
+
+    @_account_serialized
+    def bind_execution_router(self, router: object) -> None:
+        """Bind the workflow-owned dispatch route required for broker mutation.
+
+        This is a local capability binding only. It does not attach, arm, start,
+        read a terminal, or send a request. Replacing a router while execution is
+        active is refused instead of silently changing the submission path.
+        """
+
+        if router is None:
+            raise MT5SubmitRefused("mt5_execution_router_invalid")
+        current = self._execution_router
+        if current is not None and current is not router:
+            raise MT5SubmitRefused("mt5_execution_router_already_bound")
+        if self._execution_active:
+            raise MT5SubmitRefused("mt5_execution_already_started")
+        self._execution_router = router
+
+    @property
+    def execution_router_bound(self) -> bool:
+        return self._execution_router is not None
+
+    @_account_serialized
+    def activate_execution(self, *, controller: object) -> None:
+        """Open the mutation gate immediately before an explicit Start.
+
+        Only the workflow object registered above can perform this transition.
+        The method performs no broker call; it merely records the final local
+        precondition that :meth:`submit` and protection amendments require.
+        """
+
+        if controller is not self._execution_controller:
+            raise MT5SubmitRefused("mt5_execution_controller_unrecognized")
+        if not self._armed or not self.armed_account_matches_current:
+            raise MT5SubmitRefused("mt5_execution_not_armed")
+        selection_problem = self._selection_problem(self._terminal)
+        if selection_problem is not None:
+            raise MT5SubmitRefused(*selection_problem)
+        self._execution_active = True
+        self._audit("MT5_EXECUTION_GATE_OPENED", allowed=True, live=False)
+
+    @_account_serialized
+    def deactivate_execution(self, *, reason: str = "operator") -> None:
+        """Close the mutation gate before stopping, disconnecting, or disarming."""
+
+        was_active = self._execution_active
+        self._execution_active = False
+        if was_active:
+            self._audit(
+                "MT5_EXECUTION_GATE_CLOSED",
+                allowed=False,
+                reason=str(reason or "operator"),
+                live=False,
+            )
+
+    @_account_serialized
     def connect(self) -> MT5TerminalStatus:
         """Open the terminal and run recovery.  Never sends an order."""
 
         validation = self.settings.validate()
         if not validation.valid:
             raise MT5SubmitRefused("mt5_settings_invalid", validation.reason)
+        if not self.settings.use_existing_session:
+            raise MT5SubmitRefused(
+                "mt5_existing_session_required",
+                "AXIOM only adopts a terminal the operator already opened and signed in",
+            )
         self.disarm(reason="connect")
+        # The adapter never opens its own path-only MT5 session. It must adopt
+        # the already-connected observation session for one operator-selected
+        # PID/path binding; otherwise the official API could resolve a path to a
+        # different process (or start one) between observation and execution.
+        self._selection_binding = self._read_selection_binding()
+        if self._selection_binding is None:
+            raise MT5SubmitRefused(
+                "mt5_selected_terminal_required",
+                "select one running terminal in Setup before attaching the LIVE adapter",
+            )
         adopted = self._adoptable_terminal()
-        if adopted is not None:
-            return self._finish_connect(adopted, adopted.status())
-        terminal = MT5Terminal(self.settings, module=self._module(), clock=self.clock)
-        try:
-            status = terminal.connect()
-        except MT5Error as exc:
-            # Default behaviour: use the session the operator already opened.
-            # A terminal that is not logged in is reported, never logged in
-            # automatically and never prompted for a secret.
-            if self.settings.use_existing_session or exc.reason not in {
-                "mt5_terminal_not_connected",
-                "mt5_account_mismatch",
-                "mt5_server_mismatch",
-            }:
-                raise
-            login_attempt = self.password_store.secret_for_login()
-            status = terminal.connect(password=login_attempt)
-            del login_attempt
-        return self._finish_connect(terminal, status)
+        if adopted is None:
+            raise MT5SubmitRefused(
+                "mt5_selected_terminal_not_connected",
+                "the selected observation terminal is not available to share",
+            )
+        return self._finish_connect(adopted, adopted.status())
 
     def _adoptable_terminal(self) -> Any:
-        """The already-connected terminal to share, or ``None``."""
+        """The already-connected terminal to share, or ``None``.
+
+        When the operator selected one running terminal, only *that* process may
+        be adopted: the session's terminal reports the folder it runs from, and a
+        different folder is refused.  The observation source, this adapter and
+        every order route then share one session -- one process, never two.
+        """
 
         if self.terminal_factory is None:
             return None
@@ -293,9 +437,116 @@ class MT5TradingAdapter:
             return None
         if candidate is None or not getattr(candidate, "connected", False):
             return None
+        if self._selection_binding is not None:
+            problem = self._selection_problem(candidate)
+            if problem is not None:
+                raise MT5SubmitRefused(*problem)
         return candidate
 
-    def _finish_connect(self, terminal: Any, status: Any) -> Any:
+    def _selection_problem(self, terminal: Any) -> tuple[str, str] | None:
+        """Does this connected session run the selected terminal's executable?
+
+        The terminal reports the folder it runs from (``terminal_info().path``)
+        and the process id (``terminal_info().process_id`` or ``terminal_pid``).
+        Nothing is claimed when that is unavailable; when it is available and
+        names another folder or pid, the session and the selection disagree and the
+        adapter refuses rather than trading through an unnamed process.
+        """
+
+        # The binding is captured at connect.  Re-reading it on every order is a
+        # tamper/race check, not an opportunity to silently adopt a new choice:
+        # a changed or cleared selection must disconnect and reconnect first.
+        binding = self._selection_binding
+        if self.terminal_selection_factory is not None:
+            current = self._read_selection_binding()
+            if current != binding:
+                # A fresh process-table refusal is stronger and more useful than
+                # a generic changed-binding label.  In particular, a second
+                # process with this executable path makes the official API
+                # ambiguous even though the original PID/path tuple still reads
+                # the same.
+                current_problem = (
+                    str(current.get("problem") or "")
+                    if isinstance(current, Mapping)
+                    else ""
+                )
+                if current_problem:
+                    return (
+                        current_problem,
+                        str(
+                            current.get("problem_detail")
+                            or "the selected terminal is no longer safe to use"
+                        ),
+                    )
+                if binding is not None and current is None:
+                    return (
+                        "mt5_terminal_selection_lost",
+                        "the connected session no longer has its terminal selection",
+                    )
+                return (
+                    "mt5_terminal_selection_changed",
+                    "disconnect before changing the terminal selection",
+                )
+        if binding is None or terminal is None:
+            return None
+        binding_problem = str(binding.get("problem") or "")
+        if binding_problem:
+            return (
+                binding_problem,
+                str(binding.get("problem_detail") or "the selected terminal is no longer safe to use"),
+            )
+        from .terminals import SelectionError, TerminalChoice, attach_path_problem
+
+        try:
+            info = terminal.status()
+        except Exception as exc:
+            return ("mt5_terminal_status_unavailable", type(exc).__name__)
+        choice = TerminalChoice(
+            configured_path="",
+            executable_path=str(binding.get("executable_path") or ""),
+            pid=int(binding.get("pid") or 0),
+            label=str(binding.get("label") or ""),
+        )
+        problem: SelectionError | None = attach_path_problem(choice, info)
+        return (problem.reason, problem.detail) if problem is not None else None
+
+    @staticmethod
+    def _selection_audit_view(binding: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Expose only safe selected-process facts outside the binding guard.
+
+        The private binding retains the executable path so order routes can prove
+        the official API did not attach elsewhere. Status/audit callers receive
+        a label, PID, and stable refusal category only; a local filesystem path
+        never crosses that boundary.
+        """
+
+        if not isinstance(binding, Mapping):
+            return {}
+        view: dict[str, Any] = {
+            "selected": bool(binding),
+            "label": str(binding.get("label") or "selected terminal"),
+            "pid": int(binding.get("pid") or 0),
+        }
+        problem = str(binding.get("problem") or "")
+        if problem:
+            view["problem"] = problem
+        return view
+
+    def _read_selection_binding(self) -> dict[str, Any] | None:
+        if self.terminal_selection_factory is None:
+            return None
+        try:
+            binding = self.terminal_selection_factory()
+        except Exception as exc:
+            # An unreadable process proof is distinct from no selection, but both
+            # fail closed before adoption, arming, or every broker mutation.
+            return {
+                "problem": "mt5_terminal_probe_failed",
+                "problem_detail": type(exc).__name__,
+            }
+        return dict(binding) if isinstance(binding, Mapping) else None
+
+    def _finish_connect(self, terminal: Any, status: MT5TerminalStatus) -> MT5TerminalStatus:
         self._terminal = terminal
         self._status = status
         self._terms = account_terms(status)
@@ -304,6 +555,10 @@ class MT5TradingAdapter:
             status.account_server,
             status.trade_mode,
         )
+        # The account was just read back from the exact terminal the observation
+        # source connected.  It is the only point that restores execution
+        # eligibility after a terminal-side account change.
+        self._identity_verified = True
         self._account_validated = None
         self._fingerprint_cache = self.account_fingerprint(status.account_login)
         self._symbol_cache.clear()
@@ -323,6 +578,7 @@ class MT5TradingAdapter:
         self.recover()
         return status
 
+    @_account_serialized
     def disconnect(self, *, reason: str = "operator") -> None:
         self.disarm(reason=reason)
         if self._terminal is not None:
@@ -331,7 +587,86 @@ class MT5TradingAdapter:
         self._terminal = None
         self._status = None
         self._terms = None
+        self._identity_verified = False
+        self._selection_binding = None
         self._symbol_cache.clear()
+
+    # -- profile authority invalidation ------------------------------------
+
+    def _clear_profile_runtime(self) -> None:
+        """Drop in-memory authority tied to the current attached identity.
+
+        This never asks MetaTrader 5 to authenticate, change accounts, or close a
+        broker position.  It is used before Setup replaces a profile so stale
+        caches and an armed adapter cannot cross an identity boundary.
+        """
+
+        self.disarm(reason="profile_authority_invalidated")
+        self._status = None
+        self._terms = None
+        self._account_identity = None
+        self._fingerprint_cache = ""
+        self._account_validated = None
+        self._symbol_cache.clear()
+        self._last_recovery = ()
+        self._protection_modification_results.clear()
+        self._identity_verified = False
+
+    def _write_authority_invalidation_epoch(self) -> bool:
+        """Durably consume approvals before a connection profile changes."""
+
+        self.profile_authority_invalidation_reason = ""
+        try:
+            now = self.clock()
+        except Exception:
+            self.profile_authority_invalidation_reason = PROFILE_AUTHORITY_EPOCH_CLOCK_UNAVAILABLE
+            return False
+        if not isinstance(now, datetime):
+            self.profile_authority_invalidation_reason = PROFILE_AUTHORITY_EPOCH_CLOCK_UNAVAILABLE
+            return False
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        else:
+            now = now.astimezone(timezone.utc)
+        payload = {"kind": PROFILE_AUTHORITY_EPOCH_KIND, "at": now.isoformat()}
+        try:
+            with self.repository.transaction():
+                self.repository.save_snapshot(
+                    PROFILE_AUTHORITY_EPOCH_ID,
+                    PROFILE_AUTHORITY_EPOCH_KIND,
+                    payload,
+                )
+        except Exception:
+            self.profile_authority_invalidation_reason = PROFILE_AUTHORITY_EPOCH_WRITE_UNAVAILABLE
+            return False
+        try:
+            self._audit(
+                "MT5_PROFILE_APPROVALS_INVALIDATED",
+                allowed=False,
+                reason="setup_connection_profile_replaced",
+                live=False,
+            )
+        except Exception:
+            self.profile_authority_invalidation_reason = PROFILE_AUTHORITY_AUDIT_UNAVAILABLE
+            return False
+        return True
+
+    @_account_serialized
+    def invalidate_profile_authority(self) -> bool:
+        """Revoke old-profile authority before Setup writes a replacement.
+
+        Failure is deliberate and fail-closed: callers must refuse the settings
+        write rather than carrying authorization to another selected terminal.
+        """
+
+        self.profile_authority_invalidation_reason = ""
+        try:
+            self._clear_profile_runtime()
+        except Exception:
+            self.profile_authority_invalidation_reason = PROFILE_AUTHORITY_RUNTIME_CLEAR_UNAVAILABLE
+            return False
+        self._selection_binding = None
+        return self._write_authority_invalidation_epoch()
 
     # -- account mode and redaction -------------------------------------
 
@@ -341,9 +676,18 @@ class MT5TradingAdapter:
 
         if not self._armed or not self._armed_fingerprint:
             return False
-        if self._status is None:
+        if self._status is None or not self._identity_verified:
             return False
-        return self.account_fingerprint() == self._armed_fingerprint
+        # A retained arm is never an execution authorization when the selected
+        # process cannot currently be proven.  The mutation routes repeat this
+        # check immediately before broker calls; exposing the same fact here
+        # keeps status/UI from claiming authority in the intervening state.
+        if self._selection_problem(self._terminal) is not None:
+            return False
+        return (
+            self.account_fingerprint() == self._armed_fingerprint
+            and self._armed_identity == self._account_identity
+        )
 
     @property
     def account_mode(self) -> str:
@@ -474,19 +818,27 @@ class MT5TradingAdapter:
         )
         return report
 
+    @_account_serialized
     def _ensure_account_current(self) -> dict[str, Any]:
-        """Re-read the terminal account; revalidate it if it changed.
+        """Read the current terminal identity without accepting a replacement.
 
-        This is what makes "the account is the one selected in MT5" safe rather
-        than convenient: a switch is detected, audited, and triggers a fresh
-        validation of *that* account's currency, leverage, margin mode, symbols,
-        and execution terms.  Trading authorisation is kept (it is the
-        operator's setting, not an account attribute); per-account state is
-        dropped, so nothing from the previous account is reused.
+        The status read is reflected in AXIOM's redacted account view, so an
+        operator is never shown a stale identity. It is not authorization to
+        trade through a changed terminal identity: any change revokes arming and
+        remains unverified until an explicit disconnect/reconnect re-reads the
+        selected terminal under the configured identity.
         """
 
         if not self.connected or self._terminal is None:
             raise MT5SubmitRefused("mt5_not_connected")
+        # Account identity is also process-bound.  A refresh must not turn an
+        # arbitrary MT5 session into the displayed account merely because a
+        # selected process disappeared, changed, or became path-ambiguous after
+        # Connect.  This gate is read-only but is deliberately shared with the
+        # mutation routes below: no account readback is accepted off-binding.
+        selection_problem = self._selection_problem(self._terminal)
+        if selection_problem is not None:
+            raise MT5SubmitRefused(*selection_problem)
         try:
             fresh = self._terminal.status()
         except MT5Error as exc:
@@ -502,9 +854,15 @@ class MT5TradingAdapter:
         identity = (fresh.account_login, fresh.account_server, fresh.trade_mode)
         changed = previous is not None and identity != previous
         previous_fingerprint = self._armed_fingerprint
+        was_armed = self._armed
+        # Record the terminal's actual answer first so every status/UI read is
+        # truthful.  A changed identity is deliberately not made executable.
         self._status = fresh
         self._account_identity = identity
         self._fingerprint_cache = self.account_fingerprint(fresh.account_login)
+        if changed:
+            self._identity_verified = False
+            self.disarm(reason="terminal_account_changed")
         try:
             self._terms = account_terms(fresh)
         except MT5Error as exc:
@@ -521,7 +879,8 @@ class MT5TradingAdapter:
 
         if changed:
             # Instrument resolution, cached specs, and reconciliation baselines
-            # belong to the previous account.
+            # belong to the previous account.  Clearing them is not an adoption
+            # of the new account; Connect is the only re-verification boundary.
             self._symbol_cache.clear()
             self._account_validated = None
             self._last_recovery = ()
@@ -530,30 +889,20 @@ class MT5TradingAdapter:
                 "to_server": fresh.account_server,
                 "account_fingerprint": self.account_fingerprint(),
                 "previous_account_fingerprint": previous_fingerprint or "",
-                "trading_authorisation": "kept" if self._armed else "not_armed",
+                "trading_authorisation": "revoked" if was_armed else "unverified",
                 "state_reset": ["symbol_cache", "account_validation", "recovery_view"],
                 "changed_at": self.clock(),
             }
             self._account_changes = self._account_changes + (entry,)
             self._audit(
                 "MT5_ACCOUNT_CHANGED",
-                allowed=True,
-                reason="terminal_account_changed",
+                allowed=False,
+                reason="terminal_account_changed_reconnect_required",
                 account_mode=fresh.account_mode,
                 account_server=fresh.account_server,
                 live=False,
             )
         return self.validate_account_terms()
-
-    def refresh_account(self) -> dict[str, Any]:
-        """Public alias: detect an account switch, revalidate, and report.
-
-        Kept for operator tooling.  It never switches accounts, never logs in,
-        and never disarms because of a switch.
-        """
-
-        self._ensure_account_current()
-        return self.redacted_account()
 
     def account_state(self) -> dict[str, Any]:
         """Everything account-scoped, for audits and reports."""
@@ -571,6 +920,7 @@ class MT5TradingAdapter:
             "trading_mode_setting": self.settings.mode_label(),
             "armed": self._armed,
             "armed_for_account_fingerprint": self._armed_fingerprint or "",
+            "identity_verified": self._identity_verified,
             "account_validated": dict(validation),
             "unresolved_orders": self.unresolved_request_ids(),
             "unresolved_protection_modifications": self.unresolved_protection_modification_ids(),
@@ -585,7 +935,13 @@ class MT5TradingAdapter:
     def account_changes(self) -> tuple[dict[str, Any], ...]:
         return self._account_changes
 
+    @_account_serialized
     def status(self) -> dict[str, Any]:
+        selection_problem = (
+            self._selection_problem(self._terminal)
+            if self._terminal is not None
+            else None
+        )
         return {
             "broker_id": BROKER_ID,
             "provider": "official_metatrader5_python",
@@ -594,6 +950,7 @@ class MT5TradingAdapter:
             "account": self._terms.audit_view() if self._terms else None,
             "settings": self.settings.audit_view(),
             "armed": self._armed,
+            "execution_active": self.execution_active,
             "armed_account_fingerprint": self._armed_fingerprint or "",
             "armed_account_matches_current": self.armed_account_matches_current,
             "account_mode": self.account_mode,
@@ -605,8 +962,11 @@ class MT5TradingAdapter:
             "redacted_account": self.redacted_account(),
             "account_state": self.account_state(),
             "trading_enabled_setting": self.settings.trading_enabled,
-            "execution_authorised": self._armed and self.settings.trading_enabled,
-            "password": self.password_store.status(),
+            "execution_authorised": (
+                self.settings.trading_enabled
+                and self.armed_account_matches_current
+            ),
+            "identity_verified": self._identity_verified,
             "unresolved_orders": self.unresolved_request_ids(),
             "unresolved_protection_modifications": self.unresolved_protection_modification_ids(),
             "unattributed_orders": self.unattributed_blocking_orders(),
@@ -616,10 +976,25 @@ class MT5TradingAdapter:
             "capabilities": self.capabilities.audit_view(),
             "conformance": conformance_requirements(),
             "no_order_on_connect": True,
+            #: Which running terminal this adapter's orders would go through.
+            "terminal_selection": self._selection_audit_view(self._selection_binding),
+            #: Fresh binding evidence for the status/UI surface.  It is separate
+            #: from the immutable connection-time binding above so an operator
+            #: can see why authority is false instead of inferring it from a
+            #: stale success record.
+            "terminal_selection_problem": (
+                None
+                if selection_problem is None
+                else {
+                    "reason": selection_problem[0],
+                    "detail": selection_problem[1],
+                }
+            ),
         }
 
     # -- arming ---------------------------------------------------------
 
+    @_account_serialized
     def arm_trading(
         self,
         *,
@@ -631,12 +1006,11 @@ class MT5TradingAdapter:
         """Explicit local authorisation to submit live orders.
 
         Authorisation is the operator's ``TRADING_ENABLED`` setting plus this
-        call, **bound to one account**: the fingerprint of the account selected at
-        this moment is recorded, and every later submission must still be looking
-        at that same account.  If the operator switches accounts in the terminal,
-        the arming state is kept (switching is the operator's choice, and AXIOM
-        never disarms behind their back) but no order can be sent until it is
-        armed again against the account actually on screen.
+        call, **bound to one account identity** (login, server, and trade mode).
+        AXIOM refreshes the terminal first, then records that identity.  If the
+        terminal changed accounts since Connect, AXIOM shows the new redacted
+        identity but disarms and requires disconnect/reconnect; it never arms an
+        account merely because a stale status view named the old one.
 
         ``account_login``/``server``/``account_fingerprint`` are optional
         acknowledgements: when given they must name the account the terminal
@@ -646,6 +1020,18 @@ class MT5TradingAdapter:
 
         if not self.connected:
             raise MT5SubmitRefused("mt5_not_connected")
+        selection_problem = self._selection_problem(self._terminal)
+        if selection_problem is not None:
+            raise MT5SubmitRefused(*selection_problem)
+        # Refresh before interpreting an acknowledgement or confirmation phrase.
+        # Otherwise an account changed in MT5 between page render and this POST
+        # could be armed based on a stale account number.
+        validation = self._ensure_account_current()
+        if not self._identity_verified:
+            raise MT5SubmitRefused(
+                "mt5_identity_changed_reconnect_required",
+                "terminal account changed; disconnect and reconnect the selected terminal",
+            )
         if not self.settings.trading_enabled:
             raise MT5TradingNotAuthorised(
                 "mt5_trading_not_enabled", f"mode={self.settings.mode_label()}"
@@ -653,9 +1039,7 @@ class MT5TradingAdapter:
         assert self._status is not None
         if account_login is not None and int(account_login) != self._status.account_login:
             raise MT5SubmitRefused("mt5_arming_account_mismatch")
-        if server is not None and str(server).strip().lower() != (
-            self._status.account_server.strip().lower()
-        ):
+        if server is not None and str(server) != self._status.account_server:
             raise MT5SubmitRefused("mt5_arming_server_mismatch")
         current_fingerprint = self.account_fingerprint()
         if account_fingerprint is not None and str(account_fingerprint).strip() != current_fingerprint:
@@ -672,7 +1056,6 @@ class MT5TradingAdapter:
             )
         if not self._status.trade_allowed:
             raise MT5SubmitRefused("mt5_terminal_trading_not_allowed")
-        validation = self._ensure_account_current()
         if not validation["valid"]:
             raise MT5SubmitRefused(
                 "mt5_account_profile_invalid", ",".join(validation["problems"])
@@ -687,8 +1070,12 @@ class MT5TradingAdapter:
                 "mt5_unresolved_protection_modification_present",
                 ",".join(unresolved_protection),
             )
+        # Re-arming is never a substitute for Start. A prior execution gate is
+        # closed before the newly reviewed arm is recorded.
+        self._execution_active = False
         self._armed = True
         self._armed_fingerprint = self.account_fingerprint()
+        self._armed_identity = self._account_identity
         self._audit(
             "MT5_TRADING_ARMED",
             allowed=True,
@@ -698,12 +1085,16 @@ class MT5TradingAdapter:
         )
         return self.status()
 
+    @_account_serialized
     def disarm(self, *, reason: str = "operator") -> None:
         was_armed = self._armed
-        # Clear authorization before logging: an audit sink failure must never
-        # leave a session armed after a safety-triggered disarm request.
+        # Clear execution and authorization before logging: an audit sink
+        # failure must never leave a session able to send an order after a
+        # safety-triggered disarm request.
+        self._execution_active = False
         self._armed = False
         self._armed_fingerprint = None
+        self._armed_identity = None
         if was_armed:
             self._audit("MT5_TRADING_DISARMED", allowed=False, reason=reason, live=False)
 
@@ -971,11 +1362,17 @@ class MT5TradingAdapter:
             if str(result.get("state") or "").upper() == "UNRESOLVED"
         )
 
+    @_account_serialized
     def reconcile_protection_modifications(self) -> dict[str, list[str]]:
         """Resolve ambiguous SL/TP results only when the same position echoes both fields."""
 
         resolved: list[str] = []
         unresolved = self.unresolved_protection_modification_ids()
+        # No ambiguous mutation exists to reconcile, so do not perform an
+        # unrelated account refresh before the caller's own authorization
+        # checks.  That preserves the precise account-change refusal reason.
+        if not unresolved:
+            return {"resolved": resolved, "unresolved": unresolved}
         if not self.connected or self._status is None:
             return {"resolved": resolved, "unresolved": unresolved}
         try:
@@ -1062,6 +1459,7 @@ class MT5TradingAdapter:
         remaining = self.unresolved_protection_modification_ids()
         return {"resolved": sorted(resolved), "unresolved": remaining}
 
+    @_account_serialized
     def recover(self) -> tuple[RecoveryResult, ...]:
         """Resolve what happened to every MT5 order left in doubt."""
 
@@ -1119,6 +1517,7 @@ class MT5TradingAdapter:
             live=True,
         )
 
+    @_account_serialized
     def reconcile(
         self, ledger_positions: Sequence[Mapping[str, Any]] = ()
     ) -> PositionReconciliation:
@@ -1205,10 +1604,12 @@ class MT5TradingAdapter:
             and abs(observed_target - target_price) <= point
         )
 
+    @_account_serialized
     def modify_position_protection(
         self,
         *,
         request_id: str,
+        route: object | None = None,
         ticket: int,
         symbol: str,
         spec: CurrencyPairSpec,
@@ -1227,6 +1628,22 @@ class MT5TradingAdapter:
         protection fields back from ``positions_get``.
         """
 
+        # A protection amendment is still an MT5 ``order_send`` mutation. It
+        # shares the same explicit Start gate as a new entry or close.
+        if not self.execution_active:
+            return self._protection_refusal(
+                request_id=str(request_id or "").strip(),
+                ticket=0,
+                symbol=str(symbol or ""),
+                reason="mt5_execution_not_started",
+            )
+        if route is not self._execution_router:
+            return self._protection_refusal(
+                request_id=str(request_id or "").strip(),
+                ticket=0,
+                symbol=str(symbol or ""),
+                reason="mt5_execution_route_required",
+            )
         request_id = str(request_id or "").strip()
         try:
             position_ticket = int(ticket)
@@ -1311,12 +1728,26 @@ class MT5TradingAdapter:
             self.settings.assert_trading_allowed()
             if not self.connected or self._status is None:
                 raise MT5SubmitRefused("mt5_not_connected")
+            # The order route is the shared session, and that session must still
+            # be the selected terminal.  Checked on every submission, so no
+            # component can trade through a process another one did not read.
+            selection_problem = self._selection_problem(self._terminal)
+            if selection_problem is not None:
+                raise MT5SubmitRefused(*selection_problem)
             if not self._armed:
                 raise MT5SubmitRefused("mt5_trading_not_armed")
 
             account_validation = self._ensure_account_current()
             fingerprint = self.account_fingerprint()
-            if self._armed_fingerprint and fingerprint != self._armed_fingerprint:
+            if (
+                not self._identity_verified
+                or not self._armed
+                or self._armed_identity != self._account_identity
+                or (
+                    self._armed_fingerprint
+                    and fingerprint != self._armed_fingerprint
+                )
+            ):
                 raise MT5SubmitRefused(
                     "mt5_account_changed_since_confirmation", fingerprint or "unknown"
                 )
@@ -1744,16 +2175,26 @@ class MT5TradingAdapter:
 
     # -- submission -----------------------------------------------------
 
+    @_account_serialized
     def submit(
         self,
-        decision: GateDecision,
-        intent: ApprovedOrderIntent,
+        decision: LiveApprovalDecision,
+        intent: LiveOrderIntent,
         *,
         spec: CurrencyPairSpec,
+        route: object | None = None,
         max_quote_age_seconds: Decimal | None = None,
     ) -> MT5OrderReceipt:
-        """Submit exactly one live order for a gate-approved intent."""
+        """Submit exactly one live order for a gate-approved intent.
 
+        The execution-session gate is checked before the decision is inspected,
+        before an MT5 data read, and before any broker request can be built.
+        """
+
+        if not self.execution_active:
+            raise MT5SubmitRefused("mt5_execution_not_started")
+        if route is not self._execution_router:
+            raise MT5SubmitRefused("mt5_execution_route_required")
         preflight = self._preflight(decision, intent, spec, max_quote_age_seconds)
         symbol, info = self.symbol_info(spec)
         lots, volume_result = to_broker_volume(spec, Decimal(str(intent.quantity)), info)
@@ -1837,7 +2278,6 @@ class MT5TradingAdapter:
         record = {
             "broker_id": BROKER_ID,
             "request_id": intent.request_id,
-            "simulation_id": "",
             "state": "SUBMITTING",
             "side": side,
             "pair": intent.pair,
@@ -1848,8 +2288,6 @@ class MT5TradingAdapter:
             "price_sent": str(price),
             "magic": self.settings.magic,
             "comment": intent.request_id[:31],
-            "account_login": self._status.account_login if self._status else 0,
-            "account_server": self._status.account_server if self._status else "",
             "account_fingerprint": self.account_fingerprint()
             if self._status is not None
             else "",
@@ -1978,7 +2416,7 @@ class MT5TradingAdapter:
             state=state,
             live=True,
             mode="LIVE",
-            account_login=self._status.account_login if self._status else 0,
+            account_fingerprint=self.account_fingerprint() if self._status is not None else "",
             account_server=self._status.account_server if self._status else "",
             created_at=self.clock(),
             decision_id=str(preflight.get("decision_id", "")),
@@ -1992,12 +2430,12 @@ class MT5TradingAdapter:
 
     def _preflight(
         self,
-        decision: GateDecision,
-        intent: ApprovedOrderIntent,
+        decision: LiveApprovalDecision,
+        intent: LiveOrderIntent,
         spec: CurrencyPairSpec,
         max_quote_age_seconds: Decimal | None,
     ) -> dict[str, Any]:
-        if not isinstance(decision, GateDecision) or not decision.allowed:
+        if not isinstance(decision, LiveApprovalDecision) or not decision.allowed:
             raise MT5SubmitRefused("mt5_gate_decision_not_allowed")
         approved = decision.order_intent
         if approved is None:
@@ -2008,6 +2446,8 @@ class MT5TradingAdapter:
             # A caller must not be able to substitute a different order after
             # the gate approved one.
             raise MT5SubmitRefused("mt5_intent_differs_from_approved_intent")
+        if not str(decision.authority_fingerprint or "").strip():
+            raise MT5SubmitRefused("mt5_live_approval_authority_missing")
 
         validation = self.settings.validate()
         if not validation.valid:
@@ -2015,25 +2455,37 @@ class MT5TradingAdapter:
         self.settings.assert_trading_allowed()
         if not self.connected or self._status is None:
             raise MT5SubmitRefused("mt5_not_connected")
+        # This is deliberately before arming, account, strategy and market-data
+        # checks.  Once an operator made a process-bound choice, no order path
+        # may even continue its validation against a differently bound session.
+        selection_problem = self._selection_problem(self._terminal)
+        if selection_problem is not None:
+            raise MT5SubmitRefused(*selection_problem)
         if not self._armed:
             raise MT5SubmitRefused("mt5_trading_not_armed")
 
-        # The account is whichever one the terminal has selected.  Re-read it,
-        # and if it changed, revalidate *its* currency, leverage, margin mode,
-        # symbols, and execution terms before routing anything.
+        # Re-read the selected terminal's account immediately before execution.
+        # A changed identity is reported, disarmed, and refused; validation is
+        # diagnostic only and never adopts the new account for this order.
         account_validation = self._ensure_account_current()
-        # Arming was confirmed for one account.  A different one may not receive
-        # the order, however valid it is on its own terms.
-        if self._armed_fingerprint and self.account_fingerprint() != self._armed_fingerprint:
+        fingerprint = self.account_fingerprint()
+        if (
+            not self._identity_verified
+            or not self._armed
+            or self._armed_identity != self._account_identity
+            or (self._armed_fingerprint and fingerprint != self._armed_fingerprint)
+        ):
             raise MT5SubmitRefused(
                 "mt5_account_changed_since_confirmation",
-                self.account_fingerprint() or "unknown",
+                fingerprint or "unknown",
             )
         if not account_validation["valid"]:
             raise MT5SubmitRefused(
                 "mt5_account_profile_invalid",
                 ",".join(account_validation["problems"]),
             )
+        if str(decision.authority_fingerprint) != fingerprint:
+            raise MT5SubmitRefused("mt5_live_approval_account_mismatch")
         if self._terms is None:
             raise MT5SubmitRefused("mt5_account_terms_refused")
         if not self._status.trade_allowed:
@@ -2305,34 +2757,34 @@ class MT5TradingAdapter:
             "live",
         ):
             if key in fields:
-                payload[key] = fields[key]
+                payload[key] = (
+                    mask_account_login(fields[key])
+                    if key == "account_login"
+                    else fields[key]
+                )
         self.audit_log.record(payload)
 
 
 def make_mt5_adapter(
     *,
     settings: MT5Settings,
-    password_store: MT5PasswordStore,
     repository: Any,
     audit_log: Any,
-    module: Any | None = None,
     lifecycle_lookup: Callable[[str], Any] | None = None,
     terminal_factory: Callable[[], Any] | None = None,
+    terminal_selection_factory: Callable[[], dict[str, Any] | None] | None = None,
 ) -> MT5TradingAdapter:
-    """Constructor used by the facade and tests.  Sends nothing."""
+    """Construct the guarded adapter for workstation wiring or tests. Sends nothing."""
 
     if not isinstance(settings, MT5Settings):
         raise MT5SettingsError("invalid_mt5_settings")
-    if not isinstance(password_store, MT5PasswordStore):
-        raise MT5SettingsError("invalid_mt5_password_store")
     return MT5TradingAdapter(
         settings=settings,
-        password_store=password_store,
         repository=repository,
         audit_log=audit_log,
-        module=module,
         lifecycle_lookup=lifecycle_lookup,
         terminal_factory=terminal_factory,
+        terminal_selection_factory=terminal_selection_factory,
     )
 
 

@@ -83,8 +83,15 @@ class FakeMT5:
         ticks: Sequence[Mapping[str, Any]] | None = None,
         rates: Sequence[Mapping[str, Any]] | None = None,
         positions: Sequence[Mapping[str, Any]] | None = None,
+        orders: Sequence[Mapping[str, Any]] | None = None,
         history_orders: Sequence[Mapping[str, Any]] | None = None,
         history_deals: Sequence[Mapping[str, Any]] | None = None,
+        #: The process this terminal models, as the official ``terminal_info``
+        #: reports it: the folder it runs from and its own process id.  Tests
+        #: that choose among several running terminals set these so a session's
+        #: answer can be compared with the choice.
+        terminal_path: str = "C:/Terminal/terminal64.exe",
+        terminal_pid: int = 4200,
     ):
         self.account_login = account_login
         self.account_server = account_server
@@ -110,13 +117,20 @@ class FakeMT5:
         self.ticks = [dict(item) for item in (ticks or [])]
         self.rates = [dict(item) for item in (rates or [])]
         self.positions = [dict(item) for item in (positions or [])]
+        #: Pending broker orders, distinct from order/deal history. Tests use
+        #: these to prove AXIOM refuses unsafe actions rather than cancelling them.
+        self.orders = [dict(item) for item in (orders or [])]
         self.history_orders = [dict(item) for item in (history_orders or [])]
         self.history_deals = [dict(item) for item in (history_deals or [])]
+        self.terminal_path = str(terminal_path)
+        self.terminal_pid = int(terminal_pid)
 
         # -- scripted behaviour -----------------------------------------
         self.initialize_result = True
         self.initialize_calls: list[tuple[str, dict[str, Any]]] = []
         self.login_calls: list[dict[str, Any]] = []
+        #: Any unexpected authentication call is recorded for safety assertions.
+        #: This fixture never changes the terminal's existing signed-in identity.
         self.shutdown_calls = 0
         self.send_requests: list[dict[str, Any]] = []
         #: Each entry is a result dict, ``None`` (module returns None), or a
@@ -136,6 +150,7 @@ class FakeMT5:
         self.protection_requests: list[dict[str, Any]] = []
         self.mirror_protection_modifications = True
         self.fail_positions_get = False
+        self.fail_orders_get = False
         self.default_send_result: Any = {
             "retcode": 10009,
             "order": 7001,
@@ -153,6 +168,10 @@ class FakeMT5:
             "comment": "ok",
             "margin": 100.0,
         }
+        #: Every request passed to ``order_check``.  This lets selection tests
+        #: prove an unsafe process binding is refused before either broker order
+        #: boundary is reached.
+        self.check_requests: list[dict[str, Any]] = []
         self.history_available = True
         self.last_error_value = (0, "ok")
         self.fail_symbols_get = False
@@ -182,9 +201,17 @@ class FakeMT5:
         self.initialize_calls.append((path, dict(kwargs)))
         return self.initialize_result
 
-    def login(self, login: int, password: str | None = None, server: str | None = None) -> bool:
-        self.login_calls.append({"login": login, "server": server})
-        return True
+    def login(
+        self,
+        login: int,
+        password: str | None = None,
+        server: str | None = None,
+        timeout: int | None = None,
+    ) -> bool:
+        # Deliberately never record the password. The method exists only as a
+        # tripwire for tests proving AXIOM never asks the terminal to sign in.
+        self.login_calls.append({"login": login, "server": server, "timeout": timeout})
+        return False
 
     def shutdown(self) -> None:
         self.shutdown_calls += 1
@@ -203,7 +230,8 @@ class FakeMT5:
             build=4800,
             company="Broker Ltd",
             name="MetaTrader 5",
-            path="C:/Terminal/terminal64.exe",
+            path=self.terminal_path,
+            process_id=self.terminal_pid,
         )
 
     def account_info(self):
@@ -304,6 +332,7 @@ class FakeMT5:
         return (float(price_close) - float(price_open)) * float(volume) * contract * direction
 
     def order_check(self, request: Mapping[str, Any]):
+        self.check_requests.append(dict(request))
         if self.check_result is None:
             self.last_error_value = (4756, "check failed")
             return None
@@ -408,7 +437,10 @@ class FakeMT5:
         return tuple(rows)
 
     def orders_get(self, **kwargs: Any):
-        return ()
+        if self.fail_orders_get:
+            self.last_error_value = (4401, "orders unavailable")
+            return None
+        return tuple(_ns(**item) for item in self.orders)
 
     # -- history --------------------------------------------------------
 

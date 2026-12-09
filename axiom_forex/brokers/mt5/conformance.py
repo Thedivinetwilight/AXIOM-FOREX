@@ -10,9 +10,9 @@ from __future__ import annotations
 
 MT5_CONFORMANCE_REQUIREMENTS: tuple[str, ...] = (
     "official MetaTrader5 Python package imported from the installed terminal, never a bridge",
-    "terminal path, server, and login declared locally; password only in the OS credential vault",
+    "terminal path, server, and account identity are confirmed from an already signed-in selected terminal; AXIOM accepts no password or vault input",
     "no order sent on terminal connect, application start, or settings change",
-    "explicit local mode selection (OBSERVE_ONLY vs TRADING_ENABLED) plus in-process arming naming the account",
+    "explicit local mode selection (OBSERVE_ONLY vs TRADING_ENABLED), in-process authorization, separate arming, and a separately started execution gate",
     "broker symbol discovery with suffix/alias resolution and no fuzzy guessing",
     "catalog instrument terms cross-checked against symbol_info before any order (broker)",
     "bid/ask ticks and two-sided bars from ticks; single-sided rate bars labelled as such",

@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Mapping
 
-from app.audit.log import AuditLog, InMemoryAuditLog, sanitize_audit_value
+from ..live.audit import AuditLog, InMemoryAuditLog, sanitize_audit_value
 
 from .repository import ForexRepository
 

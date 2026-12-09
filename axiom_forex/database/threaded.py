@@ -1,8 +1,9 @@
 """One durable database, one connection per thread.
 
-The workstation serves pages from request threads and runs its strategy loops on
-their own worker threads.  A :class:`ForexRepository` owns a SQLite connection,
-and SQLite connections belong to the thread that opened them, so passing one
+The workstation serves pages from request threads, while an injected approved
+execution session may use its own worker threads. A :class:`ForexRepository` owns
+a SQLite connection, and SQLite connections belong to the thread that opened
+them, so passing one
 repository object across threads would be a bug that only shows up under load.
 
 :class:`ThreadLocalRepository` hands each thread its own connection to the same
