@@ -63,7 +63,10 @@ class ForexQuote:
         pip_size = getattr(spec, "pip_size_decimal", None)
         if not callable(pip_size):
             raise ValueError("spec_pip_size_unavailable")
-        return self.spread / pip_size()
+        value = pip_size()
+        if value is None:
+            raise ValueError("spec_pip_size_unavailable")
+        return self.spread / value
 
     def executable_price(self, side: OrderSide | str) -> Decimal:
         bid, ask = self.prices()

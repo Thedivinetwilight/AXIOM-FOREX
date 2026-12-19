@@ -123,6 +123,7 @@ class LiveExecutionWorkflow:
         self.audit_log = audit_log
         self.clock = clock or _utc_now
         self.session: Any = None
+        self._review_hook_error: ReadinessBlocker | None = None
         self.last_result: dict[str, Any] = {}
         self.profile_retirement_reason = ""
         self._armed_at: datetime | None = None
@@ -188,10 +189,47 @@ class LiveExecutionWorkflow:
 
         return _session_running(self.session)
 
+    def _injected_session_blockers(self) -> tuple[ReadinessBlocker, ...]:
+        """Read optional static blockers from an injected execution session.
+
+        A worker can therefore expose configuration and latched-stop blockers
+        before Start without the workflow constructing or starting that worker.
+        Existing injected sessions without this optional hook are unchanged.
+        """
+
+        session = self.session
+        reader = getattr(session, "readiness_blockers", None)
+        if not callable(reader):
+            return ()
+        try:
+            values = reader()
+        except Exception:
+            return (
+                ReadinessBlocker(
+                    "execution_session_readiness_unavailable",
+                    "The execution session could not report its readiness.",
+                    "Repair the injected session before authorization or Start.",
+                ),
+            )
+        result: list[ReadinessBlocker] = []
+        for value in values or ():
+            if not isinstance(value, Mapping):
+                continue
+            result.append(
+                ReadinessBlocker(
+                    str(value.get("reason") or "execution_session_blocked"),
+                    str(value.get("message") or "The execution session is not ready."),
+                    str(value.get("hint") or ""),
+                )
+            )
+        return tuple(result)
+
     def readiness(self, *, include_authorization: bool = True) -> tuple[ReadinessBlocker, ...]:
         """Read all readiness facts without connecting, arming, or submitting."""
 
-        blockers: list[ReadinessBlocker] = []
+        blockers: list[ReadinessBlocker] = list(self._injected_session_blockers())
+        if self._review_hook_error is not None:
+            blockers.append(self._review_hook_error)
         adapter = self.adapter
         if adapter is None:
             blockers.append(
@@ -252,7 +290,7 @@ class LiveExecutionWorkflow:
                 ReadinessBlocker(
                     "mt5_trading_not_enabled",
                     "The local profile is not marked trading-enabled, so AXIOM will not arm LIVE execution.",
-                    "Review the approved local profile with your deployment administrator, then reconnect. This workstation never changes the account or profile mode for you.",
+                    "Open Strategy, review the explicit risk fields, and set mode=TRADING_ENABLED in the local profile only after approval; then restart and reconnect. This workstation never changes the account or profile mode for you.",
                 )
             )
         if status.get("unresolved_orders"):
@@ -417,6 +455,31 @@ class LiveExecutionWorkflow:
                 reason,
                 "The LIVE adapter could not adopt the selected terminal. Nothing was armed or sent.",
             )
+        # An injected worker may refresh read-only broker metadata after the
+        # explicit attach.  It cannot connect, select symbols, or submit orders;
+        # a review failure remains a readiness blocker rather than breaking the
+        # observation session.  Do not leave a prior valid review in place if
+        # the hook itself fails.
+        self._review_hook_error = None
+        begin = getattr(self.session, "begin_broker_review", None)
+        refresh = getattr(self.session, "refresh_broker_review", None)
+        if callable(begin) or callable(refresh):
+            try:
+                review = begin() if callable(begin) else refresh()
+                if isinstance(review, Mapping) and review.get("blockers"):
+                    first = review["blockers"][0]
+                    if isinstance(first, Mapping):
+                        self._review_hook_error = ReadinessBlocker(
+                            str(first.get("reason") or "execution_session_broker_review_failed"),
+                            str(first.get("message") or "The broker metadata review is incomplete."),
+                            str(first.get("hint") or "Review the attach and symbol metadata before LIVE execution."),
+                        )
+            except Exception:
+                self._review_hook_error = ReadinessBlocker(
+                    "execution_session_broker_review_failed",
+                    "The broker metadata review hook failed; the observation attach remains read-only.",
+                    "Review the attach and XAUUSD symbol metadata, then reconnect LIVE before execution.",
+                )
         return self._outcome(
             True,
             "live_adapter_attached",

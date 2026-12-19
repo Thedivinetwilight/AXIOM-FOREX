@@ -38,9 +38,15 @@ Arming does not start execution. LIVE never starts automatically.
 - Setup saves a newly confirmed profile as observe-only. A deployment-approved
   non-secret local profile must explicitly declare trading enabled before arming
   can become ready; browser forms cannot change that declaration.
-- The stock launcher wires no strategy worker. It can attach and review LIVE
-  readiness, while Start states a blocker until a deployment injects an approved
-  execution session. AXIOM never invents a strategy or sends a test order.
+- The stock launcher wires one explicit technical starter,
+  **AXIOM M1 Trend Starter**, into the existing workflow. Its operator-supplied
+  `XAUUSD` symbol is reviewed through read-only MT5 `symbol_info` facts on an
+  explicit attach; only genuine risk and protective-stop choices remain in the
+  non-secret local profile. Missing facts or choices block authorization and
+  Start. The starter's performance is UNVALIDATED, and no order is sent on
+  launch, attach, authorization, or arming.
+- See `docs/STARTER_STRATEGY.md` for the rules, assumptions, configuration
+  fields, external inputs, and broker-demo validation steps.
 
 ## Install on the Windows workstation
 
@@ -80,10 +86,12 @@ real terminal, credential store, broker account, or order endpoint.
 python -m pytest -q
 ```
 
-The test suite proves the remaining HTTP routes and actions, selected-terminal
-attach safeguards, identity mismatch handling, explicit LIVE authorization and
-start gating, and that no FakeMT5 order reaches the broker before both explicit
-authorization and execution start.
+The test suite proves the HTTP routes and actions, selected-terminal attach
+safeguards, identity mismatch handling, explicit LIVE authorization and start
+gating, and that no FakeMT5 order reaches the broker before both explicit
+authorization and execution start. The starter tests additionally cover signal
+generation, risk refusals, order request/rejection/fill, broker stop readback,
+account/terminal drift, and emergency stop.
 
 ## Command line
 

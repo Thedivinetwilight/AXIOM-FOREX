@@ -24,6 +24,7 @@ from ..database.audit import DurableAuditLog
 from ..database.threaded import ThreadLocalRepository
 from ..live import LiveExecutionWorkflow
 from ..brokers.mt5 import make_mt5_adapter
+from ..strategies.m1_trend import StarterStrategyWorker
 from .app import WorkstationApp, make_server
 from .probes import probe_environment
 from .session import ObservationSession, locked_session, session_from_settings
@@ -110,12 +111,12 @@ def _selection_binding(session: ObservationSession) -> dict[str, Any] | None:
 
 
 def _build_live_workflow(app: WorkstationApp, settings: MT5Settings | None, settings_path: Path) -> LiveExecutionWorkflow | None:
-    """Wire an attach-only adapter without a password store or execution worker.
+    """Wire the selected MT5 session to the one explicit starter worker.
 
-    A deployment that owns an approved strategy may inject an execution session
-    factory when embedding the app.  The stock launcher deliberately does not
-    create one: it can review and authorize readiness, but Start remains a named
-    blocker instead of inventing a strategy or submitting a test order.
+    The worker is injected into the existing workflow rather than given a
+    second broker connection or order route.  Its static configuration blockers
+    are visible before authorization; the profile still defaults to
+    OBSERVE_ONLY, and Start remains a separate explicit action.
     """
 
     if settings is None:
@@ -126,14 +127,30 @@ def _build_live_workflow(app: WorkstationApp, settings: MT5Settings | None, sett
         audit_log: Any = DurableAuditLog(repository=repository)
     except Exception:
         audit_log = None
+    worker_holder: dict[str, Any] = {}
+
+    def lifecycle_lookup(strategy_id: str) -> Any:
+        worker = worker_holder.get("worker")
+        if worker is not None and strategy_id == worker.strategy_id:
+            return worker
+        return None
+
     adapter = make_mt5_adapter(
         settings=settings,
         repository=repository,
         audit_log=audit_log,
+        lifecycle_lookup=lifecycle_lookup,
         terminal_factory=lambda: app.wizard.session.market_data_source(),
         terminal_selection_factory=lambda: _selection_binding(app.wizard.session),
     )
-    return LiveExecutionWorkflow(adapter=adapter, mode=app.mode, audit_log=audit_log)
+    workflow = LiveExecutionWorkflow(adapter=adapter, mode=app.mode, audit_log=audit_log)
+    worker = StarterStrategyWorker(workflow=workflow, settings=settings)
+    worker_holder["worker"] = worker
+    workflow.session_factory = lambda: worker
+    # Expose the injected worker's static readiness and last outcome in the
+    # existing read model before Start has created or started it.
+    workflow.session = worker
+    return workflow
 
 
 def build_parser() -> argparse.ArgumentParser:

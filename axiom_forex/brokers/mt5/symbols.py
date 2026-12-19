@@ -155,6 +155,14 @@ def cross_check(spec: CurrencyPairSpec, info: MT5SymbolInfo) -> SymbolCrossCheck
             differences.append(
                 ("max_quantity", str(max_quantity), str(info.volume_max))
             )
+        elif getattr(spec, "broker_reported", False) and max_lots != info.volume_max:
+            # A broker-derived specification is a snapshot, not a permanent
+            # contract.  Both directions of a changed maximum must reblock;
+            # treating a larger new broker maximum as harmless would leave a
+            # stale specification in the execution path.
+            trading_ok = False
+            errors.append("mt5_symbol_max_volume_mismatch")
+            differences.append(("max_quantity", str(max_lots), str(info.volume_max)))
         elif max_lots > info.volume_max:
             trading_ok = False
             errors.append("mt5_symbol_max_volume_exceeded")
@@ -207,7 +215,9 @@ def broker_terms_candidate(spec: CurrencyPairSpec, info: MT5SymbolInfo) -> dict[
 
     return {
         "pair": str(spec.pair),
-        "pip_size": str(spec.pip_size_decimal()),
+        "pip_size": (
+            None if spec.pip_size_decimal() is None else str(spec.pip_size_decimal())
+        ),
         "price_tick_size": str(info.point.normalize()),
         "quote_precision": info.digits,
         "contract_size": str(info.trade_contract_size.normalize()),
@@ -215,10 +225,10 @@ def broker_terms_candidate(spec: CurrencyPairSpec, info: MT5SymbolInfo) -> dict[
         "quantity_step": str(info.volume_step.normalize()),
         "max_quantity": str(info.volume_max.normalize()),
         "quantity_unit": QuantityUnit.LOTS.value,
-        "margin_multiplier": "operator_supplied",
-        "correlation_group": "operator_supplied",
-        "trading_calendar_id": "operator_supplied",
-        "trading_calendar_version": "operator_supplied",
+        "margin_multiplier": "not_reported_by_mt5" if getattr(spec, "broker_reported", False) else "operator_supplied",
+        "correlation_group": "not_used_by_starter" if getattr(spec, "broker_reported", False) else "operator_supplied",
+        "trading_calendar_id": "not_used_by_starter" if getattr(spec, "broker_reported", False) else "operator_supplied",
+        "trading_calendar_version": "not_used_by_starter" if getattr(spec, "broker_reported", False) else "operator_supplied",
         "status": "ACTIVE" if info.tradable else "INACTIVE",
         "spec_version": "operator_supplied",
         "source": "mt5_symbol_info",

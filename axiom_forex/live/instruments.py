@@ -1,8 +1,11 @@
 """Explicit instrument terms required by the guarded MT5 adapter.
 
-There is no inferred symbol mapping. A caller supplies a reviewed instrument
-specification and the adapter cross-checks it against the selected terminal's
-own ``symbol_info`` facts before it can send a broker request.
+A caller supplies a reviewed specification and the adapter cross-checks it
+against the selected terminal's own ``symbol_info`` facts before a broker
+request.  The MT5 starter may instead build a ``broker_reported`` snapshot from
+read-only ``symbol_info``; only fields MT5 cannot reliably supply (pip size,
+margin multiplier, correlation/calendar metadata) are explicitly unavailable.
+No symbol mapping or unavailable contract term is inferred.
 """
 
 from __future__ import annotations
@@ -46,7 +49,7 @@ class CurrencyPairSpec:
     """
 
     pair: str
-    pip_size: Decimal | str | int | float
+    pip_size: Decimal | str | int | float | None
     price_tick_size: Decimal | str | int | float
     quote_precision: int
     contract_size: Decimal | str | int | float
@@ -54,7 +57,7 @@ class CurrencyPairSpec:
     quantity_step: Decimal | str | int | float
     max_quantity: Decimal | str | int | float | None
     quantity_unit: QuantityUnit | str
-    margin_multiplier: Decimal | str | int | float
+    margin_multiplier: Decimal | str | int | float | None
     correlation_group: str
     trading_calendar_id: str
     trading_calendar_version: str
@@ -62,6 +65,10 @@ class CurrencyPairSpec:
     spec_version: str
     source: str
     provider_aliases: Mapping[str, str] = field(default_factory=dict)
+    #: True only for a specification built directly from read-only MT5
+    #: symbol_info.  It permits explicitly unavailable pip/margin/calendar
+    #: metadata; it never relaxes contract, volume, price, or pair checks.
+    broker_reported: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "provider_aliases", MappingProxyType(dict(self.provider_aliases)))
@@ -95,7 +102,10 @@ class CurrencyPairSpec:
             raise ValueError(error or f"invalid_{field_name}")
         return value
 
-    def pip_size_decimal(self) -> Decimal:
+    def pip_size_decimal(self) -> Decimal | None:
+        value = self.pip_size
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
         return self._decimal("pip_size")
 
     def price_tick_size_decimal(self) -> Decimal:
@@ -110,7 +120,10 @@ class CurrencyPairSpec:
     def quantity_step_decimal(self) -> Decimal:
         return self._decimal("quantity_step")
 
-    def margin_multiplier_decimal(self) -> Decimal:
+    def margin_multiplier_decimal(self) -> Decimal | None:
+        value = self.margin_multiplier
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
         return self._decimal("margin_multiplier")
 
     def max_quantity_decimal(self) -> Decimal | None:
@@ -126,11 +139,18 @@ class CurrencyPairSpec:
             "pip_size", "price_tick_size", "contract_size", "min_quantity",
             "quantity_step", "margin_multiplier",
         ):
-            value, error = parse_decimal(getattr(self, name), name)
+            raw = getattr(self, name)
+            if self.broker_reported and name in {"pip_size", "margin_multiplier"} and (
+                raw is None or (isinstance(raw, str) and not raw.strip())
+            ):
+                continue
+            value, error = parse_decimal(raw, name)
             if error or value is None or value <= 0:
                 errors.append(error or f"invalid_{name}")
             else:
                 parsed[name] = value
+        if self.broker_reported and self.max_quantity is None:
+            errors.append("missing_max_quantity")
         if not isinstance(self.quote_precision, int) or isinstance(self.quote_precision, bool):
             errors.append("invalid_quote_precision")
         elif self.quote_precision < 0:
@@ -157,6 +177,10 @@ class CurrencyPairSpec:
             errors.append("invalid_status")
         for name in ("correlation_group", "trading_calendar_id", "trading_calendar_version", "spec_version", "source"):
             value = getattr(self, name)
+            if self.broker_reported and name in {"correlation_group", "trading_calendar_id", "trading_calendar_version"} and (
+                value is None or (isinstance(value, str) and not value.strip())
+            ):
+                continue
             if not isinstance(value, str) or not value.strip():
                 errors.append(f"missing_{name}")
         for provider_id, alias in self.provider_aliases.items():
@@ -195,7 +219,10 @@ class CurrencyPairSpec:
     def spread_pips(self, spread: Decimal) -> Decimal:
         if not Decimal(spread).is_finite() or Decimal(spread) < 0:
             raise ValueError("invalid_spread")
-        return Decimal(spread) / self.pip_size_decimal()
+        pip_size = self.pip_size_decimal()
+        if pip_size is None:
+            raise ValueError("pip_size_unavailable")
+        return Decimal(spread) / pip_size
 
     def validate_price(self, value: Any) -> ValidationResult:
         price, error = parse_decimal(value, "price")
@@ -228,6 +255,7 @@ class CurrencyPairSpec:
             "spec_version": self.spec_version,
             "source": self.source,
             "provider_aliases": dict(self.provider_aliases),
+            "broker_reported": self.broker_reported,
         }
 
 

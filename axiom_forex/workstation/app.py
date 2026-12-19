@@ -48,11 +48,13 @@ from .session import ConnectionRefused, ExistingSessionIdentity, MT5ObservationS
 from .setup import SetupWizard
 
 #: Every route the product exposes.  There are no legacy monitoring, local-fill,
-#: strategy-library, command-center, mode-selector, or execution test routes.
+#: command-center, mode-selector, or execution test routes.  The single starter
+#: has its own read-only rules/configuration page.
 GET_ROUTES: dict[str, tuple[str, str]] = {
     "/": ("workstation", "LIVE workstation"),
     "/setup": ("setup", "Attach MetaTrader 5"),
     "/live": ("live", "LIVE readiness and execution"),
+    "/strategy": ("strategy", "Starter strategy"),
     "/activity": ("activity", "Activity"),
 }
 
@@ -69,6 +71,7 @@ POST_ACTIONS: frozenset[str] = frozenset(
         "arm-live",
         "start-live",
         "stop-live",
+        "emergency-stop",
     }
 )
 
@@ -297,6 +300,103 @@ class WorkstationApp:
         view.setdefault("next_signal_sends_real_order", False)
         return sanitize_audit_value(view)
 
+    def strategy_view(self, live: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Safe starter rules, explicit fields, and the next concrete action."""
+
+        from ..strategies.m1_trend import STRATEGY_ID, STRATEGY_NAME
+
+        profile = self.settings if isinstance(self.settings, MT5Settings) else None
+        session = getattr(self.live, "session", None)
+        blockers: list[dict[str, str]] = []
+        if profile is None:
+            blockers.append(
+                {
+                    "reason": "strategy_profile_required",
+                    "message": "No non-secret MT5 profile is configured.",
+                    "hint": "Open Setup, select the existing terminal, and confirm its masked identity first.",
+                }
+            )
+        elif session is None:
+            blockers.append(
+                {
+                    "reason": "strategy_worker_unavailable",
+                    "message": "No starter worker is injected into this workstation.",
+                    "hint": "Repair the launcher execution wiring before authorization or Start.",
+                }
+            )
+        else:
+            reader = getattr(session, "readiness_blockers", None)
+            if callable(reader):
+                try:
+                    blockers.extend(dict(item) for item in reader() if isinstance(item, Mapping))
+                except Exception:
+                    blockers.append(
+                        {
+                            "reason": "strategy_readiness_unavailable",
+                            "message": "Starter readiness could not be read.",
+                            "hint": "Repair the execution wiring before starting.",
+                        }
+                    )
+        current_live = _safe_result(live if live is not None else self.live_view())
+        fields = profile.strategy_view() if profile is not None else {}
+        mode = str(profile.mode_value) if profile is not None else "NOT_CONFIGURED"
+        session_state: dict[str, Any] = {}
+        if session is not None and hasattr(session, "view"):
+            try:
+                session_state = _safe_result(session.view())
+            except Exception:
+                session_state = {}
+        emergency = dict(session_state.get("emergency_stop") or {})
+        if profile is None:
+            next_action = "Open Setup and attach one existing MT5 terminal before configuring the starter."
+        elif emergency.get("active"):
+            next_action = "Review the emergency-stop reason, then restart AXIOM before starting the starter again."
+        elif any(item.get("reason") == "strategy_worker_unavailable" for item in blockers):
+            next_action = "Repair the launcher execution wiring so the starter worker is injected; no order path is active."
+        elif blockers:
+            next_action = "Review the broker attach facts and complete every remaining operator choice listed below; keep OBSERVE_ONLY while reviewing, then restart AXIOM."
+        elif not current_live.get("connected"):
+            next_action = "Open Setup and attach the selected existing MT5 terminal."
+        elif mode != MT5ExecutionMode.TRADING_ENABLED.value:
+            next_action = "For demo validation, review and explicitly set mode=TRADING_ENABLED in the local profile, then restart; the browser cannot change it."
+        elif not current_live.get("authorized"):
+            next_action = "Open LIVE readiness and authorize the verified account; this sends nothing."
+        elif not current_live.get("armed"):
+            next_action = "Open LIVE readiness and arm broker authority after review; Start remains separate."
+        elif not current_live.get("running"):
+            next_action = "Open LIVE readiness and press Start execution explicitly."
+        else:
+            next_action = "Monitor Strategy and MT5; use Emergency stop immediately if the flow needs to stop."
+        return {
+            "id": STRATEGY_ID,
+            "name": STRATEGY_NAME,
+            "performance_status": "UNVALIDATED",
+            "fields": fields,
+            "blockers": sanitize_audit_value(blockers),
+            "mode": mode,
+            "connected": bool(current_live.get("connected")),
+            "authorized": bool(current_live.get("authorized")),
+            "armed": bool(current_live.get("armed")),
+            "running": bool(current_live.get("running")),
+            "emergency_stop": emergency,
+            "last_signal": dict(session_state.get("last_signal") or {}),
+            "last_outcome": dict(session_state.get("last_outcome") or {}),
+            "last_risk": dict(session_state.get("last_risk") or {}),
+            "broker_review": dict(session_state.get("broker_review") or {}),
+            "next_action": next_action,
+            "rules": (
+                "Three consecutive completed M1 bid bars: strictly rising closes propose BUY; strictly falling closes propose SELL; otherwise no signal.",
+                "Use the current MT5 ask for BUY or bid for SELL and the profile's fixed lot quantity.",
+                "Every entry carries the profile's broker-side stop and must be echoed by MT5; no take-profit or automatic close is defined.",
+            ),
+            "external_inputs": (
+                "The exact MT5 symbol and read-only symbol_info contract, volume, stop and filling metadata from the explicit attach; AXIOM validates them and does not copy them manually.",
+                "At least three completed M1 bid bars plus current bid/ask and spread from that broker.",
+                "Commission, swap/rollover, spread and expected slippage needed to review cost_allowance.",
+                "Operator-chosen risk limits, position limits, quote-age limit and demo-account validation evidence.",
+            ),
+        }
+
     def workstation_view(self) -> dict[str, Any]:
         try:
             session = _safe_result(self.wizard.session.view())
@@ -304,6 +404,7 @@ class WorkstationApp:
             session = {"state": "ERROR", "connected": False}
         setup = self.mt5_setup_view() if not bool(session.get("connected")) else self.mt5_setup_view()
         live = self.live_view()
+        strategy = self.strategy_view(live=live)
         fingerprint = self.connected_account_fingerprint()
         stages = (
             {
@@ -348,6 +449,8 @@ class WorkstationApp:
             "session": session,
             "setup": setup,
             "live": live,
+            "strategy": strategy,
+            "next_action": strategy.get("next_action", ""),
             "mode": self.mode_view(blockers=live.get("blockers", ())),
             "stages": stages,
         }
@@ -945,6 +1048,16 @@ class WorkstationApp:
             elif name == "stop-live":
                 method = getattr(live, "stop_session", None)
                 result = method(reason="operator_stop", close=False) if callable(method) else None
+            elif name == "emergency-stop":
+                session = getattr(live, "session", None)
+                method = getattr(session, "emergency_stop", None)
+                if callable(method):
+                    result = method(reason="operator_emergency_stop")
+                else:
+                    # A non-worker injected session still gets the same safe
+                    # authority revocation, without a position-close action.
+                    method = getattr(live, "stop_session", None)
+                    result = method(reason="operator_emergency_stop", close=False) if callable(method) else None
             else:
                 return HTTPStatus.NOT_FOUND, "/live", "Unknown LIVE action."
         except Exception:
@@ -955,6 +1068,9 @@ class WorkstationApp:
             message = str(view.get("message") or "LIVE authorization was withdrawn and broker authority was disarmed. No order can be sent until a new explicit authorization and Start.")
             self._log("LIVE authorization revoked")
             return HTTPStatus.SEE_OTHER, "/live", message
+        if name == "emergency-stop":
+            self._log("emergency stop: local authority revoked")
+            return HTTPStatus.SEE_OTHER, "/live", "Emergency stop revoked local broker authority. No broker position was closed or changed; review the reason before restarting."
         ok = bool(view.get("ok", False))
         message = str(view.get("message") or ("LIVE action completed." if ok else "The LIVE action was refused. Nothing was sent."))
         self._log(f"LIVE {name}: {'accepted' if ok else str(view.get('reason') or 'refused')}")
@@ -1115,6 +1231,7 @@ def _render_home(app: WorkstationApp, view: Mapping[str, Any]) -> str:
         '<h1>One terminal. One verified account. One deliberate execution path.</h1>'
         '<p>Follow the sequence below. Connecting never submits an order, and LIVE never starts automatically.</p>'
         '</div><div class="hero-status"><span>Execution state</span><strong>' + _e(status) + '</strong><small>' + _e(sending) + '</small></div></section>'
+        '<section class="next-action"><span>NEXT CONCRETE ACTION</span><strong>' + _e(view.get("next_action") or "Open Setup to continue.") + '</strong><a class="text-link" href="/strategy">Review starter & configuration →</a></section>'
         '<section class="stage-list">' + "".join(stages) + '</section>'
         '<section class="grid two"><article class="panel"><p class="eyebrow">ATTACHED TERMINAL</p>'
         f'<h2>{"Connected" if session.get("connected") else "Disconnected"}</h2>'
@@ -1160,7 +1277,7 @@ def _render_setup(app: WorkstationApp, view: Mapping[str, Any]) -> str:
         '<p>AXIOM does not ask for a broker password, call MT5 login, switch accounts, or infer a terminal from a title. If the account is wrong, change it inside MetaTrader 5, then return here.</p></section>'
         '<section class="grid two"><article class="panel wide"><header><p class="eyebrow">RUNNING TERMINALS</p><h2>Choose exactly one process</h2></header>' + terminal_list + selection_control + '</article>'
         '<article class="panel"><p class="eyebrow">SAVED PROFILE</p><h2>' + _e("Profile present" if profile.get("configured") else "No profile yet") + '</h2>'
-        '<dl class="facts"><div><dt>Broker server</dt><dd>' + _e(profile.get("server") or "not saved") + '</dd></div><div><dt>Account</dt><dd>' + _e(profile.get("account") or "not saved") + '</dd></div><div><dt>Profile state</dt><dd>' + _e(profile.get("mode") or "OBSERVE_ONLY") + '</dd></div></dl></article></section>'
+        '<dl class="facts"><div><dt>Broker server</dt><dd>' + _e(profile.get("server") or "not saved") + '</dd></div><div><dt>Account</dt><dd>' + _e(profile.get("account") or "not saved") + '</dd></div><div><dt>Profile state</dt><dd>' + _e(profile.get("mode") or "OBSERVE_ONLY") + '</dd></div></dl><a class="text-link" href="/strategy">Review starter configuration →</a></article></section>'
         '<section class="grid two"><article class="panel"><p class="eyebrow">ATTACH</p><h2>Read what MT5 already has open</h2>' + _identity(observed) + attach_form + '</article>'
         '<article class="panel"><p class="eyebrow">VERIFY</p><h2>Confirm the masked identity</h2>' + _identity(pending) + (confirm_form or '<p class="muted">Read an identity from the selected terminal before confirmation becomes available.</p>') + '</article></section>'
     )
@@ -1168,6 +1285,7 @@ def _render_setup(app: WorkstationApp, view: Mapping[str, Any]) -> str:
 
 def _render_live(app: WorkstationApp, view: Mapping[str, Any]) -> str:
     live = dict(view["live"])
+    strategy = dict(view.get("strategy") or {})
     account = dict(live.get("account") or {})
     fingerprint = str(live.get("account_fingerprint") or "")
     authorization = dict(live.get("authorization") or {})
@@ -1191,15 +1309,117 @@ def _render_live(app: WorkstationApp, view: Mapping[str, Any]) -> str:
     start_form = _form(app, "start-live", _button("Start execution", kind="danger"))
     stop_form = _form(app, "stop-live", _button("Stop and disarm", kind="quiet"))
     revoke_form = _form(app, "revoke-live", _button("Withdraw LIVE authorization", kind="quiet"))
+    emergency_form = _form(app, "emergency-stop", _button("EMERGENCY STOP — revoke authority", kind="danger"))
     return (
         '<section class="page-head"><p class="eyebrow">STEP 3–5 · LIVE ONLY</p><h1>Readiness, authorization, and execution</h1>'
         '<p>These controls are intentionally separate. Authorization does not arm the adapter. Arming does not start execution. Start is the only action that can activate an injected execution session.</p></section>'
         '<section class="state-banner"><div><span>LIVE state</span><strong>' + _e(state) + '</strong></div><div><span>Verified account</span><strong>' + _e(fingerprint or "not attached") + '</strong></div><div><span>Order path</span><strong>' + _e("enabled" if live.get("next_signal_sends_real_order") else "blocked") + '</strong></div></section>'
+        '<section class="emergency-panel"><div><p class="eyebrow">STARTER SAFETY</p><h2>' + _e(strategy.get("name") or "AXIOM M1 Trend Starter") + ' · ' + _e(strategy.get("performance_status") or "UNVALIDATED") + '</h2><p>' + _e(strategy.get("next_action") or "Review the starter configuration.") + '</p></div><div>' + emergency_form + '<a class="text-link" href="/strategy">Rules and configuration →</a></div></section>'
         '<section class="grid two"><article class="panel"><p class="eyebrow">ATTACHED IDENTITY</p><h2>Terminal-reported facts</h2><dl class="facts"><div><dt>Server</dt><dd>' + _e(account.get("server") or "not available") + '</dd></div><div><dt>Account</dt><dd>' + _e(account.get("login_masked") or fingerprint or "not available") + '</dd></div><div><dt>Terminal permits trade</dt><dd>' + _e("yes" if account.get("trading_allowed") else "not verified") + '</dd></div></dl></article>'
         '<article class="panel"><p class="eyebrow">READINESS BLOCKERS</p><h2>Resolve before starting</h2>' + _blockers(live.get("blockers")) + '</article></section>'
         '<section class="grid three"><article class="panel step-card"><p class="eyebrow">4A · AUTHORIZE</p><h2>Authorize this process</h2><p>Names this verified account only. It sends nothing.</p>' + auth_form + revoke_form + '</article>'
         '<article class="panel step-card"><p class="eyebrow">4B · ARM</p><h2>Arm after review</h2><p>Adapter validation only. It sends no broker order.</p>' + arm_form + '</article>'
         '<article class="panel step-card"><p class="eyebrow">5 · START</p><h2>Start execution separately</h2><p>Start remains unavailable until attach, readiness, authorization, and arming all succeed.</p>' + start_form + stop_form + '</article></section>'
+    )
+
+
+def _render_strategy(app: WorkstationApp, view: Mapping[str, Any]) -> str:
+    strategy = dict(view.get("strategy") or {})
+    fields = dict(strategy.get("fields") or {})
+    review = dict(strategy.get("broker_review") or {})
+    facts = review.get("facts") or {}
+    labels = {
+        "pair": "Canonical pair reported by MT5",
+        "digits": "Price digits",
+        "point": "Point size",
+        "contract_size": "Contract size",
+        "volume_min_lots": "Minimum volume (lots)",
+        "volume_step_lots": "Volume step (lots)",
+        "volume_max_lots": "Maximum volume (lots)",
+        "currency_base": "Base currency",
+        "currency_profit": "Profit currency",
+        "currency_margin": "Margin currency",
+        "trade_mode": "Trade mode",
+        "filling_mode": "Filling mode",
+        "spread_points": "Current spread (points)",
+        "swap_long": "Long swap field",
+        "swap_short": "Short swap field",
+        "minimum_stop_distance_points": "Broker minimum stop (points)",
+        "minimum_stop_distance_price": "Broker minimum stop (price units)",
+        "freeze_level": "Freeze level (points)",
+        "bid": "Current bid",
+        "ask": "Current ask",
+        "quote_time": "Quote time",
+        "source": "Fact source",
+    }
+    fact_rows = []
+    for key, value in facts.items():
+        label = labels.get(key, key.replace("_", " ").title())
+        shown = "NOT REPORTED" if value is None or value == "" else str(value)
+        fact_rows.append(f'<div><dt>{_e(label)}</dt><dd>{_e(shown)}</dd></div>')
+    if not fact_rows:
+        fact_rows.append('<div><dt>Broker review</dt><dd>ATTACH REQUIRED — no symbol facts read</dd></div>')
+    cost_items = review.get("costs")
+    if not cost_items:
+        from ..brokers.mt5.review import COST_CAVEATS
+
+        cost_items = COST_CAVEATS
+    costs = ''.join(
+        '<li><strong>' + _e(item.get("item", "")) + '</strong>: '
+        + _e(item.get("status", "")) + ' — ' + _e(item.get("note", "")) + '</li>'
+        for item in cost_items
+    )
+    setup = (
+        ("broker_symbol", "Exact MT5 symbol", "Identifies the instrument without guessing a suffix.", "The exact name in MT5 Market Watch; select it in Setup/profile."),
+        ("protective_stops", "Protective stop distance", "Provides the broker-side stop and is checked against the broker minimum.", "Your risk plan and MT5 specification; choose a value in points, not pips."),
+        ("order_volume", "Fixed order volume (lots)", "Sets the position size; AXIOM does not resize it.", "Your risk plan; enter explicitly in the local profile."),
+        ("max_loss_per_trade", "Maximum loss per trade", "Blocks an order whose estimated loss exceeds your limit.", "Your risk plan; use the account currency shown by MT5."),
+        ("max_daily_loss", "Maximum daily loss", "Stops this strategy when its daily loss cap is reached.", "Your risk plan; use the account currency shown by MT5."),
+        ("cost_allowance", "Cost allowance", "Conservative planning input for fees, spread, slippage and rollover.", "Broker fee schedule plus your own spread/slippage estimate; MT5 cannot reliably report all of these."),
+        ("max_open_positions", "Maximum open positions", "Limits this strategy's open-position count.", "Your risk plan; enter explicitly in the local profile."),
+        ("max_symbol_volume", "Maximum symbol volume (lots)", "Limits aggregate volume for this symbol.", "Your risk plan; enter explicitly in the local profile."),
+        ("max_quote_age_seconds", "Maximum quote age (seconds)", "Requires recent market data before evaluation.", "Your freshness rule; enter explicitly in the local profile."),
+        ("emergency_stop_enabled", "Emergency stop enabled", "Enables the local emergency-stop/latch control.", "Your explicit setup choice in the local profile; disabled means no start."),
+    )
+    setup_rows = []
+    for key, label, purpose, where in setup:
+        value = fields.get(key, "")
+        if key == "emergency_stop_enabled":
+            value = "yes" if value is True else "no"
+        elif key == "protective_stops":
+            stops = value if isinstance(value, Mapping) else {}
+            value = ", ".join(f"{k}: {v}" for k, v in stops.items()) or "NOT CONFIGURED"
+        else:
+            value = str(value).strip() if value is not None and str(value).strip() else "NOT CONFIGURED"
+        setup_rows.append(
+            '<li><strong>' + _e(label) + '</strong> <code>' + _e(key) + '</code> — ' + _e(value) + '<br>'
+            '<span class="muted">Purpose: ' + _e(purpose) + '<br>Find it: ' + _e(where) + '</span></li>'
+        )
+    rules = ''.join(f'<li>{_e(item)}</li>' for item in strategy.get("rules") or ())
+    blockers = _blockers(strategy.get("blockers"))
+    outcome = dict(strategy.get("last_outcome") or {})
+    signal = dict(strategy.get("last_signal") or {})
+    outcome_text = "No signal or order attempted yet."
+    if outcome:
+        outcome_text = f"{outcome.get('state', 'UNKNOWN')}: {outcome.get('reason', '')}"
+    signal_text = "No signal recorded."
+    if signal:
+        signal_text = f"{signal.get('state', 'UNKNOWN')} · {signal.get('side', '')} · bar {signal.get('bar_timestamp', '')}"
+    return (
+        '<section class="page-head"><p class="eyebrow">STARTER · TECHNICAL PATH ONLY</p>'
+        '<h1>' + _e(strategy.get("name") or "AXIOM M1 Trend Starter") + '</h1>'
+        '<p>Performance is <strong>UNVALIDATED</strong>. This starter does not claim profitability. Attaching is read-only; review the broker facts below, then make only the operator choices in the setup flow.</p></section>'
+        '<section class="next-action"><span>NEXT CONCRETE ACTION</span><strong>' + _e(strategy.get("next_action") or "Review the configuration.") + '</strong><a class="text-link" href="/live">Open LIVE readiness →</a></section>'
+        '<section class="panel"><p class="eyebrow">OPERATOR-INITIATED ATTACH · READ ONLY</p><h2>Broker-reported ' + _e(review.get("symbol") or strategy.get("broker_symbol") or "XAUUSD") + ' facts</h2>'
+        '<p class="muted">Status: ' + _e(review.get("status") or "NOT REVIEWED") + ' · Current specification: ' + _e(review.get("spec_version") or "not available") + ' · Reviewed specification: ' + _e(review.get("reviewed_spec_version") or "not accepted") + '. These are MT5 metadata, not guaranteed future execution terms. Changed contract metadata requires a new explicit attach review.</p><dl class="facts">' + ''.join(fact_rows) + '</dl></section>'
+        '<section class="panel"><p class="eyebrow">COST LIMITATIONS</p><h2>What MT5 cannot reliably report</h2><ul class="rules">' + costs + '</ul></section>'
+        '<section class="grid two"><article class="panel"><p class="eyebrow">RULES & ASSUMPTIONS</p><h2>Three completed M1 bid bars</h2><ul class="rules">' + rules + '</ul>'
+        '<p class="muted">Daily loss is scoped to this strategy magic and symbol, using broker deals plus open-position P&amp;L. It is not an account-wide loss guarantee. No cost allowance guarantees a maximum loss.</p></article></section>'
+        '<section class="panel"><p class="eyebrow">SHORT SETUP FLOW · REMAINING OPERATOR CHOICES</p><h2>Required values, purpose, and where to find them</h2><ol class="rules">' + ''.join(setup_rows) + '</ol>'
+        '<p class="muted">Broker contract, volume, stop-distance and other available metadata are read during attach; they are not manual setup inputs.</p></section>'
+        '<section class="grid two"><article class="panel"><p class="eyebrow">READINESS</p><h2>Resolve these blockers</h2>' + blockers + '</article>'
+        '<article class="panel"><p class="eyebrow">LAST ACTIVITY</p><h2>Signal</h2><p>' + _e(signal_text) + '</p><h2>Order outcome</h2><p>' + _e(outcome_text) + '</p></article></section>'
+        '<section class="panel"><p class="eyebrow">VALIDATION</p><p>Manual broker-demo validation steps are in <code>docs/STARTER_STRATEGY.md</code>. Automated rejection, attach and drift tests use only FakeMT5.</p></section>'
     )
 
 
@@ -1217,6 +1437,8 @@ def _render_document(app: WorkstationApp, title: str, page: str, feedback: Mappi
         content = _render_setup(app, view)
     elif page == "live":
         content = _render_live(app, view)
+    elif page == "strategy":
+        content = _render_strategy(app, view)
     elif page == "activity":
         content = _render_activity(app)
     else:
@@ -1237,7 +1459,7 @@ def _render_document(app: WorkstationApp, title: str, page: str, feedback: Mappi
 
 
 _STYLES = r'''
-:root{--bg:#081018;--surface:#101b27;--surface2:#152334;--line:#273b4f;--text:#edf3f9;--muted:#9db0c4;--accent:#44d7a8;--amber:#f6bd60;--danger:#ff6b73;--blue:#77b7ff;font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--text);background:var(--bg)}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 90% 0,#14283d 0,transparent 35rem),var(--bg);font-size:15px;line-height:1.5}.app{min-height:100vh;display:grid;grid-template-columns:252px minmax(0,1fr)}aside{border-right:1px solid var(--line);padding:25px 16px;background:rgba(7,14,22,.82);display:flex;flex-direction:column;gap:32px}.brand{display:grid;grid-template-columns:36px auto;column-gap:10px;align-items:center;color:var(--text);text-decoration:none;letter-spacing:.07em}.brand span{grid-row:span 2;width:34px;height:34px;display:grid;place-items:center;background:var(--accent);color:#07221b;font-weight:900;border-radius:9px}.brand b{font-size:17px}.brand small{font-size:9px;color:var(--muted);font-weight:700}nav{display:grid;gap:5px}nav a{padding:10px 12px;border-radius:8px;color:var(--muted);font-weight:650;text-decoration:none}nav a:hover,nav a.active{background:var(--surface2);color:var(--text)}.side-note{margin-top:auto;border:1px solid var(--line);padding:14px;border-radius:10px;display:grid;gap:3px;background:var(--surface)}.side-note span,.eyebrow,.crumb{color:var(--muted);font-size:10px;font-weight:800;letter-spacing:.1em;text-transform:uppercase}.side-note strong{font-size:12px;margin-bottom:8px;color:var(--accent)}main{width:min(1320px,100%);padding:0 42px 52px;margin:0 auto}.topbar{height:75px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;margin-bottom:34px}.top-actions{display:flex;align-items:center;gap:18px}.top-actions a,.text-link{color:var(--blue);text-decoration:none;font-weight:700}.action-form{margin:14px 0}.top-actions .action-form{margin:0}.button{border:0;border-radius:8px;padding:10px 14px;background:var(--accent);color:#06231b;font-weight:800;cursor:pointer;font:inherit}.button:hover{filter:brightness(1.08)}.button.secondary{background:var(--blue);color:#071a2d}.button.quiet,.button.top-quiet{background:transparent;color:var(--muted);border:1px solid var(--line)}.button.danger{background:var(--danger);color:#2b0810}.button.top-quiet{padding:7px 10px;font-size:12px}.hero{display:flex;justify-content:space-between;align-items:stretch;gap:24px;padding:38px;border:1px solid #295168;border-radius:16px;background:linear-gradient(120deg,#0f2434,#102136 62%,#163748)}h1{font-size:clamp(29px,4vw,46px);letter-spacing:-.045em;line-height:1.08;margin:8px 0 15px;max-width:760px}h2{font-size:20px;letter-spacing:-.025em;margin:4px 0 9px}.hero p,.page-head>p{max-width:800px;color:#c8d6e3;margin:0}.hero-status{min-width:240px;display:grid;align-content:center;border-left:1px solid rgba(255,255,255,.15);padding-left:26px}.hero-status span,.state-banner span{font-size:10px;color:var(--muted);font-weight:800;text-transform:uppercase;letter-spacing:.09em}.hero-status strong{font-size:24px;color:var(--accent);margin:4px 0}.hero-status small{color:var(--muted)}.stage-list{display:grid;gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:27px 0}.stage{background:var(--surface);padding:16px 18px;color:var(--text);text-decoration:none;display:grid;grid-template-columns:37px 1fr auto;align-items:center;gap:14px}.stage:hover{background:var(--surface2)}.stage-no{width:29px;height:29px;border:1px solid var(--line);border-radius:50%;display:grid;place-items:center;color:var(--muted);font-size:12px;font-weight:800}.stage.complete .stage-no{background:var(--accent);color:#09251e;border-color:var(--accent)}.stage small{display:block;color:var(--muted);margin-top:2px}.stage em{font-style:normal;font-size:11px;font-weight:800;color:var(--amber)}.stage.complete em{color:var(--accent)}.grid{display:grid;gap:18px;margin:24px 0}.grid.two{grid-template-columns:repeat(2,minmax(0,1fr))}.grid.three{grid-template-columns:repeat(3,minmax(0,1fr))}.panel{background:rgba(16,27,39,.9);border:1px solid var(--line);border-radius:12px;padding:23px}.panel.wide{min-width:0}.page-head{margin-bottom:24px}.state-banner{border:1px solid #31526c;background:#0d1c2a;border-radius:10px;display:grid;grid-template-columns:repeat(3,1fr);padding:15px 20px;gap:14px}.state-banner strong{display:block;margin-top:3px;color:var(--accent);font-size:16px}.facts{display:grid;gap:10px;margin:16px 0}.facts div{display:flex;justify-content:space-between;gap:16px;padding-bottom:9px;border-bottom:1px solid rgba(157,176,196,.15)}.facts dt{color:var(--muted)}.facts dd{margin:0;text-align:right;font-weight:700;overflow-wrap:anywhere}.terminal-list,.blockers,.activity{list-style:none;padding:0;margin:16px 0}.terminal{display:flex;justify-content:space-between;align-items:center;gap:15px;border-top:1px solid rgba(157,176,196,.14);padding:13px 0}.terminal:first-child{border-top:0}.terminal small{display:block;color:var(--muted)}.terminal .action-form{margin:0}.terminal.selected strong{color:var(--accent)}.unavailable,.muted,.empty{color:var(--muted)}.blockers li{border-left:3px solid var(--amber);background:#201f1a;padding:10px 12px;margin:8px 0}.blockers strong{display:block;font-size:12px;color:var(--amber)}.blockers span,.blockers small{display:block;margin-top:3px}.blockers small{color:var(--muted)}label{display:grid;gap:6px;margin:11px 0;font-weight:700;font-size:13px}input{border:1px solid var(--line);background:#071018;color:var(--text);border-radius:7px;padding:10px;font:inherit;width:100%}.check{display:flex;align-items:flex-start;gap:9px;font-weight:500;color:#c9d7e4}.check input{width:auto;margin-top:4px}.notice{border:1px solid var(--line);border-left:4px solid var(--blue);background:var(--surface);padding:12px 16px;margin-bottom:21px;border-radius:8px}.notice p{margin:3px 0 0}.notice.warn{border-left-color:var(--amber)}.notice.error{border-left-color:var(--danger)}.step-card{display:flex;flex-direction:column}.step-card .action-form:last-child{margin-top:auto}.activity li{display:flex;gap:15px;padding:12px 0;border-bottom:1px solid rgba(157,176,196,.15)}.activity span{color:var(--muted);font-size:12px;min-width:90px}@media(max-width:900px){.app{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line);padding:15px;gap:15px}.brand{width:max-content}nav{grid-template-columns:repeat(4,1fr);overflow:auto}.side-note{display:none}main{padding:0 18px 35px}.hero{padding:26px;display:block}.hero-status{margin-top:25px;border-left:0;border-top:1px solid rgba(255,255,255,.15);padding:18px 0 0}.grid.two,.grid.three{grid-template-columns:1fr}.state-banner{grid-template-columns:1fr}.topbar{margin-bottom:23px}.terminal{align-items:flex-start;flex-direction:column}}@media(max-width:560px){nav a{font-size:12px;padding:7px}.topbar{height:auto;padding:15px 0;gap:12px}.top-actions{gap:9px}.stage{grid-template-columns:30px 1fr}.stage em{display:none}.facts div{display:block}.facts dd{text-align:left;margin-top:2px}}
+:root{--bg:#081018;--surface:#101b27;--surface2:#152334;--line:#273b4f;--text:#edf3f9;--muted:#9db0c4;--accent:#44d7a8;--amber:#f6bd60;--danger:#ff6b73;--blue:#77b7ff;font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--text);background:var(--bg)}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 90% 0,#14283d 0,transparent 35rem),var(--bg);font-size:15px;line-height:1.5}.app{min-height:100vh;display:grid;grid-template-columns:252px minmax(0,1fr)}aside{border-right:1px solid var(--line);padding:25px 16px;background:rgba(7,14,22,.82);display:flex;flex-direction:column;gap:32px}.brand{display:grid;grid-template-columns:36px auto;column-gap:10px;align-items:center;color:var(--text);text-decoration:none;letter-spacing:.07em}.brand span{grid-row:span 2;width:34px;height:34px;display:grid;place-items:center;background:var(--accent);color:#07221b;font-weight:900;border-radius:9px}.brand b{font-size:17px}.brand small{font-size:9px;color:var(--muted);font-weight:700}nav{display:grid;gap:5px}nav a{padding:10px 12px;border-radius:8px;color:var(--muted);font-weight:650;text-decoration:none}nav a:hover,nav a.active{background:var(--surface2);color:var(--text)}.side-note{margin-top:auto;border:1px solid var(--line);padding:14px;border-radius:10px;display:grid;gap:3px;background:var(--surface)}.side-note span,.eyebrow,.crumb{color:var(--muted);font-size:10px;font-weight:800;letter-spacing:.1em;text-transform:uppercase}.side-note strong{font-size:12px;margin-bottom:8px;color:var(--accent)}main{width:min(1320px,100%);padding:0 42px 52px;margin:0 auto}.topbar{height:75px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;margin-bottom:34px}.top-actions{display:flex;align-items:center;gap:18px}.top-actions a,.text-link{color:var(--blue);text-decoration:none;font-weight:700}.action-form{margin:14px 0}.top-actions .action-form{margin:0}.button{border:0;border-radius:8px;padding:10px 14px;background:var(--accent);color:#06231b;font-weight:800;cursor:pointer;font:inherit}.button:hover{filter:brightness(1.08)}.button.secondary{background:var(--blue);color:#071a2d}.button.quiet,.button.top-quiet{background:transparent;color:var(--muted);border:1px solid var(--line)}.button.danger{background:var(--danger);color:#2b0810}.button.top-quiet{padding:7px 10px;font-size:12px}.hero{display:flex;justify-content:space-between;align-items:stretch;gap:24px;padding:38px;border:1px solid #295168;border-radius:16px;background:linear-gradient(120deg,#0f2434,#102136 62%,#163748)}h1{font-size:clamp(29px,4vw,46px);letter-spacing:-.045em;line-height:1.08;margin:8px 0 15px;max-width:760px}h2{font-size:20px;letter-spacing:-.025em;margin:4px 0 9px}.hero p,.page-head>p{max-width:800px;color:#c8d6e3;margin:0}.hero-status{min-width:240px;display:grid;align-content:center;border-left:1px solid rgba(255,255,255,.15);padding-left:26px}.hero-status span,.state-banner span{font-size:10px;color:var(--muted);font-weight:800;text-transform:uppercase;letter-spacing:.09em}.hero-status strong{font-size:24px;color:var(--accent);margin:4px 0}.hero-status small{color:var(--muted)}.stage-list{display:grid;gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:27px 0}.stage{background:var(--surface);padding:16px 18px;color:var(--text);text-decoration:none;display:grid;grid-template-columns:37px 1fr auto;align-items:center;gap:14px}.stage:hover{background:var(--surface2)}.stage-no{width:29px;height:29px;border:1px solid var(--line);border-radius:50%;display:grid;place-items:center;color:var(--muted);font-size:12px;font-weight:800}.stage.complete .stage-no{background:var(--accent);color:#09251e;border-color:var(--accent)}.stage small{display:block;color:var(--muted);margin-top:2px}.stage em{font-style:normal;font-size:11px;font-weight:800;color:var(--amber)}.stage.complete em{color:var(--accent)}.grid{display:grid;gap:18px;margin:24px 0}.grid.two{grid-template-columns:repeat(2,minmax(0,1fr))}.grid.three{grid-template-columns:repeat(3,minmax(0,1fr))}.panel{background:rgba(16,27,39,.9);border:1px solid var(--line);border-radius:12px;padding:23px}.panel.wide{min-width:0}.page-head{margin-bottom:24px}.state-banner{border:1px solid #31526c;background:#0d1c2a;border-radius:10px;display:grid;grid-template-columns:repeat(3,1fr);padding:15px 20px;gap:14px}.state-banner strong{display:block;margin-top:3px;color:var(--accent);font-size:16px}.facts{display:grid;gap:10px;margin:16px 0}.facts div{display:flex;justify-content:space-between;gap:16px;padding-bottom:9px;border-bottom:1px solid rgba(157,176,196,.15)}.facts dt{color:var(--muted)}.facts dd{margin:0;text-align:right;font-weight:700;overflow-wrap:anywhere}.terminal-list,.blockers,.activity{list-style:none;padding:0;margin:16px 0}.terminal{display:flex;justify-content:space-between;align-items:center;gap:15px;border-top:1px solid rgba(157,176,196,.14);padding:13px 0}.terminal:first-child{border-top:0}.terminal small{display:block;color:var(--muted)}.terminal .action-form{margin:0}.terminal.selected strong{color:var(--accent)}.unavailable,.muted,.empty{color:var(--muted)}.blockers li{border-left:3px solid var(--amber);background:#201f1a;padding:10px 12px;margin:8px 0}.blockers strong{display:block;font-size:12px;color:var(--amber)}.blockers span,.blockers small{display:block;margin-top:3px}.blockers small{color:var(--muted)}label{display:grid;gap:6px;margin:11px 0;font-weight:700;font-size:13px}input{border:1px solid var(--line);background:#071018;color:var(--text);border-radius:7px;padding:10px;font:inherit;width:100%}.check{display:flex;align-items:flex-start;gap:9px;font-weight:500;color:#c9d7e4}.check input{width:auto;margin-top:4px}.next-action{display:flex;flex-direction:column;gap:5px;border:1px solid #31526c;border-left:4px solid var(--accent);background:#0d1c2a;padding:15px 18px;border-radius:10px;margin:24px 0}.next-action span{font-size:10px;font-weight:800;letter-spacing:.1em;color:var(--muted)}.next-action strong{font-size:16px}.next-action a{align-self:flex-start;margin-top:5px}.emergency-panel{display:flex;justify-content:space-between;gap:20px;align-items:center;border:1px solid #6b3540;background:#251419;padding:16px 20px;border-radius:10px;margin:18px 0}.emergency-panel h2{margin:3px 0}.emergency-panel p{margin:0;color:#d8c3c7}.emergency-panel .action-form{margin:0 0 8px}.rules{padding-left:20px;color:#c8d6e3}.rules li{margin:9px 0}code{color:var(--blue);overflow-wrap:anywhere}.notice{border:1px solid var(--line);border-left:4px solid var(--blue);background:var(--surface);padding:12px 16px;margin-bottom:21px;border-radius:8px}.notice p{margin:3px 0 0}.notice.warn{border-left-color:var(--amber)}.notice.error{border-left-color:var(--danger)}.step-card{display:flex;flex-direction:column}.step-card .action-form:last-child{margin-top:auto}.activity li{display:flex;gap:15px;padding:12px 0;border-bottom:1px solid rgba(157,176,196,.15)}.activity span{color:var(--muted);font-size:12px;min-width:90px}@media(max-width:900px){.app{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line);padding:15px;gap:15px}.brand{width:max-content}nav{grid-template-columns:repeat(5,1fr);overflow:auto}.side-note{display:none}main{padding:0 18px 35px}.hero{padding:26px;display:block}.hero-status{margin-top:25px;border-left:0;border-top:1px solid rgba(255,255,255,.15);padding:18px 0 0}.grid.two,.grid.three{grid-template-columns:1fr}.state-banner{grid-template-columns:1fr}.topbar{margin-bottom:23px}.terminal{align-items:flex-start;flex-direction:column}}@media(max-width:560px){nav a{font-size:12px;padding:7px}.topbar{height:auto;padding:15px 0;gap:12px}.top-actions{gap:9px}.stage{grid-template-columns:30px 1fr}.stage em{display:none}.facts div{display:block}.facts dd{text-align:left;margin-top:2px}}
 '''
 
 

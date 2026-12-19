@@ -26,6 +26,10 @@ from ..live.validation import ValidationResult
 
 MASKED_DISPLAY = "********"
 SETTINGS_FILE_NAME = "mt5_settings.local.json"
+# The operator supplied this exact Market Watch name for the starter.  It is a
+# selection, not a claim about the broker's contract terms or a fuzzy match.
+DEFAULT_STARTER_BROKER_SYMBOL = "XAUUSD"
+
 
 def mask_account_login(value: Any) -> str:
     """Return a stable mask without exposing a full account identifier."""
@@ -95,6 +99,21 @@ class MT5Settings:
     account_login: int
     mode: MT5ExecutionMode | str = MT5ExecutionMode.OBSERVE_ONLY
     symbol_suffix: str = ""
+    #: The operator supplied XAUUSD for this starter.  The worker and adapter
+    #: must still resolve this exact name on the selected terminal; no fuzzy
+    #: matching or EUR/USD substitution is allowed.
+    broker_symbol: str = DEFAULT_STARTER_BROKER_SYMBOL
+    #: Starter risk fields are strings so an unset value is distinguishable
+    #: from an explicit zero.  They are validated by the starter worker; a
+    #: missing value never becomes an implicit risk limit.
+    order_volume: str = ""
+    max_loss_per_trade: str = ""
+    max_daily_loss: str = ""
+    cost_allowance: str = ""
+    max_open_positions: str = ""
+    max_symbol_volume: str = ""
+    max_quote_age_seconds: str = ""
+    emergency_stop_enabled: bool = False
     use_existing_session: bool = True
     declared_account_currency: str | None = None
     declared_leverage: int | None = None
@@ -138,6 +157,23 @@ class MT5Settings:
             errors.append("invalid_execution_mode")
         if not isinstance(self.symbol_suffix, str) or (self.symbol_suffix and not self.symbol_suffix.startswith(".")):
             errors.append("invalid_symbol_suffix")
+        if not isinstance(self.broker_symbol, str) or any(_is_control_character(character) for character in self.broker_symbol):
+            errors.append("invalid_broker_symbol")
+        elif self.broker_symbol != self.broker_symbol.strip():
+            errors.append("broker_symbol_padded")
+        for field_name in (
+            "order_volume",
+            "max_loss_per_trade",
+            "max_daily_loss",
+            "cost_allowance",
+            "max_open_positions",
+            "max_symbol_volume",
+            "max_quote_age_seconds",
+        ):
+            if not isinstance(getattr(self, field_name), str):
+                errors.append(f"invalid_{field_name}_type")
+        if not isinstance(self.emergency_stop_enabled, bool):
+            errors.append("invalid_emergency_stop_enabled")
         if not isinstance(self.use_existing_session, bool) or not self.use_existing_session:
             errors.append("existing_session_required")
         if self.declared_account_currency is not None:
@@ -187,6 +223,7 @@ class MT5Settings:
             "mode": self.mode_value,
             "trading_enabled": self.trading_enabled,
             "symbol_suffix": self.symbol_suffix,
+            "strategy": self.strategy_view(),
             "use_existing_session": True,
             "declared_account_currency": self.declared_account_currency,
             "declared_leverage": self.declared_leverage,
@@ -198,6 +235,26 @@ class MT5Settings:
             "timeout_ms": self.timeout_ms,
             "data_class": self.data_class,
             "credentials": "not accepted or read by the attach-only workstation",
+        }
+
+    def strategy_view(self) -> dict[str, Any]:
+        """Non-secret starter fields shown by the workstation.
+
+        Empty strings mean ``not configured``; they are never rendered as zero
+        or as a safe default.  No account or terminal identity is included.
+        """
+
+        return {
+            "broker_symbol": self.broker_symbol,
+            "order_volume": self.order_volume,
+            "protective_stops": self.protective_stop_view(),
+            "max_loss_per_trade": self.max_loss_per_trade,
+            "max_daily_loss": self.max_daily_loss,
+            "cost_allowance": self.cost_allowance,
+            "max_open_positions": self.max_open_positions,
+            "max_symbol_volume": self.max_symbol_volume,
+            "max_quote_age_seconds": self.max_quote_age_seconds,
+            "emergency_stop_enabled": self.emergency_stop_enabled,
         }
 
     def stop_text_for(self, pair: Any) -> str:
@@ -258,6 +315,15 @@ _ALLOWED_KEYS = {
     "account_login",
     "mode",
     "symbol_suffix",
+    "broker_symbol",
+    "order_volume",
+    "max_loss_per_trade",
+    "max_daily_loss",
+    "cost_allowance",
+    "max_open_positions",
+    "max_symbol_volume",
+    "max_quote_age_seconds",
+    "emergency_stop_enabled",
     "use_existing_session",
     "declared_account_currency",
     "declared_leverage",
@@ -298,6 +364,15 @@ def settings_from_document(document: Mapping[str, Any]) -> MT5Settings:
             account_login=int(document.get("account_login", 0) or 0),
             mode=MT5ExecutionMode(str(document.get("mode", "OBSERVE_ONLY")).upper()),
             symbol_suffix=str(document.get("symbol_suffix", "") or ""),
+            broker_symbol=str(document.get("broker_symbol", "") or ""),
+            order_volume=str(document.get("order_volume", "") or ""),
+            max_loss_per_trade=str(document.get("max_loss_per_trade", "") or ""),
+            max_daily_loss=str(document.get("max_daily_loss", "") or ""),
+            cost_allowance=str(document.get("cost_allowance", "") or ""),
+            max_open_positions=str(document.get("max_open_positions", "") or ""),
+            max_symbol_volume=str(document.get("max_symbol_volume", "") or ""),
+            max_quote_age_seconds=str(document.get("max_quote_age_seconds", "") or ""),
+            emergency_stop_enabled=document.get("emergency_stop_enabled", False),
             use_existing_session=document.get("use_existing_session", True),
             declared_account_currency=(str(document["declared_account_currency"]).upper() if document.get("declared_account_currency") else None),
             declared_leverage=(int(document["declared_leverage"]) if document.get("declared_leverage") is not None else None),
@@ -325,6 +400,15 @@ def mt5_settings_document(settings: MT5Settings) -> dict[str, Any]:
         "account_login": settings.account_login,
         "mode": settings.mode_value,
         "symbol_suffix": settings.symbol_suffix,
+        "broker_symbol": settings.broker_symbol,
+        "order_volume": settings.order_volume,
+        "max_loss_per_trade": settings.max_loss_per_trade,
+        "max_daily_loss": settings.max_daily_loss,
+        "cost_allowance": settings.cost_allowance,
+        "max_open_positions": settings.max_open_positions,
+        "max_symbol_volume": settings.max_symbol_volume,
+        "max_quote_age_seconds": settings.max_quote_age_seconds,
+        "emergency_stop_enabled": settings.emergency_stop_enabled,
         "use_existing_session": True,
         "declared_account_currency": settings.declared_account_currency,
         "declared_leverage": settings.declared_leverage,
@@ -393,6 +477,7 @@ def load_settings_file(path: str | Path) -> MT5Settings | None:
 
 __all__ = [
     "MASKED_DISPLAY",
+    "DEFAULT_STARTER_BROKER_SYMBOL",
     "MT5ExecutionMode",
     "MT5Settings",
     "MT5SettingsError",

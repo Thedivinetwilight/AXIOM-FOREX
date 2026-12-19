@@ -895,6 +895,8 @@ class MT5Terminal:
             raw_keys = tuple(str(name) for name in info._fields)
         elif isinstance(info, Mapping):
             raw_keys = tuple(sorted(str(key) for key in info))
+        elif hasattr(info, "__dict__"):
+            raw_keys = tuple(sorted(str(key) for key in vars(info)))
         return MT5SymbolInfo(
             name=str(_field(info, "name", symbol) or symbol),
             description=str(_field(info, "description", "") or ""),

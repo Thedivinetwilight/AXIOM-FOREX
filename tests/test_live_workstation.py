@@ -171,7 +171,7 @@ def environment(profile: MT5Settings | None) -> Any:
     )
 
 
-def make_stack(tmp_path: Path, *, fake: FakeMT5 | None = None) -> Stack:
+def make_stack(tmp_path: Path, *, fake: FakeMT5 | None = None, profile: MT5Settings | None = None) -> Stack:
     fake = fake or FakeMT5(
         account_login=ACCOUNT_LOGIN,
         account_server=SERVER,
@@ -183,7 +183,7 @@ def make_stack(tmp_path: Path, *, fake: FakeMT5 | None = None) -> Stack:
     def process_lister() -> tuple[tuple[int, str], ...]:
         return tuple(processes)
 
-    profile = settings()
+    profile = profile or settings()
     observation = session_from_settings(
         profile,
         module=fake,
@@ -297,6 +297,23 @@ def test_cli_forwards_only_the_live_workstation_launch_arguments(monkeypatch: py
     assert "simulate" not in cli.build_parser().format_help().lower()
 
 
+def test_review_hook_failure_keeps_observation_attach_but_blocks_live(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_review() -> None:
+        raise RuntimeError("metadata review failed")
+
+    monkeypatch.setattr(stack.worker, "refresh_broker_review", fail_review, raising=False)
+    stack.workflow.session = stack.worker
+    select_and_attach(stack)
+    view = stack.workflow.view()
+    assert view["connected"] is True
+    assert "execution_session_broker_review_failed" in {
+        item["reason"] for item in view["blockers"]
+    }
+    assert stack.fake.send_requests == []
+
+
 def test_mt5_boundary_has_no_password_or_account_switch_api() -> None:
     assert "password" not in inspect.signature(MT5Terminal.connect).parameters
     assert not hasattr(MT5Terminal, "connect_for_explicit_account_switch")
@@ -336,7 +353,7 @@ def test_workstation_transport_is_loopback_only_and_non_framable(stack: Stack) -
 
 
 def test_only_live_routes_and_actions_remain_and_all_pages_render(stack: Stack) -> None:
-    assert set(GET_ROUTES) == {"/", "/setup", "/live", "/activity"}
+    assert set(GET_ROUTES) == {"/", "/setup", "/live", "/strategy", "/activity"}
     assert set(POST_ACTIONS) == {
         "select-terminal",
         "clear-terminal",
@@ -347,6 +364,7 @@ def test_only_live_routes_and_actions_remain_and_all_pages_render(stack: Stack) 
         "arm-live",
         "start-live",
         "stop-live",
+        "emergency-stop",
     }
     for route in GET_ROUTES:
         status, html = stack.app.page(route)

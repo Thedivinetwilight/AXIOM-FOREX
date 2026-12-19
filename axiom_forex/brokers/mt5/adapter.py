@@ -2383,30 +2383,31 @@ class MT5TradingAdapter:
                 # event below; the SUBMITTING/FILLED row still holds the stop
                 # request, so recovery can compare it with the broker.
                 pass
-            if record["protective_stop"].get("verified") is not True:
-                self._audit(
-                    "MT5_ORDER_STOP_UNCONFIRMED",
-                    allowed=False,
-                    request_id=intent.request_id,
-                    state=state,
-                    reason=record["protective_stop"].get("detail", ""),
-                    protective_stop_points=stop_points,
-                    protective_stop=str(record["protective_stop"].get("requested", "")),
-                    live=True,
-                )
-                # A position this build cannot prove is protected must not be
-                # joined by another: disarm, and reconcile before anything else.
-                self.disarm(reason="protective_stop_unconfirmed")
-            else:
-                self._audit(
-                    "MT5_ORDER_STOP_VERIFIED",
-                    allowed=True,
-                    request_id=intent.request_id,
-                    state=state,
-                    protective_stop_points=stop_points,
-                    protective_stop=str(record["protective_stop"].get("requested", "")),
-                    live=True,
-                )
+            if outcome.accepted:
+                if record["protective_stop"].get("verified") is not True:
+                    self._audit(
+                        "MT5_ORDER_STOP_UNCONFIRMED",
+                        allowed=False,
+                        request_id=intent.request_id,
+                        state=state,
+                        reason=record["protective_stop"].get("detail", ""),
+                        protective_stop_points=stop_points,
+                        protective_stop=str(record["protective_stop"].get("requested", "")),
+                        live=True,
+                    )
+                    # A position this build cannot prove is protected must not
+                    # be joined by another: disarm and reconcile first.
+                    self.disarm(reason="protective_stop_unconfirmed")
+                else:
+                    self._audit(
+                        "MT5_ORDER_STOP_VERIFIED",
+                        allowed=True,
+                        request_id=intent.request_id,
+                        state=state,
+                        protective_stop_points=stop_points,
+                        protective_stop=str(record["protective_stop"].get("requested", "")),
+                        live=True,
+                    )
         if outcome.unknown or state in {"UNRESOLVED"}:
             # Fail closed: no further live order until reconciled.
             self.disarm(reason="unknown_order_outcome")

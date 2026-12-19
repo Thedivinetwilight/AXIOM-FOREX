@@ -1,0 +1,610 @@
+"""End-to-end FakeMT5 tests for the AXIOM M1 Trend Starter path."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from axiom_forex.config.mt5 import MT5Settings, mt5_settings_document, settings_from_document
+from axiom_forex.brokers.mt5.review import read_symbol_review
+import axiom_forex.workstation.launch as launch_module
+from axiom_forex.workstation.launch import _build_live_workflow
+from axiom_forex.strategies.m1_trend import (
+    STRATEGY_ID,
+    StarterStrategyWorker,
+    completed_bid_closes,
+    load_starter_config,
+    signal_from_closes,
+)
+from tests.fake_mt5 import FakeMT5, make_history_deal, make_position
+from tests.test_live_workstation import (
+    ACCOUNT_LOGIN,
+    SERVER,
+    TERMINAL_PATH,
+    TERMINAL_PID,
+    authorize_and_arm,
+    form,
+    make_stack,
+    select_and_attach,
+    settings,
+    start,
+)
+
+NOW = datetime(2026, 3, 1, 12, 3, 30, tzinfo=timezone.utc)
+CLOCK = lambda: NOW
+TEST_BROKER_SYMBOL = "XAUUSD"
+
+
+def starter_profile(**overrides: Any):
+    values = {
+        "broker_symbol": TEST_BROKER_SYMBOL,
+        "order_volume": "0.01",
+        "max_loss_per_trade": "100",
+        "max_daily_loss": "500",
+        "cost_allowance": "1",
+        "max_open_positions": "2",
+        "max_symbol_volume": "0.10",
+        "max_quote_age_seconds": "5",
+        "emergency_stop_enabled": True,
+        "protective_stops": {"XAU/USD": "300 points"},
+    }
+    values.update(overrides)
+    return replace(settings(), **values)
+
+
+def rate(time: datetime, close: float) -> dict[str, Any]:
+    return {
+        "time": int(time.timestamp()),
+        "open": close - 0.01,
+        "high": close + 0.01,
+        "low": close - 0.02,
+        "close": close,
+        "tick_volume": 10,
+        "real_volume": 1,
+        "spread": 12,
+    }
+
+
+def fake_with_rising_bars(**kwargs: Any) -> FakeMT5:
+    values = {
+        "account_login": ACCOUNT_LOGIN,
+        "account_server": SERVER,
+        "terminal_path": TERMINAL_PATH,
+        "terminal_pid": TERMINAL_PID,
+        "symbols": {
+            TEST_BROKER_SYMBOL: {
+                "description": "Gold vs US Dollar — FakeMT5 only",
+                "digits": 2,
+                "point": 0.01,
+                "trade_contract_size": 100.0,
+                "volume_min": 0.01,
+                "volume_max": 100.0,
+                "volume_step": 0.01,
+                "currency_base": "XAU",
+                "currency_profit": "USD",
+                "currency_margin": "XAU",
+                "trade_mode": 4,
+                "filling_mode": 1,
+                "spread": 20,
+                "trade_stops_level": 30,
+                "trade_freeze_level": 0,
+                "swap_long": 1.25,
+                "swap_short": -0.50,
+                "swap_mode": 0,
+                "swap_rollover3days": 3,
+                "time": int(NOW.timestamp()),
+                "bid": 2000.00,
+                "ask": 2000.20,
+            }
+        },
+        "rates": [
+            rate(NOW.replace(hour=12, minute=0, second=0), 1997.00),
+            rate(NOW.replace(hour=12, minute=1, second=0), 1998.00),
+            rate(NOW.replace(hour=12, minute=2, second=0), 1999.00),
+        ],
+    }
+    values.update(kwargs)
+    return FakeMT5(**values)
+
+
+@pytest.fixture
+def starter_factory(tmp_path: Path):
+    created = []
+
+    def make(*, profile=None, fake=None):
+        profile = profile or starter_profile()
+        fake = fake or fake_with_rising_bars()
+        stack = make_stack(tmp_path, fake=fake, profile=profile)
+        worker = StarterStrategyWorker(
+            workflow=stack.workflow,
+            settings=profile,
+            clock=CLOCK,
+            auto_poll=False,
+        )
+        stack.worker = worker
+        stack.workflow.session_factory = lambda: worker
+        stack.workflow.session = worker
+        stack.workflow.clock = CLOCK
+        stack.adapter.clock = CLOCK
+        stack.adapter.lifecycle_lookup = (
+            lambda strategy_id: worker if strategy_id == STRATEGY_ID else None
+        )
+        created.append((stack, worker))
+        select_and_attach(stack)
+        authorize_and_arm(stack)
+        start(stack)
+        assert fake.send_requests == []
+        return stack, worker
+
+    yield make
+    for stack, worker in created:
+        worker.stop()
+        stack.close()
+
+
+def test_three_completed_bid_bars_drive_strict_trend_signal() -> None:
+    rows = [
+        {"timestamp": NOW.replace(minute=0, second=0), "duration_seconds": 60, "close": Decimal("1997.00"), "price_basis": "BID_ONLY"},
+        {"timestamp": NOW.replace(minute=1, second=0), "duration_seconds": 60, "close": Decimal("1998.00"), "price_basis": "BID_ONLY"},
+        {"timestamp": NOW.replace(minute=2, second=0), "duration_seconds": 60, "close": Decimal("1999.00"), "price_basis": "BID_ONLY"},
+    ]
+    closes, bar = completed_bid_closes(rows, NOW)
+    assert closes == [Decimal("1997.00"), Decimal("1998.00"), Decimal("1999.00")]
+    assert bar == NOW.replace(minute=2, second=0)
+    assert signal_from_closes(closes).value == "BUY"
+    assert signal_from_closes([Decimal("1999.00"), Decimal("1998.00"), Decimal("1997.00")]).value == "SELL"
+    assert signal_from_closes([Decimal("1997.00"), Decimal("1999.00"), Decimal("1998.00")]) is None
+
+
+def test_full_signal_order_fill_and_broker_stop_path(starter_factory) -> None:
+    stack, worker = starter_factory()
+    result = worker.run_once()
+    assert result["state"] == "FILLED", result
+    assert len(stack.fake.send_requests) == 1
+    request = stack.fake.send_requests[0]
+    assert request["symbol"] == "XAUUSD"
+    assert request["volume"] == pytest.approx(0.01)
+    assert request["type"] == stack.fake.ORDER_TYPE_BUY
+    assert request["price"] == pytest.approx(2000.20)
+    assert request["sl"] == pytest.approx(1997.20)
+    assert request["magic"] == stack.adapter.settings.magic
+    assert len(stack.fake.positions) == 1
+    assert stack.fake.positions[0]["sl"] == pytest.approx(1997.20)
+    assert worker.view()["performance_status"] == "UNVALIDATED"
+    assert stack.fake.login_calls == []
+
+
+def test_broker_rejection_is_recorded_without_a_fill(starter_factory) -> None:
+    stack, worker = starter_factory()
+    stack.fake.send_script = [
+        {
+            "retcode": stack.fake.TRADE_RETCODE_REJECT,
+            "order": 0,
+            "deal": 0,
+            "volume": 0.01,
+            "price": 2000.20,
+            "bid": 2000.00,
+            "ask": 2000.20,
+            "comment": "broker rejected",
+            "request_id": 1,
+            "retcode_external": 0,
+        }
+    ]
+    result = worker.run_once()
+    assert result["state"] == "REJECTED", result
+    assert result["sent"] is True
+    assert len(stack.fake.send_requests) == 1
+    assert stack.fake.positions == []
+    assert stack.adapter.armed is True
+    assert not any(
+        event.get("event_type") == "MT5_ORDER_STOP_VERIFIED"
+        for event in stack.audit.events
+    )
+
+
+def test_order_check_rejection_never_reaches_order_send(starter_factory) -> None:
+    stack, worker = starter_factory()
+    stack.fake.check_result = {"retcode": 10006, "comment": "check rejected", "margin": 0.0}
+    result = worker.run_once()
+    assert result["state"] == "REFUSED"
+    assert result["reason"] == "mt5_order_check_refused"
+    assert result["sent"] is False
+    assert len(stack.fake.check_requests) == 1
+    assert stack.fake.send_requests == []
+
+
+def test_unconfirmed_stop_disarms_after_acceptance(starter_factory) -> None:
+    fake = fake_with_rising_bars()
+    fake.mirror_stop = False
+    stack, worker = starter_factory(fake=fake)
+    result = worker.run_once()
+    assert result["state"] == "FILLED"
+    assert result["stop_verified"] is False
+    assert stack.adapter.armed is False
+    assert worker.running is False
+    assert len(stack.fake.send_requests) == 1
+    assert worker.run_once()["sent"] is False
+
+
+def test_per_trade_loss_limit_refuses_before_order_check(starter_factory) -> None:
+    stack, worker = starter_factory(profile=starter_profile(max_loss_per_trade="0.50"))
+    result = worker.run_once()
+    assert result["state"] == "REFUSED"
+    assert result["reason"] == "strategy_max_loss_per_trade_exceeded"
+    assert stack.fake.check_requests == []
+    assert stack.fake.send_requests == []
+
+
+def test_position_limit_refuses_before_order_check(starter_factory) -> None:
+    profile = starter_profile(max_open_positions="1")
+    fake = fake_with_rising_bars(
+        positions=[
+            make_position(
+                ticket=7001,
+                symbol="XAUUSD",
+                side="BUY",
+                volume=0.01,
+                price_open=2000.00,
+                price_current=2000.00,
+                magic=profile.magic,
+                sl=1997.00,
+            )
+        ]
+    )
+    stack, worker = starter_factory(profile=profile, fake=fake)
+    result = worker.run_once()
+    assert result["reason"] == "strategy_max_open_positions_reached"
+    assert stack.fake.check_requests == []
+    assert stack.fake.send_requests == []
+
+
+def test_daily_loss_latches_emergency_stop(starter_factory) -> None:
+    profile = starter_profile(max_daily_loss="500")
+    deal = make_history_deal(
+        ticket=9001,
+        order=7001,
+        position_id=7001,
+        symbol="XAUUSD",
+        side="BUY",
+        entry=1,
+        volume=0.01,
+        price=2000.00,
+        magic=profile.magic,
+        comment="daily-loss-test",
+        time=NOW,
+    )
+    deal.update({"profit": -600.0, "swap": 0.0, "commission": 0.0})
+    fake = fake_with_rising_bars(history_deals=[deal])
+    stack, worker = starter_factory(profile=profile, fake=fake)
+    result = worker.run_once()
+    assert result["state"] == "EMERGENCY_STOPPED"
+    assert result["reason"] == "maximum_daily_loss_reached"
+    assert worker.emergency_reason == "maximum_daily_loss_reached"
+    assert worker.running is False
+    assert stack.adapter.armed is False
+    assert stack.fake.send_requests == []
+
+
+def test_account_drift_cannot_reach_order_check_or_send(starter_factory) -> None:
+    stack, worker = starter_factory()
+    stack.fake.account_login = ACCOUNT_LOGIN + 999
+    result = worker.run_once()
+    assert result["state"] == "REFUSED"
+    assert result["reason"] == "mt5_account_changed_since_confirmation"
+    assert stack.fake.check_requests == []
+    assert stack.fake.send_requests == []
+    assert stack.adapter.armed is False
+
+
+def test_terminal_drift_cannot_reach_order_check_or_send(starter_factory) -> None:
+    stack, worker = starter_factory()
+    stack.processes.append((TERMINAL_PID + 1, TERMINAL_PATH))
+    result = worker.run_once()
+    assert result["state"] == "REFUSED"
+    assert result["reason"] == "mt5_terminal_ambiguous"
+    assert stack.fake.check_requests == []
+    assert stack.fake.send_requests == []
+
+
+def test_operator_emergency_stop_revokes_authority_without_closing(starter_factory) -> None:
+    stack, worker = starter_factory()
+    status, _, _ = stack.app.act("emergency-stop", form(stack.app))
+    assert status == 303
+    assert worker.emergency_reason == "operator_emergency_stop"
+    assert worker.running is False
+    assert stack.adapter.armed is False
+    assert stack.adapter.execution_active is False
+    assert stack.fake.send_requests == []
+    assert worker.run_once()["sent"] is False
+
+
+def test_attach_reads_and_validates_xauusd_broker_facts(starter_factory) -> None:
+    stack, worker = starter_factory()
+    review = worker.broker_review
+    assert review.valid
+    assert review.pair == "XAU/USD"
+    assert review.spec is not None and review.spec.broker_reported
+    assert review.spec.pip_size_decimal() is None
+    assert review.facts["contract_size"] == "100.0"
+    assert review.facts["volume_min_lots"] == "0.01"
+    assert review.facts["volume_step_lots"] == "0.01"
+    assert review.facts["volume_max_lots"] == "100.0"
+    assert review.facts["minimum_stop_distance_points"] == 30
+    assert review.facts["minimum_stop_distance_price"] == "0.30"
+    assert review.facts["swap_long"] == "1.25"
+    assert {item["item"] for item in review.costs} == {
+        "commission", "spread_and_slippage", "swap_rollover", "gap_risk"
+    }
+    assert stack.fake.symbol_select_calls == []
+    assert stack.fake.send_requests == []
+    status, html = stack.app.page("/strategy")
+    assert status == 200
+    assert "Broker-reported XAUUSD facts" in html
+    assert "NOT_RELIABLY_REPORTED" in html
+    assert "order_volume" in html
+    assert "instrument_spec" not in html
+
+
+def test_broker_metadata_failures_block_review_without_mutation(starter_factory) -> None:
+    stack, _worker = starter_factory()
+    review = read_symbol_review(stack.adapter.terminal, "GOLD", expected_pair="XAU/USD")
+    assert not review.valid
+    assert "strategy_broker_symbol_unavailable" in {item["reason"] for item in review.blockers}
+    assert stack.fake.send_requests == []
+    assert stack.fake.symbol_select_calls == []
+
+    symbols = stack.fake.symbols["XAUUSD"]
+    broken = dict(symbols)
+    broken["trade_contract_size"] = 0
+    stack.fake.symbols["XAUUSD"] = broken
+    review = read_symbol_review(stack.adapter.terminal, "XAUUSD", expected_pair="XAU/USD")
+    assert not review.valid
+    assert "strategy_broker_spec_invalid" in {item["reason"] for item in review.blockers}
+    assert stack.fake.send_requests == []
+    assert stack.fake.symbol_select_calls == []
+
+
+def test_new_explicit_attach_review_accepts_changed_contract(starter_factory) -> None:
+    stack, worker = starter_factory()
+    original_version = worker._reviewed_spec_version
+    symbols = dict(stack.fake.symbols["XAUUSD"])
+    symbols["volume_max"] = 200
+    stack.fake.symbols["XAUUSD"] = symbols
+    changed = worker.refresh_broker_review()
+    assert changed["status"] == "BLOCKED"
+    assert "strategy_broker_metadata_changed" in {item["reason"] for item in changed["blockers"]}
+    accepted = worker.begin_broker_review()
+    assert accepted["status"] == "REVIEWED"
+    assert accepted["reviewed_spec_version"] != original_version
+    assert worker.broker_review.valid
+    assert stack.fake.send_requests == []
+
+
+def test_missing_spread_and_stop_fields_are_not_defaulted_to_zero(starter_factory) -> None:
+    stack, worker = starter_factory()
+    symbols = dict(stack.fake.symbols["XAUUSD"])
+    del symbols["spread"]
+    del symbols["trade_stops_level"]
+    stack.fake.symbols["XAUUSD"] = symbols
+    review = read_symbol_review(stack.adapter.terminal, "XAUUSD", expected_pair="XAU/USD")
+    assert not review.valid
+    assert "strategy_broker_spec_invalid" in {item["reason"] for item in review.blockers}
+    assert review.facts["spread_points"] is None
+    assert review.facts["minimum_stop_distance_points"] is None
+    assert review.facts["minimum_stop_distance_price"] is None
+    worker.refresh_broker_review()
+    status, html = stack.app.page("/strategy")
+    assert status == 200
+    assert "Current spread (points)" in html
+    assert "NOT REPORTED" in html
+    assert stack.fake.send_requests == []
+
+
+@pytest.mark.parametrize("new_maximum", ["50", "200"])
+def test_changed_broker_volume_rules_reblock_before_order_check(starter_factory, new_maximum: str) -> None:
+    stack, worker = starter_factory()
+    symbols = dict(stack.fake.symbols["XAUUSD"])
+    symbols["volume_max"] = float(new_maximum)
+    stack.fake.symbols["XAUUSD"] = symbols
+    result = worker.run_once()
+    assert result["state"] == "REFUSED", result
+    assert result["reason"] == "strategy_broker_metadata_changed", result
+    assert stack.fake.check_requests == []
+    assert stack.fake.send_requests == []
+
+
+def test_runtime_symbol_is_not_inferred_from_fixture() -> None:
+    profile = starter_profile(broker_symbol="")
+    config, blockers = load_starter_config(profile)
+    assert config is None
+    assert any(item["reason"] == "strategy_missing_broker_symbol" for item in blockers)
+    document = mt5_settings_document(profile)
+    assert document["broker_symbol"] == ""
+    assert settings_from_document(document).broker_symbol == ""
+
+
+def test_blank_risk_values_are_explicit_blockers(tmp_path: Path) -> None:
+    profile = starter_profile(order_volume="")
+    stack = make_stack(tmp_path, fake=fake_with_rising_bars(), profile=profile)
+    try:
+        worker = StarterStrategyWorker(workflow=stack.workflow, settings=profile, auto_poll=False)
+        config, blockers = load_starter_config(profile)
+        assert config is None
+        assert any(item["reason"] == "strategy_missing_order_volume" for item in blockers)
+        assert any(item["reason"] == "strategy_missing_order_volume" for item in worker.readiness_blockers())
+        assert stack.fake.send_requests == []
+    finally:
+        stack.close()
+
+
+def test_incomplete_starter_blocks_workflow_authorization(tmp_path: Path) -> None:
+    profile = starter_profile(order_volume="")
+    stack = make_stack(tmp_path, fake=fake_with_rising_bars(), profile=profile)
+    try:
+        worker = StarterStrategyWorker(workflow=stack.workflow, settings=profile, auto_poll=False)
+        stack.worker = worker
+        stack.workflow.session_factory = lambda: worker
+        stack.workflow.session = worker
+        select_and_attach(stack)
+        fingerprint = stack.workflow.account_fingerprint()
+        status, _, _ = stack.app.act(
+            "authorize-live",
+            form(stack.app, confirmation="ENABLE LIVE TRADING", account_confirmation=fingerprint),
+        )
+        assert status == 409
+        assert stack.workflow.authorized is False
+        assert stack.fake.send_requests == []
+    finally:
+        stack.close()
+
+
+def test_real_launcher_starts_with_safe_missing_profile_blockers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class Server:
+        server_address = ("127.0.0.1", 8765)
+
+        def serve_forever(self) -> None:
+            captured["view"] = captured["app"].page("/")
+            captured["strategy"] = captured["app"].page("/strategy")
+            captured["live"] = captured["app"].live
+            captured["session"] = captured["app"].wizard.session
+            raise KeyboardInterrupt
+
+        def shutdown(self) -> None:
+            captured["shutdown"] = True
+
+        def server_close(self) -> None:
+            captured["closed"] = True
+
+    def make_server(app: Any, **_kwargs: Any) -> Server:
+        captured["app"] = app
+        return Server()
+
+    monkeypatch.setattr(launch_module, "make_server", make_server)
+    result = launch_module.main(
+        [
+            "--allow-non-windows",
+            "--no-browser",
+            "--settings",
+            str(tmp_path / "missing-settings.json"),
+        ]
+    )
+    assert result == 0
+    status, html = captured["view"]
+    assert status == 200
+    assert "Setup" in html
+    assert "NOT_RELIABLY_REPORTED" in captured["strategy"][1]
+    assert captured["live"] is None
+    assert captured["session"].connected is False
+    assert captured["shutdown"] and captured["closed"]
+
+
+def test_real_launcher_exposes_missing_operator_values_as_blockers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = MT5Settings(
+        terminal_path=TERMINAL_PATH,
+        server=SERVER,
+        account_login=ACCOUNT_LOGIN,
+        broker_symbol="XAUUSD",
+    )
+    settings_path = tmp_path / "incomplete-settings.json"
+    settings_path.write_text(json.dumps(mt5_settings_document(profile)), encoding="utf-8")
+    captured: dict[str, Any] = {}
+
+    class Server:
+        server_address = ("127.0.0.1", 8765)
+
+        def serve_forever(self) -> None:
+            app = captured["app"]
+            captured["worker"] = app.live.session
+            captured["blockers"] = [item.reason for item in app.live.readiness()]
+            captured["view"] = app.live.view()
+            raise KeyboardInterrupt
+
+        def shutdown(self) -> None:
+            pass
+
+        def server_close(self) -> None:
+            pass
+
+    def make_server(app: Any, **_kwargs: Any) -> Server:
+        captured["app"] = app
+        return Server()
+
+    monkeypatch.setattr(launch_module, "make_server", make_server)
+    assert launch_module.main(
+        ["--allow-non-windows", "--no-browser", "--settings", str(settings_path)]
+    ) == 0
+    assert "strategy_missing_order_volume" in captured["blockers"]
+    assert "strategy_missing_max_loss_per_trade" in captured["blockers"]
+    assert "strategy_broker_review_required" in captured["blockers"]
+    assert captured["worker"].running is False
+    assert captured["view"]["next_signal_sends_real_order"] is False
+
+
+def test_stock_launcher_injects_a_stopped_starter(tmp_path: Path) -> None:
+    profile = starter_profile()
+    stack = make_stack(tmp_path, fake=fake_with_rising_bars(), profile=profile)
+    workflow = None
+    try:
+        workflow = _build_live_workflow(stack.app, profile, tmp_path / "launcher-settings.json")
+        assert isinstance(workflow.session, StarterStrategyWorker)
+        assert workflow.session_factory is not None
+        assert workflow.view()["running"] is False
+        assert stack.fake.send_requests == []
+    finally:
+        if workflow is not None:
+            workflow.stop_session(close=True)
+            workflow.adapter.repository.close()
+        stack.close()
+
+
+def test_stock_launcher_routes_signal_through_explicit_start(tmp_path: Path) -> None:
+    profile = starter_profile()
+    fake = fake_with_rising_bars()
+    stack = make_stack(tmp_path, fake=fake, profile=profile)
+    workflow = None
+    try:
+        workflow = _build_live_workflow(stack.app, profile, tmp_path / "launcher-settings.json")
+        stack.app.live = workflow
+        worker = workflow.session
+        worker.clock = CLOCK
+        worker.auto_poll = False
+        workflow.clock = CLOCK
+        workflow.adapter.clock = CLOCK
+        select_and_attach(stack)
+        authorize_and_arm(stack)
+        status, _, message = stack.app.act("start-live", form(stack.app))
+        assert status == 303, (status, message, workflow.view())
+        assert worker.running
+        assert workflow.adapter.execution_active
+        assert fake.send_requests == []
+        result = worker.run_once()
+        assert result["state"] == "FILLED", result
+        assert len(fake.send_requests) == 1
+        assert fake.login_calls == []
+    finally:
+        if workflow is not None:
+            workflow.stop_session(close=True)
+            workflow.adapter.repository.close()
+        stack.close()
+
+
+def test_strategy_page_shows_unvalidated_rules_and_next_action(starter_factory) -> None:
+    stack, _worker = starter_factory()
+    status, html = stack.app.page("/strategy")
+    assert status == 200
+    assert "AXIOM M1 Trend Starter" in html
+    assert "UNVALIDATED" in html
+    assert "NEXT CONCRETE ACTION" in html
+    assert "XAUUSD" in html
