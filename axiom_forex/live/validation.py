@@ -113,6 +113,42 @@ def canonical_pair(value: Any) -> tuple[str | None, str | None]:
     return f"{base}/{quote}", None
 
 
+def instrument_identity(
+    pair: Any,
+    *,
+    instrument_type: Any = "FX",
+    instrument_id: Any = "",
+) -> tuple[str | None, str | None]:
+    """Return the exact identity used by an instrument, without inferring a pair.
+
+    FX retains the existing canonical-pair contract.  A CFD is different: its
+    identity is the exact broker symbol, and ``pair`` may be empty because there
+    are no FX currency legs.  Callers must explicitly declare ``CFD``; a symbol
+    such as ``XAUUSD`` is never enough to infer that classification.
+    """
+
+    kind = str(instrument_type).strip().upper() if instrument_type is not None else ""
+    if kind == "CFD":
+        if not isinstance(instrument_id, str):
+            return None, "invalid_cfd_instrument_id"
+        exact = instrument_id.strip()
+        if not exact or exact != instrument_id or any(ord(char) < 32 for char in exact):
+            return None, "invalid_cfd_instrument_id"
+        if pair not in (None, "") and str(pair) != exact:
+            return None, "cfd_pair_mismatch"
+        return exact, None
+    if kind != "FX":
+        return None, "unsupported_instrument_type"
+    canonical, error = canonical_pair(pair)
+    if error or canonical is None:
+        return None, error or "invalid_pair"
+    if instrument_id not in (None, ""):
+        # ``instrument_id`` is the exact identity for a CFD.  Accepting it on
+        # an FX declaration could disguise a CFD as a currency pair.
+        return None, "fx_instrument_id_not_allowed"
+    return canonical, None
+
+
 def decimal_places(value: Decimal) -> int:
     normalized = Decimal(value).normalize()
     exponent = normalized.as_tuple().exponent
@@ -134,6 +170,7 @@ __all__ = [
     "canonical_pair",
     "decimal_places",
     "is_multiple_of_step",
+    "instrument_identity",
     "parse_decimal",
     "validate_currency_code",
 ]

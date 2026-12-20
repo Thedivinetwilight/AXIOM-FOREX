@@ -199,15 +199,37 @@ class MT5Settings:
             errors.append("invalid_protective_stops")
         else:
             seen: set[str] = set()
+            exact_broker_symbol = str(self.broker_symbol or "").strip()
             for key, value in self.protective_stops.items():
-                pair = normalise_pair_key(key)
-                if not pair:
+                key_text = str(key).strip()
+                pair = normalise_pair_key(key_text)
+                exact_key = bool(key_text) and key_text == exact_broker_symbol
+                compact = key_text.replace("/", "").replace("-", "").replace("_", "").upper()
+                broker_compact = exact_broker_symbol.replace("/", "").replace("-", "").replace("_", "").upper()
+                # A non-pair key is accepted only when it is the exact selected
+                # broker symbol (for example XAUUSD for a CFD), never an
+                # arbitrary alias or suffix.  Check exact identity before the
+                # legacy six-letter pair normalizer, which also sees XAUUSD.
+                if exact_key:
+                    identity = compact
+                elif not pair:
                     errors.append("invalid_protective_stop_key")
                     continue
-                if pair in seen:
+                elif (
+                    broker_compact
+                    and compact == broker_compact
+                    and not any(separator in key_text for separator in ("/", "-", "_", "."))
+                ):
+                    # A bare case variant is not an exact broker symbol and
+                    # must not silently become its canonical-pair alias.
+                    errors.append("invalid_protective_stop_key")
+                    continue
+                else:
+                    identity = pair.replace("/", "")
+                if identity in seen:
                     errors.append("duplicate_protective_stop_pair")
                     continue
-                seen.add(pair)
+                seen.add(identity)
                 parsed = parse_stop_distance(value)
                 if parsed is None:
                     errors.append("invalid_protective_stop_value")
@@ -259,11 +281,28 @@ class MT5Settings:
         }
 
     def stop_text_for(self, pair: Any) -> str:
-        wanted = normalise_pair_key(pair)
-        if not wanted:
+        """Read a stop for an FX pair or an exact broker symbol.
+
+        The compact comparison is only a compatibility alias for the starter's
+        existing ``XAU/USD`` setting and the exact ``XAUUSD`` broker symbol.  It
+        never resolves a different broker symbol or invents a pair.
+        """
+
+        exact = str(pair or "").strip()
+        if not exact:
             return ""
-        for key, value in dict(self.protective_stops or {}).items():
-            if normalise_pair_key(key) == wanted:
+        wanted = normalise_pair_key(exact)
+        compact = exact.replace("/", "").replace("-", "").replace("_", "").upper()
+        entries = dict(self.protective_stops or {}).items()
+        # An exact broker-symbol entry wins over a legacy pair alias.
+        for key, value in entries:
+            if str(key).strip() == exact:
+                return str(value or "").strip()
+        for key, value in entries:
+            key_text = str(key).strip()
+            key_pair = normalise_pair_key(key_text)
+            key_compact = key_text.replace("/", "").replace("-", "").replace("_", "").upper()
+            if (wanted and key_pair == wanted) or (compact and key_compact == compact):
                 return str(value or "").strip()
         return ""
 
@@ -272,9 +311,13 @@ class MT5Settings:
 
     def protective_stop_view(self) -> dict[str, str]:
         result: dict[str, str] = {}
+        exact_broker_symbol = str(self.broker_symbol or "").strip()
         for key, value in dict(self.protective_stops or {}).items():
-            pair = normalise_pair_key(key)
-            if pair:
+            key_text = str(key).strip()
+            pair = normalise_pair_key(key_text)
+            if key_text and key_text == exact_broker_symbol:
+                result[key_text] = str(value or "").strip()
+            elif pair:
                 result[pair] = str(value or "").strip()
         return result
 

@@ -1101,11 +1101,12 @@ class MT5TradingAdapter:
     # -- instruments and data -------------------------------------------
 
     def symbol_for(self, spec: CurrencyPairSpec) -> str:
-        cached = self._symbol_cache.get(str(spec.pair))
+        identity = str(getattr(spec, "instrument_key", "") or spec.pair or "")
+        cached = self._symbol_cache.get(identity)
         if cached and cached[1] is spec:
             return cached[0]
         symbol = self.terminal.resolve_symbol(spec)
-        self._symbol_cache[str(spec.pair)] = (symbol, spec)
+        self._symbol_cache[identity] = (symbol, spec)
         return symbol
 
     def symbol_info(self, spec: CurrencyPairSpec):
@@ -1167,7 +1168,10 @@ class MT5TradingAdapter:
         """
 
         pair = str(
-            getattr(spec, "canonical_pair", "") or getattr(spec, "pair", "") or ""
+            getattr(spec, "instrument_key", "")
+            or getattr(spec, "canonical_pair", "")
+            or getattr(spec, "pair", "")
+            or ""
         )
         declared = (
             str(text).strip()
@@ -1530,7 +1534,8 @@ class MT5TradingAdapter:
 
         broker = self.positions()
         mapping = {
-            symbol: str(spec.pair) for symbol, spec in self._symbol_cache.values()
+            symbol: str(getattr(spec, "instrument_key", "") or spec.pair)
+            for symbol, spec in self._symbol_cache.values()
         }
         current = self._current_fingerprint()
         scoped = [
@@ -2280,7 +2285,7 @@ class MT5TradingAdapter:
             "request_id": intent.request_id,
             "state": "SUBMITTING",
             "side": side,
-            "pair": intent.pair,
+            "pair": str(getattr(intent, "instrument_key", "") or intent.pair),
             "provider_symbol": symbol,
             "quantity": str(intent.quantity),
             "volume": str(lots),
@@ -2524,7 +2529,27 @@ class MT5TradingAdapter:
                 "mt5_spec_version_mismatch",
                 f"intent={intent.spec_version} catalog={spec.spec_version}",
             )
-        if str(intent.pair).replace("/", "").upper() != str(spec.pair).replace("/", "").upper():
+        intent_identity = str(
+            getattr(intent, "instrument_key", "") or intent.pair or ""
+        )
+        spec_identity = str(
+            getattr(spec, "instrument_key", "") or spec.pair or ""
+        )
+        intent_type = str(getattr(intent, "instrument_type", "FX") or "FX").upper()
+        spec_type = str(getattr(spec, "instrument_type", "FX") or "FX").upper()
+        if intent_type == "CFD" or spec_type == "CFD":
+            # CFD identity is the exact broker symbol, including case.  Do not
+            # let a case-insensitive comparison turn a different symbol into
+            # the reviewed one.
+            identities_match = intent_identity == spec_identity
+        else:
+            identities_match = intent_identity.upper() == spec_identity.upper()
+        if (
+            not intent_identity
+            or not spec_identity
+            or not identities_match
+            or intent_type != spec_type
+        ):
             raise MT5SubmitRefused("mt5_intent_pair_mismatch")
 
         symbol, info = self.symbol_info(spec)

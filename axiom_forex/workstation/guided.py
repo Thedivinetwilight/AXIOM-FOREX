@@ -144,7 +144,8 @@ def submitted_values(form: Mapping[str, list[str]]) -> dict[str, str]:
 
 
 def _profile_stop_value(profile: MT5Settings) -> str:
-    text = profile.stop_text_for(STARTER_PAIR).strip()
+    selected = str(profile.broker_symbol or "").strip() or STARTER_PAIR
+    text = profile.stop_text_for(selected).strip()
     parsed = parse_stop_distance(text)
     if parsed is not None and parsed[1] == "points":
         return str(parsed[0])
@@ -208,16 +209,27 @@ def _candidate(
     except ValueError:
         mode = mode_text
 
-    # Replace only the XAU/USD entry. Other explicitly configured pairs are
-    # preserved; no global/legacy protective_stop_points value is used.
-    stops = {
-        str(key): str(value)
-        for key, value in dict(current.protective_stops or {}).items()
-        if normalise_pair_key(key) != STARTER_PAIR
-    }
+    # Replace only the selected starter entry.  Keep an exact CFD symbol key
+    # exact, while continuing to preserve the existing XAU/USD profile form.
+    # Other explicitly configured instruments are preserved; no global or
+    # legacy protective_stop_points value is used.
+    starter_compact = STARTER_PAIR.replace("/", "").upper()
+    broker_compact = broker_symbol.replace("/", "").replace("-", "").replace("_", "").upper()
+    stops: dict[str, str] = {}
+    stop_key = broker_symbol.strip() or STARTER_PAIR
+    for key, value in dict(current.protective_stops or {}).items():
+        key_text = str(key)
+        pair = normalise_pair_key(key_text)
+        compact = (pair or key_text).replace("/", "").replace("-", "").replace("_", "").upper()
+        selected_compact = (
+            broker_compact if broker_symbol.strip() else starter_compact
+        )
+        if compact in {starter_compact, selected_compact}:
+            continue
+        stops[key_text] = str(value)
     stop = str(values.get("protective_stop_points", "")).strip()
     if stop:
-        stops[STARTER_PAIR] = f"{stop} points"
+        stops[stop_key] = f"{stop} points"
 
     currency = str(facts.get("currency") or "").strip().upper() or current.declared_account_currency
     leverage = facts.get("leverage")

@@ -36,8 +36,9 @@ from ..live.validation import as_utc, parse_decimal
 
 STRATEGY_ID = "axiom_m1_trend_starter_v1"
 STRATEGY_NAME = "AXIOM M1 Trend Starter"
-# The operator selected XAUUSD; the canonical pair is validated against the
-# currency legs reported by MT5 during the attach review.
+# The operator selected XAUUSD.  The canonical pair is retained only for the
+# legacy FX-labelled fixture; a CFD review uses the exact broker symbol and does
+# not infer currency legs from this constant.
 STARTER_PAIR = "XAU/USD"
 M1_SECONDS = 60
 
@@ -158,20 +159,21 @@ def load_starter_config(settings: MT5Settings) -> tuple[StarterRiskConfig | None
                 "Enable the emergency stop in the Strategy guided form after reviewing its behaviour.",
             )
         )
-    stop_distance = settings.stop_distance_for(STARTER_PAIR)
+    stop_key = str(settings.broker_symbol or "").strip() or STARTER_PAIR
+    stop_distance = settings.stop_distance_for(stop_key)
     if stop_distance is None:
         errors.append(
             _blocker(
                 "strategy_protective_stop_required",
-                f"A protective stop distance is required for {STARTER_PAIR}.",
-                f"Choose a distance in points in your risk plan and MT5 contract specification for {STARTER_PAIR}.",
+                f"A protective stop distance is required for {stop_key}.",
+                f"Choose a distance in points in your risk plan and MT5 contract specification for {stop_key}.",
             )
         )
     elif stop_distance[1] != "points":
         errors.append(
             _blocker(
                 "strategy_protective_stop_points_required",
-                "Choose the protective stop distance in points.",
+                f"Choose the protective stop distance in points for {stop_key}.",
                 "MT5 reports point and minimum stops_level, not a reliable pip size for this starter. Use points from the MT5 contract specification.",
             )
         )
@@ -474,7 +476,7 @@ class StarterStrategyWorker:
                         "Reconnect LIVE from Setup and review the displayed XAUUSD facts before execution.",
                     ),
                 )
-            elif review.valid and review.spec_version != self._reviewed_spec_version:
+            elif review.spec_version != self._reviewed_spec_version:
                 review = self._with_review_blocker(
                     review,
                     _blocker(
@@ -709,7 +711,7 @@ class StarterStrategyWorker:
             {
                 "state": "SIGNAL",
                 "strategy_id": STRATEGY_ID,
-                "pair": self.spec.pair,
+                "pair": self.spec.instrument_key,
                 "broker_symbol": symbol,
                 "side": side.value,
                 "bar_timestamp": bar_timestamp.isoformat(),
@@ -859,6 +861,8 @@ class StarterStrategyWorker:
                     evaluated_at=quote.timestamp,
                     strategy_id=STRATEGY_ID,
                     spec_version=self.spec.spec_version,
+                    instrument_type=self.spec.instrument_type,
+                    instrument_id=self.spec.instrument_id,
                 )
                 decision = self.workflow.approve_intent(intent)
                 if not decision.allowed:
@@ -937,7 +941,17 @@ class StarterStrategyWorker:
                     "spec_version": self._operator_review_spec_version if self.operator_review_valid else "",
                 },
                 "broker_symbol": self.settings.broker_symbol,
-                "pair": self.broker_review.pair or (self.spec.canonical_pair if self.spec is not None else ""),
+                "pair": self.broker_review.pair or (self.spec.instrument_key if self.spec is not None else ""),
+                "instrument_type": (
+                    self.spec.instrument_type
+                    if self.spec is not None
+                    else self.broker_review.instrument_type
+                ),
+                "instrument_id": (
+                    self.spec.instrument_id
+                    if self.spec is not None
+                    else self.broker_review.instrument_id
+                ),
                 "broker_review": self._review_view(),
                 "configuration": self.settings.strategy_view(),
                 "blockers": [dict(item) for item in self.readiness_blockers()],

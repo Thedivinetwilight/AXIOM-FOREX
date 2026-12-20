@@ -110,7 +110,24 @@ class FakeMT5:
         if default_symbol:
             self.symbols["EURUSD.pro"] = dict(DEFAULT_SYMBOL)
         for name, override in (symbols or {}).items():
-            base = dict(DEFAULT_SYMBOL)
+            # ``default_symbol=False`` means a completely explicit symbol
+            # record.  An explicitly CFD/precious-metals override is standalone
+            # too: inheriting EUR/USD legs would be a false FX specification.
+            calculation = str(
+                override.get("trade_calc_mode", override.get("calculation", ""))
+            ).strip().upper()
+            sector = str(
+                override.get(
+                    "sector_name",
+                    override.get("sector", override.get("category", "")),
+                )
+            ).strip().upper()
+            cfd_override = calculation in {
+                "2", "3", "4", "CFD", "CFDINDEX", "CFD_INDEX",
+                "CFDLEVERAGE", "CFD_LEVERAGE", "SYMBOL_CALC_MODE_CFD",
+                "SYMBOL_CALC_MODE_CFDINDEX", "SYMBOL_CALC_MODE_CFDLEVERAGE",
+            } or sector == "PRECIOUS METALS"
+            base = dict(DEFAULT_SYMBOL) if default_symbol and not cfd_override else {}
             base.update(override)
             base["name"] = name
             self.symbols[name] = base

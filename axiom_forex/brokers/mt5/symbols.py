@@ -26,7 +26,13 @@ from typing import Any
 from ...live.instruments import CurrencyPairSpec, QuantityUnit
 from ...live.validation import ValidationResult
 
-from .terminal import MT5DataRefused, MT5SymbolInfo, symbol_trade_mode_name
+from .terminal import (
+    MT5DataRefused,
+    MT5SymbolInfo,
+    cfd_calculation_name,
+    cfd_sector_name,
+    symbol_trade_mode_name,
+)
 
 
 @dataclass(frozen=True)
@@ -63,6 +69,62 @@ class SymbolCrossCheck:
         }
 
 
+_CFD_EXECUTION_FIELDS = frozenset({"execution", "trade_exemode"})
+_CFD_FILLING_FIELDS = frozenset({"filling", "filling_mode", "filling_mask", "filling_mode_name"})
+
+
+def _cfd_metadata_drift(
+    spec: CurrencyPairSpec,
+    info: MT5SymbolInfo,
+    errors: list[str],
+    differences: list[tuple[str, str, str]],
+) -> bool:
+    """Require the reviewed execution/filling facts to remain present.
+
+    ``metadata`` contains the raw aliases used by the review.  Comparing those
+    keys as well as their values catches a changed alias, a newly introduced
+    conflicting alias, and a canonical field that disappears on a later poll.
+    Hand-built typed info objects remain supported when they have no raw map.
+    """
+
+    metadata = dict(getattr(spec, "metadata", {}) or {})
+    raw_values = dict(getattr(info, "raw_values", {}) or {})
+    raw_keys = set(getattr(info, "raw_keys", ()) or ())
+    raw_mode = bool(raw_values or raw_keys)
+    ok = True
+    for label, fields in (
+        ("execution", _CFD_EXECUTION_FIELDS),
+        ("filling", _CFD_FILLING_FIELDS),
+    ):
+        expected_keys = {key for key in fields if key in metadata}
+        if raw_mode:
+            current_keys = fields & (raw_keys | set(raw_values))
+        else:
+            current_keys = expected_keys
+        if not expected_keys or not current_keys:
+            errors.append(f"mt5_symbol_{label}_unconfirmed")
+            differences.append((label, ",".join(sorted(expected_keys)) or "NOT_REVIEWED", "NOT_REPORTED"))
+            ok = False
+            continue
+        if raw_mode and expected_keys != current_keys:
+            errors.append(f"mt5_symbol_{label}_changed")
+            differences.append((label, ",".join(sorted(expected_keys)), ",".join(sorted(current_keys))))
+            ok = False
+        for key in sorted(expected_keys):
+            expected = metadata[key]
+            actual = raw_values.get(key) if key in raw_values else getattr(info, key, None)
+            if expected is None or (isinstance(expected, str) and not expected.strip()):
+                errors.append(f"mt5_symbol_{label}_unconfirmed")
+                differences.append((key, "BLANK", "NOT_REPORTED"))
+                ok = False
+                continue
+            if actual is None or (isinstance(actual, str) and not actual.strip()) or str(actual) != str(expected):
+                errors.append(f"mt5_symbol_{label}_mismatch")
+                differences.append((key, str(expected), str(actual)))
+                ok = False
+    return ok
+
+
 def cross_check(spec: CurrencyPairSpec, info: MT5SymbolInfo) -> SymbolCrossCheck:
     errors: list[str] = []
     differences: list[tuple[str, str, str]] = []
@@ -73,18 +135,79 @@ def cross_check(spec: CurrencyPairSpec, info: MT5SymbolInfo) -> SymbolCrossCheck
             return False
         return True
 
-    base, quote = _legs(str(spec.pair))
+    def same_decimal(catalog: Any, broker: Any) -> bool:
+        try:
+            return Decimal(str(catalog)).normalize() == Decimal(str(broker)).normalize()
+        except Exception:
+            return False
+
+    def sector_key(value: Any) -> str:
+        return " ".join(str(value or "").replace("_", " ").replace("-", " ").split()).upper()
+
+    is_cfd = bool(getattr(spec, "is_cfd", False))
     price_grid_ok = True
-    if base and info.currency_base and base != info.currency_base.upper():
-        # The symbol is not the instrument the catalog means: even its quotes
-        # are the wrong instrument's.
-        errors.append("mt5_symbol_currency_mismatch")
-        differences.append(("currency_base", base, info.currency_base))
-        price_grid_ok = False
-    if quote and info.currency_profit and quote != info.currency_profit.upper():
-        errors.append("mt5_symbol_currency_mismatch")
-        differences.append(("currency_profit", quote, info.currency_profit))
-        price_grid_ok = False
+    cfd_metadata_ok = True
+    if is_cfd:
+        exact_id = str(getattr(spec, "instrument_id", "") or "")
+        if not exact_id or info.name != exact_id:
+            errors.append("mt5_symbol_identity_mismatch")
+            differences.append(("instrument_id", exact_id, info.name))
+            price_grid_ok = False
+        calculation = cfd_calculation_name(info)
+        expected_calculation = str(getattr(spec, "calculation", "") or "").strip().upper()
+        if not calculation or calculation == "CONFLICT":
+            errors.append("mt5_symbol_calculation_unconfirmed")
+            differences.append(("calculation", expected_calculation, calculation or "NOT_REPORTED"))
+            price_grid_ok = False
+        elif expected_calculation == "CFD":
+            # All three numeric MT5 CFD modes are explicitly CFD families;
+            # their raw mode remains in the specification version and a later
+            # mode change therefore requires a fresh review.
+            if calculation not in {"CFD", "CFD_INDEX", "CFD_LEVERAGE"}:
+                errors.append("mt5_symbol_calculation_mismatch")
+                differences.append(("calculation", expected_calculation, calculation))
+                price_grid_ok = False
+        elif calculation != expected_calculation:
+            errors.append("mt5_symbol_calculation_mismatch")
+            differences.append(("calculation", expected_calculation, calculation))
+            price_grid_ok = False
+        sector = cfd_sector_name(info)
+        expected_sector = sector_key(getattr(spec, "sector", ""))
+        actual_sector = sector_key(sector)
+        if not actual_sector:
+            errors.append("mt5_symbol_sector_unconfirmed")
+            differences.append(("sector", expected_sector, "NOT_REPORTED"))
+            price_grid_ok = False
+        elif actual_sector != expected_sector:
+            errors.append("mt5_symbol_sector_mismatch")
+            differences.append(("sector", expected_sector, sector))
+            price_grid_ok = False
+        for field_name, spec_value, broker_value in (
+            ("tick_size", getattr(spec, "tick_size", None), info.tick_size),
+            ("tick_value", getattr(spec, "tick_value", None), info.tick_value),
+        ):
+            if spec_value is None and broker_value is not None:
+                errors.append(f"mt5_symbol_{field_name}_changed")
+                differences.append((field_name, "NOT_REPORTED", str(broker_value)))
+                price_grid_ok = False
+            elif spec_value is not None:
+                if broker_value is None or not same_decimal(spec_value, broker_value):
+                    errors.append(f"mt5_symbol_{field_name}_mismatch")
+                    differences.append((field_name, str(spec_value), str(broker_value)))
+                    price_grid_ok = False
+        cfd_metadata_ok = _cfd_metadata_drift(spec, info, errors, differences)
+    else:
+        base, quote = _legs(str(spec.pair))
+        if base and info.currency_base and base != info.currency_base.upper():
+            # The symbol is not the instrument the catalog means: even its quotes
+            # are the wrong instrument's.
+            errors.append("mt5_symbol_currency_mismatch")
+            differences.append(("currency_base", base, info.currency_base))
+            price_grid_ok = False
+        if quote and info.currency_profit and quote != info.currency_profit.upper():
+            errors.append("mt5_symbol_currency_mismatch")
+            differences.append(("currency_profit", quote, info.currency_profit))
+            price_grid_ok = False
 
     data_ok = price_grid_ok
     if not compare("quote_precision", spec.quote_precision, info.digits):
@@ -98,7 +221,7 @@ def cross_check(spec: CurrencyPairSpec, info: MT5SymbolInfo) -> SymbolCrossCheck
         data_ok = False
         errors.append("mt5_symbol_tick_mismatch")
 
-    trading_ok = data_ok
+    trading_ok = data_ok and cfd_metadata_ok
     contract_size = spec.contract_size_decimal()
     if not compare(
         "contract_size",
@@ -175,7 +298,7 @@ def cross_check(spec: CurrencyPairSpec, info: MT5SymbolInfo) -> SymbolCrossCheck
         )
 
     return SymbolCrossCheck(
-        pair=str(spec.pair),
+        pair=str(getattr(spec, "instrument_key", "") or spec.pair),
         provider_symbol=info.name,
         spec_version=str(spec.spec_version),
         data_ok=data_ok,
@@ -214,7 +337,17 @@ def broker_terms_candidate(spec: CurrencyPairSpec, info: MT5SymbolInfo) -> dict[
     """
 
     return {
-        "pair": str(spec.pair),
+        "pair": str(getattr(spec, "instrument_key", "") or spec.pair),
+        "instrument_type": str(getattr(spec, "instrument_type", "FX") or "FX").upper(),
+        "instrument_id": str(getattr(spec, "instrument_id", "") or ""),
+        "calculation": str(getattr(spec, "calculation", "") or ""),
+        "sector": str(getattr(spec, "sector", "") or ""),
+        "tick_size": (
+            None if getattr(spec, "tick_size", None) is None else str(spec.tick_size)
+        ),
+        "tick_value": (
+            None if getattr(spec, "tick_value", None) is None else str(spec.tick_value)
+        ),
         "pip_size": (
             None if spec.pip_size_decimal() is None else str(spec.pip_size_decimal())
         ),

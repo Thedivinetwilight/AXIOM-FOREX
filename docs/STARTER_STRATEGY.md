@@ -21,30 +21,54 @@ Market Watch, change an account, or submit an order.
 
 The Strategy page displays the reported facts for review, including:
 
-- canonical currency legs, description, digits and point size;
+- description, digits and point size; for FX, the canonical currency legs;
 - contract size and minimum, step and maximum volume in lots;
+- for a CFD, the exact broker symbol, calculation mode, sector, tick size/value,
+  execution mode and filling policies;
 - trade and filling modes, current spread snapshot, stop/freeze levels;
 - available bid/ask and quote time, and swap fields when published.
 
-The worker validates the pair, positive contract/price fields, volume rules,
-filling mode, tradable status, stop metadata and any available quote snapshot.
-A missing or invalid fact is a readiness blocker. The observation attach can
-remain available for read-only inspection; the failure does not authorize,
-arm, start, or send an order.
+A broker-reported precious-metals CFD uses the exact MT5 symbol as its identity.
+It does **not** require `currency_base` or `currency_profit`, and AXIOM does not
+turn `XAUUSD` into an `XAU/USD` FX pair. The CFD review requires an explicit CFD
+calculation family and a reported `Precious Metals` sector, plus the contract,
+volume, tick and execution facts. The existing FX-labelled starter fixture is a
+separate compatibility case: it continues to use its explicitly reported
+`XAU/USD` legs and does not acquire CFD metadata by inference.
+
+The worker validates the instrument identity, positive contract/price fields,
+volume rules, filling mode, tradable status, stop metadata and any available
+quote snapshot. A missing, blank or invalid required fact is a readiness
+blocker. In particular, a null value is not converted into a zero default. An
+explicit non-CFD or conflicting calculation mode cannot fall back to a valid FX
+review for the selected CFD. The observation attach can remain available for
+read-only inspection; the failure does not authorize, arm, start, or send an
+order.
+
+The review also distinguishes canonical MT5 fields from operator-supplied
+aliases. Alias-only contract, volume, currency, tick, execution and filling
+values are labelled `OPERATOR_SUPPLIED_ALIAS_NOT_CONFIRMED_BY_SYMBOL_INFO`.
+Commission, commission minimum, Friday multiplier and the supplied swap type /
+basis labels are marked as not confirmed by `symbol_info`; they are review
+information, not guaranteed future costs or rollover terms. A filling mask
+derived from textual filling policies is labelled as derived, not as a canonical
+MT5 reading. No missing value is invented to make the review pass.
 
 AXIOM builds its execution specification from those reported fields and keeps
-a specification version for the reviewed contract snapshot. A later poll
-re-reads the facts. If contract metadata changes after review, execution is
-blocked with `strategy_broker_metadata_changed`; a new explicit attach review
-is required. Swap and quote snapshots are not treated as immutable contract
-terms.
+a specification version for the reviewed contract snapshot. For a CFD, that
+version includes the exact symbol, calculation/sector and supplied CFD contract
+metadata so drift cannot be silently adopted. A later poll re-reads the facts.
+If contract metadata changes after review, execution is blocked with
+`strategy_broker_metadata_changed`, even when the changed snapshot is itself
+invalid; a new explicit attach review is required. Swap and quote snapshots are
+not treated as immutable FX contract terms.
 
 MT5 does not reliably provide every instrument field used by other strategies.
 This starter therefore leaves pip size and margin multiplier explicitly
 unavailable in its broker-derived specification and does not use correlation
 or trading-calendar metadata. It uses the broker's **point** size and
-`stops_level` directly. No pip size, EUR/USD term, or gold contract value is
-invented.
+`stops_level` directly. No pip size, EUR/USD term, FX currency leg, or gold
+contract value is invented or substituted for the reported CFD specification.
 
 ## Costs are not guaranteed facts
 
@@ -55,8 +79,12 @@ numbers:
 | --- | --- | --- |
 | Commission | `NOT_RELIABLY_REPORTED` | Obtain the broker fee schedule; MT5 `symbol_info` does not provide a reliable future commission total. |
 | Spread and slippage | `CURRENT_SPREAD_ONLY` | The spread is a current snapshot, not a future execution-cost guarantee. Include expected spread and slippage in the allowance. |
-| Swap/rollover | `RATES_MAY_BE_AVAILABLE` | Reported swap fields are not a reliable forecast of future rollover charges. Review the broker schedule. |
+| Swap/rollover | `RATES_MAY_BE_AVAILABLE` | Reported swap fields are not a reliable forecast of future rollover charges. Review the broker schedule. The supplied `swap_type`/`swap_basis` labels and Friday multiplier are explicitly marked API-unconfirmed. |
 | Gap risk | `NOT_PREDICTABLE` | Gaps and broker execution can exceed an estimated stop loss; no allowance guarantees a maximum loss. |
+
+The Strategy page has a separate **API confirmation** list for these fields and
+for alias-supplied values. It is part of the explicit operator review; it is not
+a request to copy unconfirmed values into a local specification file.
 
 ## Rules and assumptions
 
@@ -84,8 +112,10 @@ numbers:
 
 After Setup selects and attaches the existing terminal, open **Strategy**. The
 page shows the MT5-reported masked account, broker server, account currency and
-leverage when available, together with the exact `XAUUSD` `symbol_info` facts.
-These are read-only facts, not values the operator must copy into a file.
+leverage when available, together with the exact `XAUUSD` `symbol_info` facts
+and the CFD/FX confirmation labels. These are read-only facts, not values the
+operator must copy into a file. Review every alias and API-unconfirmed entry
+before ticking the broker-fact review choice.
 
 The single **Save guided setup** form contains every remaining operator choice,
 with a short purpose and where to find it for each field:
@@ -167,7 +197,11 @@ repository, so no performance claim is made.
 ```bash
 python -m pytest -q
 python -m pytest -q tests/test_starter_strategy.py
+python -m pytest -q tests/test_cfd_review.py
 ```
 
 All tests use `FakeMT5` and temporary paths. They do not connect to a real
-terminal, change accounts, change local settings, or send real orders.
+terminal, change accounts, change local settings, or submit orders. The CFD
+regressions cover valid canonical and alias-supplied metadata, missing and
+blank required fields, changed metadata, exact-symbol identity, and readiness;
+they do not authorize, arm, start, or send an order.

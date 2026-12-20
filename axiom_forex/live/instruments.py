@@ -1,11 +1,12 @@
-"""Explicit instrument terms required by the guarded MT5 adapter.
+"""Explicit FX or CFD instrument terms required by the guarded MT5 adapter.
 
 A caller supplies a reviewed specification and the adapter cross-checks it
 against the selected terminal's own ``symbol_info`` facts before a broker
 request.  The MT5 starter may instead build a ``broker_reported`` snapshot from
 read-only ``symbol_info``; only fields MT5 cannot reliably supply (pip size,
 margin multiplier, correlation/calendar metadata) are explicitly unavailable.
-No symbol mapping or unavailable contract term is inferred.
+FX retains canonical currency legs.  A CFD declares its exact broker symbol and
+never infers an FX pair or substitutes an FX specification.
 """
 
 from __future__ import annotations
@@ -21,8 +22,13 @@ from .validation import (
     canonical_pair,
     decimal_places,
     is_multiple_of_step,
+    instrument_identity,
     parse_decimal,
+    validate_currency_code,
 )
+
+
+_CFD_CALCULATION_LABELS = frozenset({"CFD", "CFD_INDEX", "CFD_LEVERAGE"})
 
 
 class QuantityUnit(str, Enum):
@@ -41,7 +47,7 @@ def _enum_value(value: Any) -> str:
 
 @dataclass(frozen=True)
 class CurrencyPairSpec:
-    """Reviewed broker terms for one currency pair.
+    """Reviewed broker terms for one FX pair or exact CFD symbol.
 
     The fields intentionally remain explicit: no default contract size, tick
     grid, quantity unit, provider alias, or version can be invented at order
@@ -69,22 +75,60 @@ class CurrencyPairSpec:
     #: symbol_info.  It permits explicitly unavailable pip/margin/calendar
     #: metadata; it never relaxes contract, volume, price, or pair checks.
     broker_reported: bool = False
+    #: FX remains the default for existing catalog callers.  CFD is accepted
+    #: only when the broker/operator explicitly supplies that classification.
+    instrument_type: str = "FX"
+    #: Exact broker identity for a non-FX instrument.  It is deliberately not
+    #: derived by splitting a symbol such as XAUUSD into currency legs.
+    instrument_id: str = ""
+    calculation: str = ""
+    sector: str = ""
+    tick_size: Decimal | str | int | float | None = None
+    tick_value: Decimal | str | int | float | None = None
+    margin_currency: str | None = None
+    profit_currency: str | None = None
+    #: Additional explicitly reported CFD facts.  Values are review metadata,
+    #: never a source from which missing contract terms are inferred.
+    metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "provider_aliases", MappingProxyType(dict(self.provider_aliases)))
+        object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
+
+    @property
+    def is_cfd(self) -> bool:
+        return str(self.instrument_type or "").strip().upper() == "CFD"
 
     @property
     def canonical_pair(self) -> str | None:
-        pair, _ = canonical_pair(self.pair)
-        return pair
+        if self.is_cfd:
+            return None
+        pair, _ = instrument_identity(
+            self.pair,
+            instrument_type=self.instrument_type,
+            instrument_id=self.instrument_id,
+        )
+        return pair if str(self.instrument_type or "FX").strip().upper() == "FX" else None
+
+    @property
+    def instrument_key(self) -> str:
+        """Stable identity for caches and exact order/spec comparisons."""
+
+        if self.is_cfd:
+            return self.instrument_id
+        return self.canonical_pair or str(self.pair or "")
 
     @property
     def base_currency(self) -> str:
+        if self.is_cfd:
+            return ""
         pair = self.canonical_pair
         return pair.split("/")[0] if pair else ""
 
     @property
     def quote_currency(self) -> str:
+        if self.is_cfd:
+            return ""
         pair = self.canonical_pair
         return pair.split("/")[1] if pair else ""
 
@@ -131,9 +175,52 @@ class CurrencyPairSpec:
 
     def validate(self) -> ValidationResult:
         errors: list[str] = []
-        pair, pair_error = canonical_pair(self.pair)
-        if pair_error or pair is None:
-            errors.append(pair_error or "invalid_pair")
+        if not isinstance(self.instrument_type, str) or not self.instrument_type.strip():
+            errors.append("invalid_instrument_type")
+        _identity, identity_error = instrument_identity(
+            self.pair,
+            instrument_type=self.instrument_type,
+            instrument_id=self.instrument_id,
+        )
+        if identity_error:
+            errors.append(identity_error)
+        if self.is_cfd:
+            if not isinstance(self.calculation, str) or self.calculation.strip().upper() != "CFD":
+                errors.append("invalid_cfd_calculation")
+            if not isinstance(self.sector, str) or not self.sector.strip():
+                errors.append("missing_cfd_sector")
+            for name in ("margin_currency", "profit_currency"):
+                value = getattr(self, name)
+                if value is not None:
+                    _currency, currency_error = validate_currency_code(value, name)
+                    if currency_error:
+                        errors.append(currency_error)
+            for name in ("tick_size", "tick_value"):
+                value = getattr(self, name)
+                if value is not None and (not isinstance(value, str) or value.strip()):
+                    parsed_value, value_error = parse_decimal(value, name)
+                    if (
+                        value_error
+                        or parsed_value is None
+                        or parsed_value < 0
+                        or (name == "tick_size" and parsed_value == 0)
+                    ):
+                        errors.append(value_error or f"invalid_{name}")
+            for provider_id, alias in self.provider_aliases.items():
+                if str(provider_id).lower() == "mt5" and alias != self.instrument_id:
+                    errors.append("cfd_provider_alias_mismatch")
+        elif (
+            str(self.calculation or "").strip().upper() in _CFD_CALCULATION_LABELS
+            or str(self.sector or "").strip()
+            or self.metadata
+            or self.tick_size is not None
+            or self.tick_value is not None
+            or self.margin_currency is not None
+            or self.profit_currency is not None
+        ):
+            # CFD-looking metadata must never silently turn an FX spec into a
+            # different instrument merely because its pair looks like XAU/USD.
+            errors.append("cfd_metadata_requires_cfd_instrument_type")
         parsed: dict[str, Decimal] = {}
         for name in (
             "pip_size", "price_tick_size", "contract_size", "min_quantity",
@@ -241,7 +328,7 @@ class CurrencyPairSpec:
         return self.provider_aliases.get(str(provider_id))
 
     def audit_view(self) -> dict[str, Any]:
-        return {
+        self_payload = {
             "pair": self.canonical_pair,
             "pip_size": self.pip_size,
             "price_tick_size": self.price_tick_size,
@@ -257,6 +344,22 @@ class CurrencyPairSpec:
             "provider_aliases": dict(self.provider_aliases),
             "broker_reported": self.broker_reported,
         }
+        if self.is_cfd:
+            self_payload.update(
+                {
+                    "instrument_type": "CFD",
+                    "instrument_id": self.instrument_id,
+                    "instrument_key": self.instrument_id,
+                    "calculation": self.calculation,
+                    "sector": self.sector,
+                    "tick_size": self.tick_size,
+                    "tick_value": self.tick_value,
+                    "margin_currency": self.margin_currency,
+                    "profit_currency": self.profit_currency,
+                    "metadata": dict(self.metadata),
+                }
+            )
+        return self_payload
 
 
 __all__ = ["CurrencyPairSpec", "InstrumentStatus", "QuantityUnit"]

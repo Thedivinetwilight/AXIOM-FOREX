@@ -1653,7 +1653,20 @@ def _render_strategy(app: WorkstationApp, view: Mapping[str, Any]) -> str:
     review = dict(strategy.get("broker_review") or {})
     facts = review.get("facts") or {}
     labels = {
-        "pair": "Canonical pair reported by MT5",
+        "pair": "Canonical FX pair (FX instruments only)",
+        "instrument_type": "Instrument type",
+        "instrument_id": "Exact broker symbol",
+        "calculation": "Calculation mode",
+        "sector": "Sector / category",
+        "tick_size": "Tick size",
+        "tick_value": "Tick value",
+        "execution": "Execution mode",
+        "filling": "Reported filling policies",
+        "commission": "Commission specification",
+        "commission_min": "Commission minimum",
+        "swap_type": "Swap type",
+        "swap_basis": "Swap basis",
+        "friday_multiplier": "Friday multiplier (API unconfirmed)",
         "digits": "Price digits",
         "point": "Point size",
         "contract_size": "Contract size",
@@ -1678,11 +1691,19 @@ def _render_strategy(app: WorkstationApp, view: Mapping[str, Any]) -> str:
     }
     fact_rows = []
     for key, value in facts.items():
+        if key == "api_unconfirmed":
+            continue  # Render the full status/note list below instead.
         label = labels.get(key, key.replace("_", " ").title())
         shown = "NOT REPORTED" if value is None or value == "" else str(value)
         fact_rows.append(f'<div><dt>{_e(label)}</dt><dd>{_e(shown)}</dd></div>')
     if not fact_rows:
         fact_rows.append('<div><dt>Broker review</dt><dd>ATTACH REQUIRED — no symbol facts read</dd></div>')
+    unconfirmed_items = review.get("unconfirmed") or []
+    unconfirmed_html = ''.join(
+        '<li><strong>' + _e(item.get("field", "")) + '</strong>: '
+        + _e(item.get("status", "")) + ' — ' + _e(item.get("note", "")) + '</li>'
+        for item in unconfirmed_items
+    )
     cost_items = review.get("costs")
     if not cost_items:
         from ..brokers.mt5.review import COST_CAVEATS
@@ -1782,8 +1803,9 @@ def _render_strategy(app: WorkstationApp, view: Mapping[str, Any]) -> str:
         '<section class="next-action"><span>NEXT CONCRETE ACTION</span><strong>' + _e(strategy.get("next_action") or "Review the configuration.") + '</strong><a class="text-link" href="/live">Open LIVE readiness →</a></section>'
         '<section class="panel"><p class="eyebrow">ATTACHED ACCOUNT · READ ONLY</p><h2>Account and broker facts reported by MT5</h2><dl class="facts">' + account_rows + '</dl></section>'
         '<section class="panel"><p class="eyebrow">OPERATOR-INITIATED ATTACH · READ ONLY</p><h2>Broker-reported ' + _e(review.get("symbol") or strategy.get("broker_symbol") or "XAUUSD") + ' facts</h2>'
-        '<p class="muted">Status: ' + _e(review.get("status") or "NOT REVIEWED") + ' · Current specification: ' + _e(review.get("spec_version") or "not available") + ' · Reviewed specification: ' + _e(review.get("reviewed_spec_version") or "not accepted") + '. These are MT5 metadata, not guaranteed future execution terms. Changed contract metadata requires a new explicit attach review.</p><dl class="facts">' + ''.join(fact_rows) + '</dl></section>'
-        '<section class="panel"><p class="eyebrow">COST LIMITATIONS</p><h2>What MT5 cannot reliably report</h2><ul class="rules">' + costs + '</ul></section>'
+        '<p class="muted">Status: ' + _e(review.get("status") or "NOT REVIEWED") + ' · Instrument: ' + _e(review.get("instrument_type") or "FX") + ' · Exact symbol: ' + _e(review.get("instrument_id") or review.get("symbol") or "not available") + ' · Current specification: ' + _e(review.get("spec_version") or "not available") + ' · Reviewed specification: ' + _e(review.get("reviewed_spec_version") or "not accepted") + '. These are MT5 metadata, not guaranteed future execution terms. Changed contract metadata requires a new explicit attach review.</p><dl class="facts">' + ''.join(fact_rows) + '</dl></section>'
+        + ('<section class="panel"><p class="eyebrow">API CONFIRMATION</p><h2>Explicitly unconfirmed or alias-supplied fields</h2><ul class="rules">' + unconfirmed_html + '</ul></section>' if unconfirmed_html else '')
+        + '<section class="panel"><p class="eyebrow">COST LIMITATIONS</p><h2>What MT5 cannot reliably report</h2><ul class="rules">' + costs + '</ul></section>'
         '<section class="grid two"><article class="panel"><p class="eyebrow">RULES & ASSUMPTIONS</p><h2>Three completed M1 bid bars</h2><ul class="rules">' + rules + '</ul>'
         '<p class="muted">Daily loss is scoped to this strategy magic and symbol, using broker deals plus open-position P&amp;L. It is not an account-wide loss guarantee. No cost allowance guarantees a maximum loss.</p></article></section>'
         '<section class="panel"><p class="eyebrow">ONE GUIDED AXIOM FORM · NO JSON EDITS</p><h2>Complete every operator choice</h2>'
