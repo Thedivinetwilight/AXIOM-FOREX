@@ -11,10 +11,12 @@ from typing import Any
 
 import pytest
 
-from axiom_forex.config.mt5 import MT5Settings, mt5_settings_document, settings_from_document
+from axiom_forex.config.mt5 import MT5ExecutionMode, MT5Settings, load_settings_file, mt5_settings_document, settings_from_document
 from axiom_forex.brokers.mt5.review import read_symbol_review
+import axiom_forex.workstation.app as workstation_app_module
 import axiom_forex.workstation.launch as launch_module
 from axiom_forex.workstation.launch import _build_live_workflow
+from axiom_forex.workstation.session import ConnectionRefused
 from axiom_forex.strategies.m1_trend import (
     STRATEGY_ID,
     StarterStrategyWorker,
@@ -113,6 +115,68 @@ def fake_with_rising_bars(**kwargs: Any) -> FakeMT5:
     return FakeMT5(**values)
 
 
+def guided_values(**overrides: Any) -> dict[str, str]:
+    """A complete operator form; tests remove individual fields for refusals."""
+
+    values = {
+        "broker_symbol": TEST_BROKER_SYMBOL,
+        "mode": MT5ExecutionMode.OBSERVE_ONLY.value,
+        "protective_stop_points": "300",
+        "order_volume": "0.01",
+        "max_loss_per_trade": "100",
+        "max_daily_loss": "500",
+        "cost_allowance": "1",
+        "max_open_positions": "2",
+        "max_symbol_volume": "0.10",
+        "max_quote_age_seconds": "5",
+        "emergency_stop_enabled": "yes",
+        "account_reviewed": "yes",
+        "broker_reviewed": "yes",
+        "costs_reviewed": "yes",
+    }
+    values.update(overrides)
+    return values
+
+
+@pytest.fixture
+def guided_stack(tmp_path: Path):
+    """Build the stock launcher wiring around an attached FakeMT5 terminal."""
+
+    created = []
+
+    def make(*, profile=None, attach: bool = True):
+        profile = profile or replace(starter_profile(), mode=MT5ExecutionMode.OBSERVE_ONLY)
+        fake = fake_with_rising_bars()
+        stack = make_stack(tmp_path, fake=fake, profile=profile)
+        old_live = stack.app.live
+
+        def rebuild(replacement):
+            stack.app.live = _build_live_workflow(stack.app, replacement, tmp_path / "mt5_settings.local.json")
+            stack.app.settings = replacement
+            stack.app.settings_reason = ""
+
+        stack.app.setup_runtime_rebuilder = rebuild
+        initial_live = _build_live_workflow(stack.app, profile, tmp_path / "mt5_settings.local.json")
+        stack.app.live = initial_live
+        if attach:
+            select_and_attach(stack)
+        created.append((stack, old_live, initial_live))
+        return stack
+
+    yield make
+    for stack, old_live, initial_live in created:
+        current = stack.app.live
+        if current is not None and current is not old_live:
+            current.stop_session(close=True)
+            current.adapter.repository.close()
+        if initial_live is not current and initial_live is not old_live:
+            initial_live.stop_session(close=True)
+            initial_live.adapter.repository.close()
+        if old_live is not None:
+            old_live.stop_session(close=True)
+        stack.close()
+
+
 @pytest.fixture
 def starter_factory(tmp_path: Path):
     created = []
@@ -137,6 +201,7 @@ def starter_factory(tmp_path: Path):
         )
         created.append((stack, worker))
         select_and_attach(stack)
+        assert worker.mark_operator_reviewed()["ok"] is True
         authorize_and_arm(stack)
         start(stack)
         assert fake.send_requests == []
@@ -372,6 +437,7 @@ def test_broker_metadata_failures_block_review_without_mutation(starter_factory)
 
 def test_new_explicit_attach_review_accepts_changed_contract(starter_factory) -> None:
     stack, worker = starter_factory()
+    assert worker.operator_review_valid is True
     original_version = worker._reviewed_spec_version
     symbols = dict(stack.fake.symbols["XAUUSD"])
     symbols["volume_max"] = 200
@@ -379,10 +445,14 @@ def test_new_explicit_attach_review_accepts_changed_contract(starter_factory) ->
     changed = worker.refresh_broker_review()
     assert changed["status"] == "BLOCKED"
     assert "strategy_broker_metadata_changed" in {item["reason"] for item in changed["blockers"]}
+    assert worker.operator_review_valid is False
     accepted = worker.begin_broker_review()
     assert accepted["status"] == "REVIEWED"
     assert accepted["reviewed_spec_version"] != original_version
     assert worker.broker_review.valid
+    assert worker.operator_review_valid is False
+    assert worker.mark_operator_reviewed()["ok"] is True
+    assert worker.operator_review_valid is True
     assert stack.fake.send_requests == []
 
 
@@ -583,6 +653,7 @@ def test_stock_launcher_routes_signal_through_explicit_start(tmp_path: Path) -> 
         workflow.clock = CLOCK
         workflow.adapter.clock = CLOCK
         select_and_attach(stack)
+        assert worker.mark_operator_reviewed()["ok"] is True
         authorize_and_arm(stack)
         status, _, message = stack.app.act("start-live", form(stack.app))
         assert status == 303, (status, message, workflow.view())
@@ -608,3 +679,285 @@ def test_strategy_page_shows_unvalidated_rules_and_next_action(starter_factory) 
     assert "UNVALIDATED" in html
     assert "NEXT CONCRETE ACTION" in html
     assert "XAUUSD" in html
+
+
+def test_guided_form_shows_every_choice_and_all_missing_values(guided_stack) -> None:
+    profile = replace(
+        starter_profile(),
+        mode=MT5ExecutionMode.OBSERVE_ONLY,
+        order_volume="",
+        max_loss_per_trade="",
+        max_daily_loss="",
+        cost_allowance="",
+        max_open_positions="",
+        max_symbol_volume="",
+        max_quote_age_seconds="",
+        emergency_stop_enabled=False,
+        protective_stops={},
+    )
+    stack = guided_stack(profile=profile)
+    status, html = stack.app.page("/strategy")
+    assert status == 200
+    for key in (
+        "protective_stop_points", "order_volume", "max_loss_per_trade", "max_daily_loss",
+        "cost_allowance", "max_open_positions", "max_symbol_volume", "max_quote_age_seconds",
+        "emergency_stop_enabled", "account_reviewed", "broker_reviewed", "costs_reviewed",
+        "mode", "trading_enabled",
+    ):
+        assert f'name="{key}"' in html
+    assert "Missing or invalid values" in html
+    for reason in (
+        "strategy_missing_order_volume", "strategy_missing_max_loss_per_trade",
+        "strategy_missing_max_daily_loss", "strategy_missing_cost_allowance",
+        "strategy_missing_max_open_positions", "strategy_missing_max_symbol_volume",
+        "strategy_missing_max_quote_age_seconds", "strategy_protective_stop_required",
+        "strategy_emergency_stop_required",
+    ):
+        assert reason in html
+    assert 'value="OBSERVE_ONLY" selected' in html
+    assert "NO JSON EDITS" in html
+    assert "UNVALIDATED" in html
+
+
+def test_incomplete_guided_submission_is_consolidated_and_retains_draft(guided_stack) -> None:
+    profile = replace(starter_profile(), mode=MT5ExecutionMode.OBSERVE_ONLY, order_volume="", protective_stops={})
+    stack = guided_stack(profile=profile)
+    status, path, message = stack.app.act(
+        "save-strategy",
+        form(stack.app, mode="OBSERVE_ONLY", broker_symbol="XAUUSD", order_volume="0.01"),
+    )
+    assert status == 409
+    assert path == "/strategy"
+    assert "nothing was authorized, armed, started, or sent" in message
+    assert stack.app.strategy_draft["order_volume"] == "0.01"
+    reasons = {item["reason"] for item in stack.app.strategy_draft_blockers}
+    assert {
+        "strategy_missing_max_loss_per_trade", "strategy_missing_max_daily_loss",
+        "strategy_missing_cost_allowance", "strategy_missing_max_open_positions",
+        "strategy_missing_max_symbol_volume", "strategy_missing_max_quote_age_seconds",
+        "strategy_protective_stop_required", "strategy_account_review_required",
+        "strategy_broker_review_required_by_form", "strategy_cost_review_required",
+    } <= reasons
+    assert stack.app.settings is profile
+    assert not (Path(stack.app.settings_path)).exists()
+    assert stack.app.wizard.session.connected is True
+    assert stack.fake.send_requests == []
+    _status, html = stack.app.page("/strategy")
+    assert 'value="0.01"' in html
+    assert "strategy_missing_max_daily_loss" in html
+
+
+@pytest.mark.parametrize(
+    ("field", "reason"),
+    [
+        ("account_reviewed", "strategy_account_review_required"),
+        ("broker_reviewed", "strategy_broker_review_required_by_form"),
+        ("costs_reviewed", "strategy_cost_review_required"),
+        ("trading_enabled", "strategy_trading_enablement_required"),
+        ("emergency_stop_enabled", "strategy_emergency_stop_required"),
+    ],
+)
+def test_trading_guided_save_requires_explicit_reviews_and_enablement(guided_stack, field: str, reason: str) -> None:
+    stack = guided_stack()
+    values = guided_values(mode="TRADING_ENABLED", trading_enabled="yes")
+    values.pop(field)
+    status, path, _message = stack.app.act("save-strategy", form(stack.app, **values))
+    assert status == 409
+    assert path == "/strategy"
+    assert reason in {item["reason"] for item in stack.app.strategy_draft_blockers}
+    assert stack.app.settings.mode_value == MT5ExecutionMode.OBSERVE_ONLY.value
+    assert not Path(stack.app.settings_path).exists()
+    assert stack.fake.send_requests == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("order_volume", "-1"),
+        ("max_open_positions", "1.5"),
+        ("protective_stop_points", "0"),
+        ("cost_allowance", ""),
+    ],
+)
+def test_invalid_guided_values_are_refused_without_writing(guided_stack, field: str, value: str) -> None:
+    stack = guided_stack()
+    values = guided_values()
+    values[field] = value
+    status, _path, _message = stack.app.act("save-strategy", form(stack.app, **values))
+    assert status == 409
+    assert stack.app.strategy_draft_blockers
+    assert not Path(stack.app.settings_path).exists()
+    assert stack.fake.send_requests == []
+
+
+def test_guided_save_requires_attach_and_broker_review(guided_stack) -> None:
+    stack = guided_stack(attach=False)
+    status, path, _message = stack.app.act("save-strategy", form(stack.app, **guided_values()))
+    assert status == 409
+    assert path == "/strategy"
+    reasons = {item["reason"] for item in stack.app.strategy_draft_blockers}
+    assert "strategy_attach_required" in reasons
+    assert "strategy_live_attach_required" in reasons
+    assert "strategy_broker_attach_review_required" in reasons
+    assert stack.fake.initialize_calls == []
+    assert stack.fake.send_requests == []
+
+
+def test_guided_form_rejects_manual_profile_fields(guided_stack) -> None:
+    stack = guided_stack()
+    values = guided_values()
+    values["protective_stops"] = '{"XAU/USD":"300 points"}'
+    status, path, _message = stack.app.act("save-strategy", form(stack.app, **values))
+    assert status == 409
+    assert path == "/strategy"
+    assert "strategy_form_unknown_field" in {item["reason"] for item in stack.app.strategy_draft_blockers}
+    assert not Path(stack.app.settings_path).exists()
+    assert stack.fake.send_requests == []
+
+
+def test_guided_save_refuses_fresh_account_drift(guided_stack) -> None:
+    stack = guided_stack()
+    stack.fake.account_login = ACCOUNT_LOGIN + 999
+    status, _path, _message = stack.app.act("save-strategy", form(stack.app, **guided_values()))
+    assert status == 409
+    assert "strategy_account_identity_changed" in {item["reason"] for item in stack.app.strategy_draft_blockers}
+    assert not Path(stack.app.settings_path).exists()
+    assert stack.fake.send_requests == []
+
+
+def test_guided_save_refuses_changed_broker_metadata(guided_stack) -> None:
+    stack = guided_stack()
+    symbols = dict(stack.fake.symbols[TEST_BROKER_SYMBOL])
+    symbols["volume_max"] = 200.0
+    stack.fake.symbols[TEST_BROKER_SYMBOL] = symbols
+    status, _path, _message = stack.app.act("save-strategy", form(stack.app, **guided_values()))
+    assert status == 409
+    assert "strategy_broker_attach_review_required" in {item["reason"] for item in stack.app.strategy_draft_blockers}
+    assert not Path(stack.app.settings_path).exists()
+    assert stack.fake.send_requests == []
+
+
+def test_manual_trading_profile_still_requires_guided_review(guided_stack) -> None:
+    stack = guided_stack(profile=starter_profile())
+    workflow = stack.app.live
+    fingerprint = workflow.account_fingerprint()
+    status, _path, _message = stack.app.act(
+        "authorize-live",
+        form(stack.app, confirmation="ENABLE LIVE TRADING", account_confirmation=fingerprint),
+    )
+    assert status == 409
+    assert workflow.authorized is False
+    assert "strategy_operator_review_required" in {
+        item["reason"] for item in workflow.last_result.get("blockers", [])
+    }
+    assert "record operator review" in stack.app.strategy_view()["next_action"]
+    assert stack.fake.send_requests == []
+
+
+def test_guided_replacement_retires_existing_live_authority(guided_stack, monkeypatch) -> None:
+    stack = guided_stack(profile=starter_profile())
+    workflow = stack.app.live
+    worker = workflow.session
+    worker.clock = CLOCK
+    worker.auto_poll = False
+    workflow.clock = CLOCK
+    workflow.adapter.clock = CLOCK
+    assert worker.mark_operator_reviewed()["ok"] is True
+    authorize_and_arm(stack)
+    assert stack.app.act("start-live", form(stack.app))[0] == 303
+    assert worker.running is True
+    old_adapter = workflow.adapter
+    authority_at_write = []
+    original_write = workstation_app_module.write_settings_file
+
+    def checked_write(path, candidate):
+        authority_at_write.append(
+            (old_adapter.armed, old_adapter.execution_active, worker.running, workflow.authorized)
+        )
+        return original_write(path, candidate)
+
+    monkeypatch.setattr(workstation_app_module, "write_settings_file", checked_write)
+    status, _path, message = stack.app.act("save-strategy", form(stack.app, **guided_values()))
+    assert status == 303, message
+    assert authority_at_write == [(False, False, False, False)]
+    assert stack.app.live is not workflow
+    assert old_adapter.armed is False
+    assert old_adapter.execution_active is False
+    assert old_adapter.connected is False
+    assert worker.running is False
+    assert stack.app.live.authorized is False
+    assert stack.app.live.armed is False
+    assert stack.app.live.view()["running"] is False
+    assert stack.fake.send_requests == []
+
+
+def test_observe_only_guided_save_preserves_connected_session_refusal(guided_stack) -> None:
+    stack = guided_stack()
+    status, path, _message = stack.app.act("save-strategy", form(stack.app, **guided_values()))
+    assert status == 303
+    assert path == "/strategy"
+    saved = load_settings_file(stack.app.settings_path)
+    assert saved is not None
+    assert saved.mode_value == MT5ExecutionMode.OBSERVE_ONLY.value
+    assert stack.app.live.authorized is False
+    assert stack.app.live.armed is False
+    assert stack.app.live.view()["running"] is False
+    assert stack.fake.send_requests == []
+    with pytest.raises(ConnectionRefused) as refused:
+        stack.app.wizard.session.replace_source(stack.app.wizard.session.source)
+    assert refused.value.reason == "mt5_terminal_already_connected"
+
+
+def test_failed_post_rebuild_operator_review_disables_live(guided_stack, monkeypatch) -> None:
+    stack = guided_stack()
+    monkeypatch.setattr(
+        StarterStrategyWorker,
+        "mark_operator_reviewed",
+        lambda self, *, account_fingerprint="": {"ok": False, "reason": "review_injected_failure"},
+    )
+    status, _path, message = stack.app.act(
+        "save-strategy",
+        form(stack.app, **guided_values(mode="TRADING_ENABLED", trading_enabled="yes")),
+    )
+    assert status == 303
+    assert "LIVE wiring was disabled" in message
+    assert stack.app.live is None
+    assert stack.app.mode.live_effective is False
+    assert stack.app.act("authorize-live", form(stack.app))[0] == 409
+    assert stack.fake.send_requests == []
+
+
+def test_guided_trading_setup_to_fake_order_requires_separate_live_actions(guided_stack) -> None:
+    stack = guided_stack()
+    values = guided_values(mode="TRADING_ENABLED", trading_enabled="yes")
+    status, path, message = stack.app.act("save-strategy", form(stack.app, **values))
+    assert status == 303, message
+    assert path == "/strategy"
+    workflow = stack.app.live
+    worker = workflow.session
+    worker.clock = CLOCK
+    worker.auto_poll = False
+    workflow.clock = CLOCK
+    workflow.adapter.clock = CLOCK
+    assert workflow.authorized is False
+    assert workflow.armed is False
+    assert workflow.view()["running"] is False
+    assert stack.fake.send_requests == []
+
+    authorize_and_arm(stack)
+    assert workflow.authorized is True
+    assert workflow.armed is True
+    assert workflow.view()["running"] is False
+    assert stack.fake.send_requests == []
+
+    status, _path, message = stack.app.act("start-live", form(stack.app))
+    assert status == 303, message
+    assert worker.running is True
+    assert workflow.adapter.execution_active is True
+    assert stack.fake.send_requests == []
+    result = worker.run_once()
+    assert result["state"] == "FILLED", result
+    assert len(stack.fake.send_requests) == 1
+    assert stack.fake.send_requests[0]["symbol"] == "XAUUSD"
+    assert stack.fake.login_calls == []
+    assert worker.view()["performance_status"] == "UNVALIDATED"

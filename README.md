@@ -35,16 +35,17 @@ Arming does not start execution. LIVE never starts automatically.
   written. If retirement cannot be verified, the profile write is refused.
 - Disconnecting and stopping revoke local LIVE authority; neither action closes
   or changes a broker position.
-- Setup saves a newly confirmed profile as observe-only. A deployment-approved
-  non-secret local profile must explicitly declare trading enabled before arming
-  can become ready; browser forms cannot change that declaration.
+- Setup saves a newly confirmed profile as observe-only. The single guided
+  Strategy form is the browser route for every remaining operator choice and
+  for explicitly declaring trading capability after account, broker-fact, and
+  cost review. Saving that declaration does not authorize, arm, start, or send.
 - The stock launcher wires one explicit technical starter,
-  **AXIOM M1 Trend Starter**, into the existing workflow. Its operator-supplied
-  `XAUUSD` symbol is reviewed through read-only MT5 `symbol_info` facts on an
-  explicit attach; only genuine risk and protective-stop choices remain in the
-  non-secret local profile. Missing facts or choices block authorization and
-  Start. The starter's performance is UNVALIDATED, and no order is sent on
-  launch, attach, authorization, or arming.
+  **AXIOM M1 Trend Starter**, into the existing workflow. Its exact `XAUUSD`
+  symbol and contract facts are reviewed through read-only MT5 `symbol_info`
+  on an explicit attach; the guided form collects the genuine risk,
+  protective-stop, cost, and safety choices without manual JSON edits. Missing
+  facts or choices block authorization and Start. The starter's performance is
+  UNVALIDATED, and no order is sent on launch, attach, authorization, or arming.
 - See `docs/STARTER_STRATEGY.md` for the rules, assumptions, configuration
   fields, external inputs, and broker-demo validation steps.
 

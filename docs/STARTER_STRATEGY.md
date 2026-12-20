@@ -80,58 +80,71 @@ numbers:
 7. Broker timestamps use the existing MT5 UTC convention. The strategy does
    not assume a 24/5 trading calendar or validate historical profitability.
 
-## Short setup flow: remaining operator choices
+## One guided AXIOM setup form
 
-The browser does not change the account, server, credentials, protective-stop
-choice, risk limits, or trading-mode declaration. Edit the non-secret
-`mt5_settings.local.json` while AXIOM is stopped, then restart and attach
-again. The profile still defaults to `OBSERVE_ONLY`.
+After Setup selects and attaches the existing terminal, open **Strategy**. The
+page shows the MT5-reported masked account, broker server, account currency and
+leverage when available, together with the exact `XAUUSD` `symbol_info` facts.
+These are read-only facts, not values the operator must copy into a file.
 
-| Field | Purpose | Where to find or choose the value | Default |
-| --- | --- | --- | --- |
-| `broker_symbol` | Identify the exact instrument without guessing a suffix | Exact name in MT5 Market Watch; select it in Setup/profile | `XAUUSD` operator selection |
-| `protective_stops` | Provide the broker-side protective stop and check it against the broker minimum | Choose in your risk plan; use **points**, with the MT5 point size and `stops_level` for review | blank — required for `XAU/USD` |
-| `order_volume` | Set fixed position size; AXIOM does not resize it | Your risk plan; enter explicitly in the local profile | blank — required |
-| `max_loss_per_trade` | Block an order whose estimated loss exceeds your limit | Your risk plan; use the account currency shown by MT5 | blank — required |
-| `max_daily_loss` | Stop this strategy at its daily loss trip | Your risk plan; use the account currency shown by MT5 | blank — required |
-| `cost_allowance` | Plan for fees, spread, slippage and rollover | Broker fee schedule plus your own spread/slippage estimate; not a reliable MT5 fact | blank — required |
-| `max_open_positions` | Limit this strategy's open-position count | Your risk plan; enter explicitly in the local profile | blank — required |
-| `max_symbol_volume` | Limit aggregate lots for this symbol | Your risk plan; enter explicitly in the local profile | blank — required |
-| `max_quote_age_seconds` | Require recent market data before evaluation | Your freshness rule; enter explicitly in the local profile | blank — required |
-| `emergency_stop_enabled` | Enable the local emergency-stop/latch control | Explicit setup choice in the local profile | `false` — must be `true` to start |
+The single **Save guided setup** form contains every remaining operator choice,
+with a short purpose and where to find it for each field:
 
-The Strategy page repeats each remaining value, its purpose, and where to
-find it. Broker-reported contract and volume facts are **not** manual setup
-inputs. Missing values remain blockers; AXIOM does not choose safe-looking
-risk limits or convert unavailable costs to zero.
+| Form choice | Purpose | Where to find or choose the value |
+| --- | --- | --- |
+| Exact `XAUUSD` symbol (read-only) | Identify the instrument without guessing a suffix | The starter selection; AXIOM reads that exact name from MT5 Market Watch/`symbol_info` |
+| Protective stop distance in points | Provide the broker-side stop and check it against the broker minimum | Your risk plan; use the MT5 point size and `stops_level` shown above |
+| Fixed order volume (lots) | Set position size; AXIOM does not resize it | Your risk plan; compare with MT5 minimum, step and maximum |
+| Maximum loss per trade | Block an order whose estimated loss exceeds your limit | Your risk plan, in the account currency reported by MT5 |
+| Maximum daily loss | Stop this strategy at its daily loss trip | Your risk plan, in the account currency reported by MT5; not an account-wide guarantee |
+| Explicit cost allowance | Plan for fees, spread, slippage and rollover | Broker fee schedule plus your own spread/slippage estimate; MT5 cannot reliably report all future costs |
+| Maximum open positions | Limit this strategy's open-position count | A positive whole number from your risk plan |
+| Maximum symbol volume (lots) | Limit aggregate lots for this symbol | Your risk plan; at least the fixed order volume |
+| Maximum quote age (seconds) | Require recent market data before evaluation | Your freshness rule; no safe default is inferred |
+| Emergency-stop latch | Enable the local emergency-stop/latch control | Explicitly tick it in the form; emergency stop does not close broker positions |
 
-For a demo execution test, the operator must separately approve
-`mode=TRADING_ENABLED` in the local file after reviewing these values. That
-mode change is not performed by the browser or during this work.
+All missing or invalid values and required reviews are shown together. A
+refused submission keeps the entered form values visible so they can be
+corrected; it does not write a profile or send an order. AXIOM never chooses
+risk limits, protective stops, or costs for the operator.
 
-## Manual broker-demo validation
+The default execution declaration is **`OBSERVE_ONLY`**. To declare trading
+capability, select `TRADING_ENABLED`, explicitly tick the trading-enablement
+choice, and complete the account, broker-fact, and cost review checkboxes.
+Saving that declaration only updates the non-secret profile through AXIOM's
+safe retirement/rebuild/attach path. It does **not** authorize LIVE, arm the
+adapter, start the worker, or send an order. Those remain three separate LIVE
+actions. The operator-review binding is process-local and tied to the current
+account fingerprint and broker specification; restarting AXIOM or loading a
+manual profile starts unreviewed and requires the guided review again.
+
+## Broker-demo validation
 
 Use only your own MT5 **demo** terminal. AXIOM does not log in, switch accounts,
-start MT5, or send an order during Setup.
+start MT5, or send an order during Setup or while saving the guided form.
 
 1. Open the intended demo account and confirm Market Watch contains exactly
    `XAUUSD`. Start AXIOM, select the existing terminal in Setup, read and
-   confirm its masked identity, then explicitly attach LIVE. Review the
-   broker facts and cost labels on **Strategy**. Keep `mode` as
+   confirm its masked identity, then explicitly attach LIVE. On **Strategy**,
+   review the MT5 account facts, XAUUSD contract facts, and cost labels. Keep
    `OBSERVE_ONLY` while reviewing.
-2. Choose every remaining value in the table above, including a protective
-   stop in points. After review, explicitly set `mode` to
-   `TRADING_ENABLED` in the local file if you want to test execution. Restart
-   AXIOM and attach again.
-3. Open **LIVE readiness**. Authorize the displayed account fingerprint, arm
-   after review, and press **Start execution** as three separate actions.
-4. Watch **Strategy** for a signal and order outcome, then inspect the demo
+2. Complete every field in the one guided form, including a protective stop in
+   points and an explicit cost allowance. Tick the emergency-stop and review
+   choices, then save in `OBSERVE_ONLY` if you want a review-only checkpoint.
+3. To test demo execution, return to the same form, select `TRADING_ENABLED`,
+   explicitly tick trading enablement, and save again after reviewing the
+   current facts. AXIOM retires prior authority, disconnects, rebuilds, and
+   reattaches; this still does not authorize, arm, start, or send.
+4. Open **LIVE readiness**. Authorize the displayed account fingerprint, arm
+   after the separate review confirmation, and press **Start execution** as
+   three separate actions.
+5. Watch **Strategy** for a signal and order outcome, then inspect the demo
    position in MT5. Confirm requested volume, symbol, side, and broker-side
    stop loss. Stop and disarm with **Stop and disarm** when finished.
-5. Use **EMERGENCY STOP** to test immediate local revocation. Verify that no
+6. Use **EMERGENCY STOP** to test immediate local revocation. Verify that no
    new AXIOM order can be sent. Emergency stop does **not** close or amend an
    existing broker position; handle that position deliberately in MT5.
-6. Rejection and account/terminal drift are tested safely by FakeMT5. Do not
+7. Rejection and account/terminal drift are tested safely by FakeMT5. Do not
    deliberately send an unsafe order to a demo account just to force a
    rejection; use `python -m pytest -q tests/test_starter_strategy.py`.
 

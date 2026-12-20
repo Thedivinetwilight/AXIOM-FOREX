@@ -359,6 +359,7 @@ def test_only_live_routes_and_actions_remain_and_all_pages_render(stack: Stack) 
         "clear-terminal",
         "connect",
         "disconnect",
+        "save-strategy",
         "authorize-live",
         "revoke-live",
         "arm-live",

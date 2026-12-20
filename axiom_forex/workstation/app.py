@@ -30,10 +30,12 @@ from urllib.parse import parse_qs, urlparse
 
 from ..live.audit import sanitize_audit_value
 
+from ..brokers.mt5.identity import account_fingerprint
 from ..brokers.mt5.terminal import mt5_failure_diagnostic
 from ..brokers.mt5.terminals import (
     MT5TerminalChoiceRefused,
     discovery_report,
+    normalise_terminal_path,
     resolve as resolve_terminal_choice,
 )
 from ..config.mt5 import (
@@ -41,6 +43,14 @@ from ..config.mt5 import (
     MT5Settings,
     mask_account_login,
     write_settings_file,
+)
+from .guided import (
+    GUIDED_FIELDS,
+    GUIDED_FORM_KEYS,
+    GuidedSetupError,
+    submitted_values,
+    validate_guided_form,
+    values_from_profile,
 )
 from .mode import ExecutionModeController, build_controller, default_mode_view
 from .probes import TerminalCandidate as EnvironmentTerminalCandidate
@@ -66,6 +76,7 @@ POST_ACTIONS: frozenset[str] = frozenset(
         "clear-terminal",
         "connect",
         "disconnect",
+        "save-strategy",
         "authorize-live",
         "revoke-live",
         "arm-live",
@@ -195,6 +206,10 @@ class WorkstationApp:
     setup_pending_attach: _PendingSetupAttach | None = field(default=None, repr=False)
     setup_observed_identity: dict[str, Any] = field(default_factory=dict)
     setup_result: dict[str, Any] = field(default_factory=dict)
+    #: A refused guided submission remains visible on Strategy. These values are
+    #: bounded form strings, never credentials or a browser-supplied profile.
+    strategy_draft: dict[str, str] = field(default_factory=dict)
+    strategy_draft_blockers: list[dict[str, str]] = field(default_factory=list)
     action_feedback: dict[str, Any] = field(default_factory=dict)
     activity: list[dict[str, str]] = field(default_factory=list)
     _setup_terminal_tokens: dict[str, str] = field(default_factory=dict, init=False, repr=False)
@@ -301,9 +316,9 @@ class WorkstationApp:
         return sanitize_audit_value(view)
 
     def strategy_view(self, live: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """Safe starter rules, explicit fields, and the next concrete action."""
+        """Safe starter rules, guided choices, and the next concrete action."""
 
-        from ..strategies.m1_trend import STRATEGY_ID, STRATEGY_NAME
+        from ..strategies.m1_trend import STRATEGY_ID, STRATEGY_NAME, load_starter_config
 
         profile = self.settings if isinstance(self.settings, MT5Settings) else None
         session = getattr(self.live, "session", None)
@@ -347,18 +362,70 @@ class WorkstationApp:
             except Exception:
                 session_state = {}
         emergency = dict(session_state.get("emergency_stop") or {})
+        review = dict(session_state.get("broker_review") or {})
+        snapshot = dict(session_state.get("snapshot") or {})
+        # The worker view does not own the observation snapshot; read it from
+        # the session as well so the guided form can show account facts without
+        # asking the operator to copy them.
+        try:
+            observation = _safe_result(self.wizard.session.view())
+            snapshot = dict(observation.get("snapshot") or snapshot)
+        except Exception:
+            pass
+        account = dict(snapshot.get("account") or {})
+        fingerprint = self.connected_account_fingerprint()
+        attach_ready = bool(
+            self.wizard.session.connected
+            and fingerprint
+            and review.get("status") == "REVIEWED"
+            and not review.get("attach_review_required")
+        )
+        operator_reviewed = bool(session_state.get("operator_reviewed"))
+        guided_blockers: list[dict[str, str]] = [dict(item) for item in self.strategy_draft_blockers]
+        if not guided_blockers and profile is not None:
+            _config, config_blockers = load_starter_config(profile)
+            guided_blockers.extend(dict(item) for item in config_blockers)
+            if profile.trading_enabled and not operator_reviewed:
+                guided_blockers.append(
+                    {
+                        "reason": "strategy_operator_review_required",
+                        "message": "The guided account and broker review has not been recorded for this worker.",
+                        "hint": "Save the guided form after reviewing the current MT5 facts; execution remains blocked.",
+                    }
+                )
+        guided = {
+            "fields": [
+                {
+                    "key": item.key,
+                    "label": item.label,
+                    "purpose": item.purpose,
+                    "where": item.where,
+                    "inputmode": item.inputmode,
+                }
+                for item in GUIDED_FIELDS
+            ],
+            "values": values_from_profile(profile, self.strategy_draft or None),
+            "blockers": sanitize_audit_value(guided_blockers),
+            "attach_ready": attach_ready,
+            "operator_reviewed": operator_reviewed,
+            "account": sanitize_audit_value(account),
+            "account_fingerprint": fingerprint,
+            "broker_symbol": str((profile.broker_symbol if profile is not None else "") or "XAUUSD"),
+        }
         if profile is None:
             next_action = "Open Setup and attach one existing MT5 terminal before configuring the starter."
         elif emergency.get("active"):
             next_action = "Review the emergency-stop reason, then restart AXIOM before starting the starter again."
         elif any(item.get("reason") == "strategy_worker_unavailable" for item in blockers):
             next_action = "Repair the launcher execution wiring so the starter worker is injected; no order path is active."
-        elif blockers:
-            next_action = "Review the broker attach facts and complete every remaining operator choice listed below; keep OBSERVE_ONLY while reviewing, then restart AXIOM."
-        elif not current_live.get("connected"):
-            next_action = "Open Setup and attach the selected existing MT5 terminal."
+        elif not current_live.get("connected") or not attach_ready:
+            next_action = "Open Setup and attach LIVE, then review the MT5 account and XAUUSD facts on Strategy."
+        elif mode == MT5ExecutionMode.TRADING_ENABLED.value and not operator_reviewed:
+            next_action = "Resolve the listed guided values, review the current MT5 account and broker facts, and save the guided Strategy form to record operator review before authorization."
+        elif guided_blockers:
+            next_action = "Complete every missing or invalid value in the guided Strategy form; no order can be sent until it is complete."
         elif mode != MT5ExecutionMode.TRADING_ENABLED.value:
-            next_action = "For demo validation, review and explicitly set mode=TRADING_ENABLED in the local profile, then restart; the browser cannot change it."
+            next_action = "Review the guided Strategy form. Save OBSERVE_ONLY, or explicitly enable trading there before using the separate LIVE controls."
         elif not current_live.get("authorized"):
             next_action = "Open LIVE readiness and authorize the verified account; this sends nothing."
         elif not current_live.get("armed"):
@@ -372,22 +439,25 @@ class WorkstationApp:
             "name": STRATEGY_NAME,
             "performance_status": "UNVALIDATED",
             "fields": fields,
+            "guided": guided,
             "blockers": sanitize_audit_value(blockers),
             "mode": mode,
             "connected": bool(current_live.get("connected")),
             "authorized": bool(current_live.get("authorized")),
             "armed": bool(current_live.get("armed")),
             "running": bool(current_live.get("running")),
+            "operator_reviewed": operator_reviewed,
+            "operator_review": dict(session_state.get("operator_review") or {}),
             "emergency_stop": emergency,
             "last_signal": dict(session_state.get("last_signal") or {}),
             "last_outcome": dict(session_state.get("last_outcome") or {}),
             "last_risk": dict(session_state.get("last_risk") or {}),
-            "broker_review": dict(session_state.get("broker_review") or {}),
+            "broker_review": review,
             "next_action": next_action,
             "rules": (
                 "Three consecutive completed M1 bid bars: strictly rising closes propose BUY; strictly falling closes propose SELL; otherwise no signal.",
-                "Use the current MT5 ask for BUY or bid for SELL and the profile's fixed lot quantity.",
-                "Every entry carries the profile's broker-side stop and must be echoed by MT5; no take-profit or automatic close is defined.",
+                "Use the current MT5 ask for BUY or bid for SELL and the guided form's fixed lot quantity.",
+                "Every entry carries the guided form's broker-side stop and must be echoed by MT5; no take-profit or automatic close is defined.",
             ),
             "external_inputs": (
                 "The exact MT5 symbol and read-only symbol_info contract, volume, stop and filling metadata from the explicit attach; AXIOM validates them and does not copy them manually.",
@@ -1015,6 +1085,255 @@ class WorkstationApp:
             return self._setup_confirm_attach_action()
         return HTTPStatus.BAD_REQUEST, "/setup", "Choose Attach to read the existing terminal identity or Confirm to verify it. No profile was saved and no login was attempted."
 
+    # -- Guided starter setup -------------------------------------------
+
+    def _guided_context_blockers(self, current: MT5Settings) -> tuple[list[dict[str, str]], dict[str, Any]]:
+        """Return fresh, redacted attach/review facts or safe refusal reasons."""
+
+        blockers: list[dict[str, str]] = []
+        session = self.wizard.session
+        observation = _safe_result(session.view())
+        snapshot = dict(observation.get("snapshot") or {})
+        account = dict(snapshot.get("account") or {})
+        fingerprint = self.connected_account_fingerprint()
+        if not session.connected:
+            blockers.append(
+                {
+                    "reason": "strategy_attach_required",
+                    "message": "Attach the selected existing MT5 terminal before using the guided form.",
+                    "hint": "Use Setup; AXIOM will not save broker facts or enable execution while disconnected.",
+                }
+            )
+        live = self.live_view()
+        if not live.get("connected"):
+            blockers.append(
+                {
+                    "reason": "strategy_live_attach_required",
+                    "message": "The LIVE adapter must adopt the attached terminal before broker facts can be reviewed.",
+                    "hint": "Attach from Setup and review Strategy; no order is sent by attaching.",
+                }
+            )
+
+        # Do not rely on a stale page snapshot when deciding whether a profile
+        # can be replaced. This is a read-only status read; it never logs in,
+        # changes the account, arms, or sends. Raw login remains local to this
+        # check and is never added to the browser account mapping.
+        fresh_status = None
+        if session.connected:
+            try:
+                terminal = session.market_data_source()
+                if terminal is not None:
+                    fresh_status = terminal.status()
+            except Exception:
+                fresh_status = None
+            if fresh_status is None:
+                blockers.append(
+                    {
+                        "reason": "strategy_account_facts_unavailable",
+                        "message": "MT5 could not provide a fresh account identity for guided setup.",
+                        "hint": "Reconnect the intended existing terminal and review it again.",
+                    }
+                )
+            else:
+                try:
+                    fresh_login = int(getattr(fresh_status, "account_login", 0) or 0)
+                    fresh_server = str(getattr(fresh_status, "account_server", "") or "")
+                except (TypeError, ValueError):
+                    fresh_login, fresh_server = 0, ""
+                expected_fingerprint = account_fingerprint(current.account_login)
+                fresh_fingerprint = account_fingerprint(fresh_login)
+                if (
+                    fresh_login != current.account_login
+                    or fresh_server != current.server
+                    or not fresh_fingerprint
+                    or fresh_fingerprint != expected_fingerprint
+                    or (fingerprint and fingerprint != fresh_fingerprint)
+                ):
+                    blockers.append(
+                        {
+                            "reason": "strategy_account_identity_changed",
+                            "message": "The freshly read MT5 account no longer matches the saved terminal identity.",
+                            "hint": "Change the account inside MT5 if needed, then disconnect and attach again.",
+                        }
+                    )
+                if not bool(getattr(fresh_status, "connected", False)) or not bool(getattr(fresh_status, "terminal_connected", False)):
+                    blockers.append(
+                        {
+                            "reason": "strategy_terminal_not_connected",
+                            "message": "The selected terminal is no longer connected to its broker.",
+                            "hint": "Reconnect inside MT5 and attach again; no profile was changed.",
+                        }
+                    )
+                account = {
+                    "server": fresh_server,
+                    "currency": str(getattr(fresh_status, "account_currency", "") or ""),
+                    "leverage": getattr(fresh_status, "leverage", None),
+                    "trade_mode": str(getattr(fresh_status, "trade_mode_name", "") or ""),
+                    "margin_mode": str(getattr(fresh_status, "margin_mode_name", "") or ""),
+                }
+                fingerprint = fresh_fingerprint
+
+        worker = getattr(self.live, "session", None)
+        worker_view: dict[str, Any] = {}
+        if worker is not None:
+            refresher = getattr(worker, "refresh_broker_review", None)
+            if callable(refresher):
+                try:
+                    refresher()
+                except Exception:
+                    blockers.append(
+                        {
+                            "reason": "strategy_broker_review_failed",
+                            "message": "The current MT5 broker review could not be refreshed.",
+                            "hint": "Reconnect and review the XAUUSD facts again; no profile was changed.",
+                        }
+                    )
+            if callable(getattr(worker, "view", None)):
+                try:
+                    worker_view = _safe_result(worker.view())
+                except Exception:
+                    worker_view = {}
+        review = dict(worker_view.get("broker_review") or {})
+        if review.get("status") != "REVIEWED" or review.get("attach_review_required"):
+            blockers.append(
+                {
+                    "reason": "strategy_broker_attach_review_required",
+                    "message": "A valid, current MT5 XAUUSD symbol review is required before guided setup can be saved.",
+                    "hint": "Attach LIVE and review the displayed broker facts; unavailable metadata is never invented.",
+                }
+            )
+        return blockers, account
+
+    def _guided_refusal(
+        self,
+        values: Mapping[str, str],
+        blockers: list[dict[str, str]] | tuple[dict[str, str], ...],
+        message: str,
+    ) -> tuple[int, str, str]:
+        self.strategy_draft = {key: str(value) for key, value in values.items() if key in GUIDED_FORM_KEYS and key != "nonce"}
+        self.strategy_draft_blockers = [dict(item) for item in blockers]
+        self._log("guided starter setup refused")
+        detail = " ".join(str(item.get("message") or "") for item in blockers if item.get("message"))
+        return HTTPStatus.CONFLICT, "/strategy", message + ((" " + detail) if detail else "")
+
+    def _save_guided_strategy_action(self, form: Mapping[str, list[str]]) -> tuple[int, str, str]:
+        current = self.settings if isinstance(self.settings, MT5Settings) else None
+        try:
+            values = submitted_values(form)
+        except GuidedSetupError as exc:
+            return self._guided_refusal({}, exc.blockers, exc.message)
+        if current is None:
+            return self._guided_refusal(
+                values,
+                [{"reason": "strategy_profile_required", "message": "Confirm an existing MT5 identity in Setup before using the guided form.", "hint": ""}],
+                "The guided form needs a confirmed terminal profile.",
+            )
+        if str(values.get("mode") or "").upper() == MT5ExecutionMode.TRADING_ENABLED.value:
+            worker = getattr(self.live, "session", None)
+            if not callable(getattr(worker, "mark_operator_reviewed", None)):
+                return self._guided_refusal(
+                    values,
+                    [{"reason": "strategy_operator_review_unavailable", "message": "The starter worker cannot record the required guided review; trading-enabled setup was refused.", "hint": "Use the stock launcher wiring; no profile was changed."}],
+                    "Guided setup was refused safely.",
+                )
+        context_blockers, account = self._guided_context_blockers(current)
+        try:
+            candidate = validate_guided_form(current, values, account=account)
+            expected_symbol = current.broker_symbol.strip() or "XAUUSD"
+            if candidate.broker_symbol != expected_symbol or candidate.broker_symbol != "XAUUSD":
+                raise GuidedSetupError(
+                    ({"reason": "strategy_broker_symbol_changed", "message": "This starter accepts only the reviewed exact XAUUSD symbol; AXIOM will not guess or substitute a symbol.", "hint": ""},)
+                )
+            if context_blockers:
+                raise GuidedSetupError(tuple(context_blockers))
+        except GuidedSetupError as exc:
+            # Include attach/review failures and every form error in one response.
+            combined = list(context_blockers) + [dict(item) for item in exc.blockers]
+            unique = list({str(item.get("reason")): item for item in combined}.values())
+            return self._guided_refusal(values, unique, "Guided setup was refused; nothing was authorized, armed, started, or sent.")
+        if not self.settings_path:
+            return self._guided_refusal(values, [{"reason": "strategy_settings_path_unavailable", "message": "No local settings location is configured; the guided profile was not saved.", "hint": ""}], "Guided setup was refused safely.")
+        try:
+            terminal_key, selected = self._setup_selected_running_terminal()
+            if normalise_terminal_path(current.terminal_path) != normalise_terminal_path(selected.executable_path):
+                raise ConnectionRefused("mt5_terminal_path_mismatch")
+            replacement = self._setup_source(candidate)
+            replacement.select_terminal(terminal_key)
+        except Exception:
+            return self._guided_refusal(values, [{"reason": "strategy_terminal_revalidation_failed", "message": "The selected terminal could not be revalidated; the profile was not changed.", "hint": "Select and attach the intended existing terminal again."}], "Guided setup was refused safely.")
+
+        # The old adapter and worker must lose authority before the profile is
+        # replaced. replace_source() itself remains connected-session refusing;
+        # this explicit disconnect is the only supported guided transition.
+        retirement = self._retire_profile_runtime()
+        if retirement:
+            return self._guided_refusal(values, [{"reason": retirement, "message": "Prior LIVE authority could not be retired; the profile was not changed.", "hint": "Stop and disarm LIVE, then try again."}], "Guided setup was refused safely.")
+        try:
+            self.wizard.session.disconnect()
+        except Exception:
+            return self._guided_refusal(values, [{"reason": "strategy_observation_disconnect_failed", "message": "The old observation session could not be disconnected; the profile was not changed.", "hint": ""}], "Guided setup was refused safely.")
+        try:
+            write_settings_file(Path(self.settings_path), candidate)
+        except Exception:
+            return self._guided_refusal(values, [{"reason": "strategy_settings_write_refused", "message": "The guided profile could not be written; previous authority remains retired and no order can be sent.", "hint": "Check local file permissions and attach again."}], "Guided setup was not saved.")
+        self.settings = candidate
+        self.settings_reason = ""
+        try:
+            self.wizard.session.replace_source(replacement)
+        except Exception:
+            self.setup_terminal_key = ""
+            return HTTPStatus.CONFLICT, "/strategy", "The guided profile was saved, but the observation source could not be replaced. AXIOM is disconnected and unarmed; restart and attach again."
+        self.setup_terminal_key = str(replacement.selected_terminal_key() or terminal_key)
+        self._refresh_setup_environment(candidate)
+        runtime = self._rebuild_profile_runtime(candidate)
+        view = self.wizard.session.connect()
+        if not view.get("connected"):
+            self.setup_pending_attach = None
+            return HTTPStatus.SEE_OTHER, "/strategy", "The guided profile was saved, but the final selected-terminal attach was not verified. AXIOM is disconnected and unarmed; no order was sent."
+        self.setup_pending_attach = None
+        self.strategy_draft = {}
+        self.strategy_draft_blockers = []
+        self._log(f"guided starter profile saved: {candidate.mode_value}")
+        note = " The LIVE adapter could not be rebuilt; no execution path is active." if runtime else ""
+        attach_note = self._attach_live_adapter()
+        review_note = ""
+        if candidate.trading_enabled:
+            worker = getattr(self.live, "session", None)
+            marker = getattr(worker, "mark_operator_reviewed", None)
+            review_result: Mapping[str, Any] = {}
+            if callable(marker):
+                try:
+                    review_result = _safe_result(marker(account_fingerprint=self.connected_account_fingerprint()))
+                except Exception:
+                    review_result = {}
+            if not review_result.get("ok"):
+                # A trading-enabled profile without a review binding must not
+                # leave an embedding worker able to authorize or start. Retire
+                # the new wiring and leave only the read-only observation page.
+                try:
+                    live = self.live
+                    if live is not None:
+                        stopper = getattr(live, "stop_session", None)
+                        if callable(stopper):
+                            stopper(reason="guided_operator_review_unavailable", close=True)
+                        disconnector = getattr(live, "disconnect", None)
+                        if callable(disconnector):
+                            disconnector(reason="guided_operator_review_unavailable")
+                    self.wizard.session.disconnect()
+                except Exception:
+                    pass
+                self.live = None
+                if self.mode is not None:
+                    try:
+                        self.mode.revoke(reason="guided_operator_review_unavailable")
+                    except Exception:
+                        pass
+                review_note = " The operator review could not be bound to the fresh account and broker facts; the new LIVE wiring was disabled and no order can be sent."
+            message = "Guided setup saved with TRADING_ENABLED. This declares capability only: authorization, arming, and Start remain separate, and no order was sent."
+        else:
+            message = "Guided setup saved in OBSERVE_ONLY. No trading capability, authorization, arming, Start, or order was enabled."
+        return HTTPStatus.SEE_OTHER, "/strategy", message + note + attach_note + review_note
+
     # -- LIVE controls ---------------------------------------------------
 
     def _field(self, form: Mapping[str, list[str]], name: str) -> str:
@@ -1126,15 +1445,20 @@ class WorkstationApp:
             return HTTPStatus.BAD_REQUEST, "/setup", "Use Setup to select a terminal and explicitly attach to the account already open in MetaTrader 5."
         if action == "disconnect":
             return self._disconnect_action()
+        if action == "save-strategy":
+            return self._save_guided_strategy_action(form)
         return self._workflow_action(action, form)
 
     def _record_feedback(self, action: str, result: tuple[int, str, str]) -> None:
         status, path, message = result
-        if int(status) not in (HTTPStatus.SEE_OTHER, HTTPStatus.FOUND) or not message:
+        if not message:
             self.action_feedback = {}
             return
         target = path if path in GET_ROUTES else "/"
-        tone = _feedback_tone(int(status), message)
+        tone = "error" if int(status) >= 400 else _feedback_tone(int(status), message)
+        # Refused guided forms stay on Strategy with their draft and all
+        # validation messages. Other refusals likewise remain visible on their
+        # named route instead of disappearing into a generic error page.
         self.action_feedback = {"path": target, "action": action, "tone": tone, "message": str(message)}
 
     def _log(self, event: str) -> None:
@@ -1303,7 +1627,7 @@ def _render_live(app: WorkstationApp, view: Mapping[str, Any]) -> str:
         "arm-live",
         '<label>Type arming phrase<input name="confirmation" autocomplete="off" spellcheck="false" placeholder="' + _e(phrase) + '"></label>'
         '<label>Repeat masked account fingerprint<input name="account_confirmation" autocomplete="off" spellcheck="false" placeholder="' + _e(fingerprint or "available after attach") + '"></label>'
-        '<label class="check"><input type="checkbox" name="reviewed" value="yes"> I reviewed the readiness checks and understand Start is separate.</label>'
+        '<label class="check"><input type="checkbox" name="reviewed" value="yes"> I reviewed the attached account, MT5 broker facts, readiness checks, and understand Start is separate.</label>'
         + _button("Arm broker authority", kind="danger"),
     )
     start_form = _form(app, "start-live", _button("Start execution", kind="danger"))
@@ -1369,32 +1693,78 @@ def _render_strategy(app: WorkstationApp, view: Mapping[str, Any]) -> str:
         + _e(item.get("status", "")) + ' — ' + _e(item.get("note", "")) + '</li>'
         for item in cost_items
     )
-    setup = (
-        ("broker_symbol", "Exact MT5 symbol", "Identifies the instrument without guessing a suffix.", "The exact name in MT5 Market Watch; select it in Setup/profile."),
-        ("protective_stops", "Protective stop distance", "Provides the broker-side stop and is checked against the broker minimum.", "Your risk plan and MT5 specification; choose a value in points, not pips."),
-        ("order_volume", "Fixed order volume (lots)", "Sets the position size; AXIOM does not resize it.", "Your risk plan; enter explicitly in the local profile."),
-        ("max_loss_per_trade", "Maximum loss per trade", "Blocks an order whose estimated loss exceeds your limit.", "Your risk plan; use the account currency shown by MT5."),
-        ("max_daily_loss", "Maximum daily loss", "Stops this strategy when its daily loss cap is reached.", "Your risk plan; use the account currency shown by MT5."),
-        ("cost_allowance", "Cost allowance", "Conservative planning input for fees, spread, slippage and rollover.", "Broker fee schedule plus your own spread/slippage estimate; MT5 cannot reliably report all of these."),
-        ("max_open_positions", "Maximum open positions", "Limits this strategy's open-position count.", "Your risk plan; enter explicitly in the local profile."),
-        ("max_symbol_volume", "Maximum symbol volume (lots)", "Limits aggregate volume for this symbol.", "Your risk plan; enter explicitly in the local profile."),
-        ("max_quote_age_seconds", "Maximum quote age (seconds)", "Requires recent market data before evaluation.", "Your freshness rule; enter explicitly in the local profile."),
-        ("emergency_stop_enabled", "Emergency stop enabled", "Enables the local emergency-stop/latch control.", "Your explicit setup choice in the local profile; disabled means no start."),
-    )
-    setup_rows = []
-    for key, label, purpose, where in setup:
-        value = fields.get(key, "")
-        if key == "emergency_stop_enabled":
-            value = "yes" if value is True else "no"
-        elif key == "protective_stops":
-            stops = value if isinstance(value, Mapping) else {}
-            value = ", ".join(f"{k}: {v}" for k, v in stops.items()) or "NOT CONFIGURED"
-        else:
-            value = str(value).strip() if value is not None and str(value).strip() else "NOT CONFIGURED"
-        setup_rows.append(
-            '<li><strong>' + _e(label) + '</strong> <code>' + _e(key) + '</code> — ' + _e(value) + '<br>'
-            '<span class="muted">Purpose: ' + _e(purpose) + '<br>Find it: ' + _e(where) + '</span></li>'
+    guided = dict(strategy.get("guided") or {})
+    guided_values = dict(guided.get("values") or {})
+    guided_fields = list(guided.get("fields") or ())
+    guided_blockers = list(guided.get("blockers") or ())
+    form_rows: list[str] = []
+    for item in guided_fields:
+        key = str(item.get("key") or "")
+        value = str(guided_values.get(key, "") or "")
+        form_rows.append(
+            '<div class="guided-field"><label for="guided-' + _e(key) + '">' + _e(item.get("label") or key) + '</label>'
+            '<p class="muted">' + _e(item.get("purpose") or "") + '</p>'
+            '<p class="muted"><strong>Where to find it:</strong> ' + _e(item.get("where") or "") + '</p>'
+            '<input id="guided-' + _e(key) + '" name="' + _e(key) + '" value="' + _e(value) + '" '
+            'inputmode="' + _e(item.get("inputmode") or "text") + '" autocomplete="off" spellcheck="false"></div>'
         )
+    broker_symbol = str(guided.get("broker_symbol") or "XAUUSD")
+    symbol_control = (
+        '<div class="guided-field"><label for="guided-broker-symbol">Exact MT5 symbol</label>'
+        '<p class="muted">This is the starter selection, not a request to guess a suffix. AXIOM reads the exact symbol_info from MT5.</p>'
+        '<input id="guided-broker-symbol" name="broker_symbol" value="' + _e(broker_symbol) + '" readonly></div>'
+    )
+    mode = str(guided_values.get("mode") or strategy.get("mode") or "OBSERVE_ONLY")
+    mode_control = (
+        '<label for="guided-mode">Execution declaration</label>'
+        '<select id="guided-mode" name="mode">'
+        '<option value="OBSERVE_ONLY"' + (" selected" if mode == "OBSERVE_ONLY" else "") + '>OBSERVE_ONLY — review only (default)</option>'
+        '<option value="TRADING_ENABLED"' + (" selected" if mode == "TRADING_ENABLED" else "") + '>TRADING_ENABLED — declare capability only</option>'
+        '</select><p class="muted">Saving never authorizes, arms, starts, or sends. Those remain separate LIVE actions.</p>'
+    )
+    emergency_checked = " checked" if guided_values.get("emergency_stop_enabled") == "yes" else ""
+    emergency_control = (
+        '<label class="check"><input type="checkbox" name="emergency_stop_enabled" value="yes"' + emergency_checked + '> '
+        'Enable the local emergency-stop/latch control. It must be enabled for this guided setup; emergency stop does not close broker positions.</label>'
+    )
+    account = dict(guided.get("account") or {})
+    fingerprint = str(guided.get("account_fingerprint") or "")
+    review_name = str(review.get("symbol") or broker_symbol)
+    review_controls = (
+        '<label class="check"><input type="checkbox" name="account_reviewed" value="yes"' + (" checked" if guided_values.get("account_reviewed") == "yes" else "") + '> '
+        'I reviewed the MT5-reported account' + (_e(" " + fingerprint) if fingerprint else "") + ' and broker server ' + _e(account.get("server") or "not available") + '.</label>'
+        '<label class="check"><input type="checkbox" name="broker_reviewed" value="yes"' + (" checked" if guided_values.get("broker_reviewed") == "yes" else "") + '> '
+        'I reviewed the MT5-reported ' + _e(review_name) + ' contract facts above.</label>'
+        '<label class="check"><input type="checkbox" name="costs_reviewed" value="yes"' + (" checked" if guided_values.get("costs_reviewed") == "yes" else "") + '> '
+        'I reviewed the unavailable/unreliable costs and explicitly accept the cost allowance I entered.</label>'
+    )
+    trading_checked = " checked" if guided_values.get("trading_enabled") == "yes" else ""
+    trading_control = (
+        '<label class="check"><input type="checkbox" name="trading_enabled" value="yes"' + trading_checked + '> '
+        'Explicitly enable trading capability in this saved profile. This is not LIVE authorization, arming, or Start.</label>'
+    )
+    missing_panel = (
+        '<section class="notice warn"><strong>Missing or invalid values — resolve together</strong>'
+        + _blockers(guided_blockers) + '</section>'
+        if guided_blockers else
+        '<p class="muted">All required values are present. The review checkboxes and execution choice still require your explicit confirmation.</p>'
+    )
+    guided_form = _form(
+        app,
+        "save-strategy",
+        symbol_control + "".join(form_rows) + emergency_control + review_controls + mode_control + trading_control + _button("Save guided setup"),
+    )
+    account_rows = ''.join(
+        '<div><dt>' + _e(label) + '</dt><dd>' + _e(value) + '</dd></div>'
+        for label, value in (
+            ("Broker server (MT5)", account.get("server") or "NOT REPORTED"),
+            ("Account fingerprint (MT5)", fingerprint or "NOT AVAILABLE"),
+            ("Account currency (MT5)", account.get("currency") or "NOT REPORTED"),
+            ("Leverage (MT5)", account.get("leverage") if account.get("leverage") is not None else "NOT REPORTED"),
+            ("Trade mode (MT5)", account.get("trade_mode") or "NOT REPORTED"),
+            ("Margin mode (MT5)", account.get("margin_mode") or "NOT REPORTED"),
+        )
+    )
     rules = ''.join(f'<li>{_e(item)}</li>' for item in strategy.get("rules") or ())
     blockers = _blockers(strategy.get("blockers"))
     outcome = dict(strategy.get("last_outcome") or {})
@@ -1408,18 +1778,21 @@ def _render_strategy(app: WorkstationApp, view: Mapping[str, Any]) -> str:
     return (
         '<section class="page-head"><p class="eyebrow">STARTER · TECHNICAL PATH ONLY</p>'
         '<h1>' + _e(strategy.get("name") or "AXIOM M1 Trend Starter") + '</h1>'
-        '<p>Performance is <strong>UNVALIDATED</strong>. This starter does not claim profitability. Attaching is read-only; review the broker facts below, then make only the operator choices in the setup flow.</p></section>'
+        '<p>Performance is <strong>UNVALIDATED</strong>. This starter does not claim profitability. Attaching is read-only; review the MT5 facts below, then complete the single guided form.</p></section>'
         '<section class="next-action"><span>NEXT CONCRETE ACTION</span><strong>' + _e(strategy.get("next_action") or "Review the configuration.") + '</strong><a class="text-link" href="/live">Open LIVE readiness →</a></section>'
+        '<section class="panel"><p class="eyebrow">ATTACHED ACCOUNT · READ ONLY</p><h2>Account and broker facts reported by MT5</h2><dl class="facts">' + account_rows + '</dl></section>'
         '<section class="panel"><p class="eyebrow">OPERATOR-INITIATED ATTACH · READ ONLY</p><h2>Broker-reported ' + _e(review.get("symbol") or strategy.get("broker_symbol") or "XAUUSD") + ' facts</h2>'
         '<p class="muted">Status: ' + _e(review.get("status") or "NOT REVIEWED") + ' · Current specification: ' + _e(review.get("spec_version") or "not available") + ' · Reviewed specification: ' + _e(review.get("reviewed_spec_version") or "not accepted") + '. These are MT5 metadata, not guaranteed future execution terms. Changed contract metadata requires a new explicit attach review.</p><dl class="facts">' + ''.join(fact_rows) + '</dl></section>'
         '<section class="panel"><p class="eyebrow">COST LIMITATIONS</p><h2>What MT5 cannot reliably report</h2><ul class="rules">' + costs + '</ul></section>'
         '<section class="grid two"><article class="panel"><p class="eyebrow">RULES & ASSUMPTIONS</p><h2>Three completed M1 bid bars</h2><ul class="rules">' + rules + '</ul>'
         '<p class="muted">Daily loss is scoped to this strategy magic and symbol, using broker deals plus open-position P&amp;L. It is not an account-wide loss guarantee. No cost allowance guarantees a maximum loss.</p></article></section>'
-        '<section class="panel"><p class="eyebrow">SHORT SETUP FLOW · REMAINING OPERATOR CHOICES</p><h2>Required values, purpose, and where to find them</h2><ol class="rules">' + ''.join(setup_rows) + '</ol>'
-        '<p class="muted">Broker contract, volume, stop-distance and other available metadata are read during attach; they are not manual setup inputs.</p></section>'
+        '<section class="panel"><p class="eyebrow">ONE GUIDED AXIOM FORM · NO JSON EDITS</p><h2>Complete every operator choice</h2>'
+        '<p class="muted">Broker contract, volume, stop-distance, account currency and leverage are read from MT5 when available; they are not manual setup inputs. Blank or invalid choices are listed together below. AXIOM never chooses risk limits or costs for you.</p>'
+        '<p class="muted">Guided operator-review binding: ' + _e("RECORDED for the current account and broker specification" if guided.get("operator_reviewed") else "REQUIRED — save this form after review") + '</p>'
+        + missing_panel + guided_form + '</section>'
         '<section class="grid two"><article class="panel"><p class="eyebrow">READINESS</p><h2>Resolve these blockers</h2>' + blockers + '</article>'
         '<article class="panel"><p class="eyebrow">LAST ACTIVITY</p><h2>Signal</h2><p>' + _e(signal_text) + '</p><h2>Order outcome</h2><p>' + _e(outcome_text) + '</p></article></section>'
-        '<section class="panel"><p class="eyebrow">VALIDATION</p><p>Manual broker-demo validation steps are in <code>docs/STARTER_STRATEGY.md</code>. Automated rejection, attach and drift tests use only FakeMT5.</p></section>'
+        '<section class="panel"><p class="eyebrow">VALIDATION</p><p>The straightforward broker-demo path is in <code>docs/STARTER_STRATEGY.md</code>. Automated rejection, attach and drift tests use only FakeMT5.</p></section>'
     )
 
 
@@ -1459,7 +1832,7 @@ def _render_document(app: WorkstationApp, title: str, page: str, feedback: Mappi
 
 
 _STYLES = r'''
-:root{--bg:#081018;--surface:#101b27;--surface2:#152334;--line:#273b4f;--text:#edf3f9;--muted:#9db0c4;--accent:#44d7a8;--amber:#f6bd60;--danger:#ff6b73;--blue:#77b7ff;font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--text);background:var(--bg)}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 90% 0,#14283d 0,transparent 35rem),var(--bg);font-size:15px;line-height:1.5}.app{min-height:100vh;display:grid;grid-template-columns:252px minmax(0,1fr)}aside{border-right:1px solid var(--line);padding:25px 16px;background:rgba(7,14,22,.82);display:flex;flex-direction:column;gap:32px}.brand{display:grid;grid-template-columns:36px auto;column-gap:10px;align-items:center;color:var(--text);text-decoration:none;letter-spacing:.07em}.brand span{grid-row:span 2;width:34px;height:34px;display:grid;place-items:center;background:var(--accent);color:#07221b;font-weight:900;border-radius:9px}.brand b{font-size:17px}.brand small{font-size:9px;color:var(--muted);font-weight:700}nav{display:grid;gap:5px}nav a{padding:10px 12px;border-radius:8px;color:var(--muted);font-weight:650;text-decoration:none}nav a:hover,nav a.active{background:var(--surface2);color:var(--text)}.side-note{margin-top:auto;border:1px solid var(--line);padding:14px;border-radius:10px;display:grid;gap:3px;background:var(--surface)}.side-note span,.eyebrow,.crumb{color:var(--muted);font-size:10px;font-weight:800;letter-spacing:.1em;text-transform:uppercase}.side-note strong{font-size:12px;margin-bottom:8px;color:var(--accent)}main{width:min(1320px,100%);padding:0 42px 52px;margin:0 auto}.topbar{height:75px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;margin-bottom:34px}.top-actions{display:flex;align-items:center;gap:18px}.top-actions a,.text-link{color:var(--blue);text-decoration:none;font-weight:700}.action-form{margin:14px 0}.top-actions .action-form{margin:0}.button{border:0;border-radius:8px;padding:10px 14px;background:var(--accent);color:#06231b;font-weight:800;cursor:pointer;font:inherit}.button:hover{filter:brightness(1.08)}.button.secondary{background:var(--blue);color:#071a2d}.button.quiet,.button.top-quiet{background:transparent;color:var(--muted);border:1px solid var(--line)}.button.danger{background:var(--danger);color:#2b0810}.button.top-quiet{padding:7px 10px;font-size:12px}.hero{display:flex;justify-content:space-between;align-items:stretch;gap:24px;padding:38px;border:1px solid #295168;border-radius:16px;background:linear-gradient(120deg,#0f2434,#102136 62%,#163748)}h1{font-size:clamp(29px,4vw,46px);letter-spacing:-.045em;line-height:1.08;margin:8px 0 15px;max-width:760px}h2{font-size:20px;letter-spacing:-.025em;margin:4px 0 9px}.hero p,.page-head>p{max-width:800px;color:#c8d6e3;margin:0}.hero-status{min-width:240px;display:grid;align-content:center;border-left:1px solid rgba(255,255,255,.15);padding-left:26px}.hero-status span,.state-banner span{font-size:10px;color:var(--muted);font-weight:800;text-transform:uppercase;letter-spacing:.09em}.hero-status strong{font-size:24px;color:var(--accent);margin:4px 0}.hero-status small{color:var(--muted)}.stage-list{display:grid;gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:27px 0}.stage{background:var(--surface);padding:16px 18px;color:var(--text);text-decoration:none;display:grid;grid-template-columns:37px 1fr auto;align-items:center;gap:14px}.stage:hover{background:var(--surface2)}.stage-no{width:29px;height:29px;border:1px solid var(--line);border-radius:50%;display:grid;place-items:center;color:var(--muted);font-size:12px;font-weight:800}.stage.complete .stage-no{background:var(--accent);color:#09251e;border-color:var(--accent)}.stage small{display:block;color:var(--muted);margin-top:2px}.stage em{font-style:normal;font-size:11px;font-weight:800;color:var(--amber)}.stage.complete em{color:var(--accent)}.grid{display:grid;gap:18px;margin:24px 0}.grid.two{grid-template-columns:repeat(2,minmax(0,1fr))}.grid.three{grid-template-columns:repeat(3,minmax(0,1fr))}.panel{background:rgba(16,27,39,.9);border:1px solid var(--line);border-radius:12px;padding:23px}.panel.wide{min-width:0}.page-head{margin-bottom:24px}.state-banner{border:1px solid #31526c;background:#0d1c2a;border-radius:10px;display:grid;grid-template-columns:repeat(3,1fr);padding:15px 20px;gap:14px}.state-banner strong{display:block;margin-top:3px;color:var(--accent);font-size:16px}.facts{display:grid;gap:10px;margin:16px 0}.facts div{display:flex;justify-content:space-between;gap:16px;padding-bottom:9px;border-bottom:1px solid rgba(157,176,196,.15)}.facts dt{color:var(--muted)}.facts dd{margin:0;text-align:right;font-weight:700;overflow-wrap:anywhere}.terminal-list,.blockers,.activity{list-style:none;padding:0;margin:16px 0}.terminal{display:flex;justify-content:space-between;align-items:center;gap:15px;border-top:1px solid rgba(157,176,196,.14);padding:13px 0}.terminal:first-child{border-top:0}.terminal small{display:block;color:var(--muted)}.terminal .action-form{margin:0}.terminal.selected strong{color:var(--accent)}.unavailable,.muted,.empty{color:var(--muted)}.blockers li{border-left:3px solid var(--amber);background:#201f1a;padding:10px 12px;margin:8px 0}.blockers strong{display:block;font-size:12px;color:var(--amber)}.blockers span,.blockers small{display:block;margin-top:3px}.blockers small{color:var(--muted)}label{display:grid;gap:6px;margin:11px 0;font-weight:700;font-size:13px}input{border:1px solid var(--line);background:#071018;color:var(--text);border-radius:7px;padding:10px;font:inherit;width:100%}.check{display:flex;align-items:flex-start;gap:9px;font-weight:500;color:#c9d7e4}.check input{width:auto;margin-top:4px}.next-action{display:flex;flex-direction:column;gap:5px;border:1px solid #31526c;border-left:4px solid var(--accent);background:#0d1c2a;padding:15px 18px;border-radius:10px;margin:24px 0}.next-action span{font-size:10px;font-weight:800;letter-spacing:.1em;color:var(--muted)}.next-action strong{font-size:16px}.next-action a{align-self:flex-start;margin-top:5px}.emergency-panel{display:flex;justify-content:space-between;gap:20px;align-items:center;border:1px solid #6b3540;background:#251419;padding:16px 20px;border-radius:10px;margin:18px 0}.emergency-panel h2{margin:3px 0}.emergency-panel p{margin:0;color:#d8c3c7}.emergency-panel .action-form{margin:0 0 8px}.rules{padding-left:20px;color:#c8d6e3}.rules li{margin:9px 0}code{color:var(--blue);overflow-wrap:anywhere}.notice{border:1px solid var(--line);border-left:4px solid var(--blue);background:var(--surface);padding:12px 16px;margin-bottom:21px;border-radius:8px}.notice p{margin:3px 0 0}.notice.warn{border-left-color:var(--amber)}.notice.error{border-left-color:var(--danger)}.step-card{display:flex;flex-direction:column}.step-card .action-form:last-child{margin-top:auto}.activity li{display:flex;gap:15px;padding:12px 0;border-bottom:1px solid rgba(157,176,196,.15)}.activity span{color:var(--muted);font-size:12px;min-width:90px}@media(max-width:900px){.app{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line);padding:15px;gap:15px}.brand{width:max-content}nav{grid-template-columns:repeat(5,1fr);overflow:auto}.side-note{display:none}main{padding:0 18px 35px}.hero{padding:26px;display:block}.hero-status{margin-top:25px;border-left:0;border-top:1px solid rgba(255,255,255,.15);padding:18px 0 0}.grid.two,.grid.three{grid-template-columns:1fr}.state-banner{grid-template-columns:1fr}.topbar{margin-bottom:23px}.terminal{align-items:flex-start;flex-direction:column}}@media(max-width:560px){nav a{font-size:12px;padding:7px}.topbar{height:auto;padding:15px 0;gap:12px}.top-actions{gap:9px}.stage{grid-template-columns:30px 1fr}.stage em{display:none}.facts div{display:block}.facts dd{text-align:left;margin-top:2px}}
+:root{--bg:#081018;--surface:#101b27;--surface2:#152334;--line:#273b4f;--text:#edf3f9;--muted:#9db0c4;--accent:#44d7a8;--amber:#f6bd60;--danger:#ff6b73;--blue:#77b7ff;font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--text);background:var(--bg)}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 90% 0,#14283d 0,transparent 35rem),var(--bg);font-size:15px;line-height:1.5}.app{min-height:100vh;display:grid;grid-template-columns:252px minmax(0,1fr)}aside{border-right:1px solid var(--line);padding:25px 16px;background:rgba(7,14,22,.82);display:flex;flex-direction:column;gap:32px}.brand{display:grid;grid-template-columns:36px auto;column-gap:10px;align-items:center;color:var(--text);text-decoration:none;letter-spacing:.07em}.brand span{grid-row:span 2;width:34px;height:34px;display:grid;place-items:center;background:var(--accent);color:#07221b;font-weight:900;border-radius:9px}.brand b{font-size:17px}.brand small{font-size:9px;color:var(--muted);font-weight:700}nav{display:grid;gap:5px}nav a{padding:10px 12px;border-radius:8px;color:var(--muted);font-weight:650;text-decoration:none}nav a:hover,nav a.active{background:var(--surface2);color:var(--text)}.side-note{margin-top:auto;border:1px solid var(--line);padding:14px;border-radius:10px;display:grid;gap:3px;background:var(--surface)}.side-note span,.eyebrow,.crumb{color:var(--muted);font-size:10px;font-weight:800;letter-spacing:.1em;text-transform:uppercase}.side-note strong{font-size:12px;margin-bottom:8px;color:var(--accent)}main{width:min(1320px,100%);padding:0 42px 52px;margin:0 auto}.topbar{height:75px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;margin-bottom:34px}.top-actions{display:flex;align-items:center;gap:18px}.top-actions a,.text-link{color:var(--blue);text-decoration:none;font-weight:700}.action-form{margin:14px 0}.top-actions .action-form{margin:0}.button{border:0;border-radius:8px;padding:10px 14px;background:var(--accent);color:#06231b;font-weight:800;cursor:pointer;font:inherit}.button:hover{filter:brightness(1.08)}.button.secondary{background:var(--blue);color:#071a2d}.button.quiet,.button.top-quiet{background:transparent;color:var(--muted);border:1px solid var(--line)}.button.danger{background:var(--danger);color:#2b0810}.button.top-quiet{padding:7px 10px;font-size:12px}.hero{display:flex;justify-content:space-between;align-items:stretch;gap:24px;padding:38px;border:1px solid #295168;border-radius:16px;background:linear-gradient(120deg,#0f2434,#102136 62%,#163748)}h1{font-size:clamp(29px,4vw,46px);letter-spacing:-.045em;line-height:1.08;margin:8px 0 15px;max-width:760px}h2{font-size:20px;letter-spacing:-.025em;margin:4px 0 9px}.hero p,.page-head>p{max-width:800px;color:#c8d6e3;margin:0}.hero-status{min-width:240px;display:grid;align-content:center;border-left:1px solid rgba(255,255,255,.15);padding-left:26px}.hero-status span,.state-banner span{font-size:10px;color:var(--muted);font-weight:800;text-transform:uppercase;letter-spacing:.09em}.hero-status strong{font-size:24px;color:var(--accent);margin:4px 0}.hero-status small{color:var(--muted)}.stage-list{display:grid;gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:27px 0}.stage{background:var(--surface);padding:16px 18px;color:var(--text);text-decoration:none;display:grid;grid-template-columns:37px 1fr auto;align-items:center;gap:14px}.stage:hover{background:var(--surface2)}.stage-no{width:29px;height:29px;border:1px solid var(--line);border-radius:50%;display:grid;place-items:center;color:var(--muted);font-size:12px;font-weight:800}.stage.complete .stage-no{background:var(--accent);color:#09251e;border-color:var(--accent)}.stage small{display:block;color:var(--muted);margin-top:2px}.stage em{font-style:normal;font-size:11px;font-weight:800;color:var(--amber)}.stage.complete em{color:var(--accent)}.grid{display:grid;gap:18px;margin:24px 0}.grid.two{grid-template-columns:repeat(2,minmax(0,1fr))}.grid.three{grid-template-columns:repeat(3,minmax(0,1fr))}.panel{background:rgba(16,27,39,.9);border:1px solid var(--line);border-radius:12px;padding:23px}.panel.wide{min-width:0}.page-head{margin-bottom:24px}.state-banner{border:1px solid #31526c;background:#0d1c2a;border-radius:10px;display:grid;grid-template-columns:repeat(3,1fr);padding:15px 20px;gap:14px}.state-banner strong{display:block;margin-top:3px;color:var(--accent);font-size:16px}.facts{display:grid;gap:10px;margin:16px 0}.facts div{display:flex;justify-content:space-between;gap:16px;padding-bottom:9px;border-bottom:1px solid rgba(157,176,196,.15)}.facts dt{color:var(--muted)}.facts dd{margin:0;text-align:right;font-weight:700;overflow-wrap:anywhere}.terminal-list,.blockers,.activity{list-style:none;padding:0;margin:16px 0}.terminal{display:flex;justify-content:space-between;align-items:center;gap:15px;border-top:1px solid rgba(157,176,196,.14);padding:13px 0}.terminal:first-child{border-top:0}.terminal small{display:block;color:var(--muted)}.terminal .action-form{margin:0}.terminal.selected strong{color:var(--accent)}.unavailable,.muted,.empty{color:var(--muted)}.blockers li{border-left:3px solid var(--amber);background:#201f1a;padding:10px 12px;margin:8px 0}.blockers strong{display:block;font-size:12px;color:var(--amber)}.blockers span,.blockers small{display:block;margin-top:3px}.blockers small{color:var(--muted)}label{display:grid;gap:6px;margin:11px 0;font-weight:700;font-size:13px}input,select{border:1px solid var(--line);background:#071018;color:var(--text);border-radius:7px;padding:10px;font:inherit;width:100%}.guided-field{margin:18px 0;padding-bottom:14px;border-bottom:1px solid rgba(157,176,196,.14)}.guided-field p{margin:4px 0}.check{display:flex;align-items:flex-start;gap:9px;font-weight:500;color:#c9d7e4}.check input{width:auto;margin-top:4px}.next-action{display:flex;flex-direction:column;gap:5px;border:1px solid #31526c;border-left:4px solid var(--accent);background:#0d1c2a;padding:15px 18px;border-radius:10px;margin:24px 0}.next-action span{font-size:10px;font-weight:800;letter-spacing:.1em;color:var(--muted)}.next-action strong{font-size:16px}.next-action a{align-self:flex-start;margin-top:5px}.emergency-panel{display:flex;justify-content:space-between;gap:20px;align-items:center;border:1px solid #6b3540;background:#251419;padding:16px 20px;border-radius:10px;margin:18px 0}.emergency-panel h2{margin:3px 0}.emergency-panel p{margin:0;color:#d8c3c7}.emergency-panel .action-form{margin:0 0 8px}.rules{padding-left:20px;color:#c8d6e3}.rules li{margin:9px 0}code{color:var(--blue);overflow-wrap:anywhere}.notice{border:1px solid var(--line);border-left:4px solid var(--blue);background:var(--surface);padding:12px 16px;margin-bottom:21px;border-radius:8px}.notice p{margin:3px 0 0}.notice.warn{border-left-color:var(--amber)}.notice.error{border-left-color:var(--danger)}.step-card{display:flex;flex-direction:column}.step-card .action-form:last-child{margin-top:auto}.activity li{display:flex;gap:15px;padding:12px 0;border-bottom:1px solid rgba(157,176,196,.15)}.activity span{color:var(--muted);font-size:12px;min-width:90px}@media(max-width:900px){.app{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line);padding:15px;gap:15px}.brand{width:max-content}nav{grid-template-columns:repeat(5,1fr);overflow:auto}.side-note{display:none}main{padding:0 18px 35px}.hero{padding:26px;display:block}.hero-status{margin-top:25px;border-left:0;border-top:1px solid rgba(255,255,255,.15);padding:18px 0 0}.grid.two,.grid.three{grid-template-columns:1fr}.state-banner{grid-template-columns:1fr}.topbar{margin-bottom:23px}.terminal{align-items:flex-start;flex-direction:column}}@media(max-width:560px){nav a{font-size:12px;padding:7px}.topbar{height:auto;padding:15px 0;gap:12px}.top-actions{gap:9px}.stage{grid-template-columns:30px 1fr}.stage em{display:none}.facts div{display:block}.facts dd{text-align:left;margin-top:2px}}
 '''
 
 
@@ -1515,7 +1888,11 @@ class _Handler(BaseHTTPRequestHandler):
         if int(status) in (HTTPStatus.SEE_OTHER, HTTPStatus.FOUND):
             self._send(status, headers={"Location": path})
             return
-        self._html(status, _render_document(self.server.app, "Action refused", "unavailable", {"tone": "error", "message": message}))
+        route = GET_ROUTES.get(path)
+        if route is not None:
+            self._html(status, _render_document(self.server.app, "Action refused", route[0], {"tone": "error", "message": message}))
+        else:
+            self._html(status, _render_document(self.server.app, "Action refused", "unavailable", {"tone": "error", "message": message}))
 
     def do_PUT(self) -> None:  # noqa: N802
         self._method_not_allowed()

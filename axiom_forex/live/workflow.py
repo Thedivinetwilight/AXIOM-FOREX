@@ -290,7 +290,7 @@ class LiveExecutionWorkflow:
                 ReadinessBlocker(
                     "mt5_trading_not_enabled",
                     "The local profile is not marked trading-enabled, so AXIOM will not arm LIVE execution.",
-                    "Open Strategy, review the explicit risk fields, and set mode=TRADING_ENABLED in the local profile only after approval; then restart and reconnect. This workstation never changes the account or profile mode for you.",
+                    "Open Strategy, complete the guided form, review the attached account and MT5 broker facts, and explicitly enable trading there after approval. Authorization, arming, and Start remain separate actions.",
                 )
             )
         if status.get("unresolved_orders"):

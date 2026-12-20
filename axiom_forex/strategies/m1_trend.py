@@ -12,8 +12,8 @@ The strategy is deliberately small and boring:
 
 There is no take-profit rule and no automatic position closing.  The strategy
 is a technical starter, not a validated or profitable system.  All risk values
-come from the non-secret local profile; blank values are blockers, never zero
-or safe defaults.
+come from the guided Strategy form saved in the non-secret local profile;
+blank values are blockers, never zero or safe defaults.
 """
 
 from __future__ import annotations
@@ -82,7 +82,7 @@ def _decimal_field(
             _blocker(
                 f"strategy_missing_{name}",
                 f"{name} is not configured.",
-                f"Set {name} explicitly in mt5_settings.local.json; AXIOM will not choose a limit.",
+                f"Enter {name} explicitly in the Strategy guided form; AXIOM will not choose a limit.",
             )
         )
         return None
@@ -92,7 +92,7 @@ def _decimal_field(
             _blocker(
                 f"strategy_invalid_{name}",
                 f"{name} is not a finite decimal.",
-                f"Replace {name} with an explicit decimal value in the local profile.",
+                f"Correct {name} with an explicit decimal value in the Strategy guided form.",
             )
         )
         return None
@@ -117,7 +117,7 @@ def load_starter_config(settings: MT5Settings) -> tuple[StarterRiskConfig | None
             _blocker(
                 "strategy_missing_broker_symbol",
                 "The exact MT5 broker symbol is not configured.",
-                "Set broker_symbol to the exact symbol shown in MT5 Market Watch; AXIOM will not guess it.",
+                "Use the exact XAUUSD symbol shown in MT5 Market Watch; AXIOM will not guess or substitute it.",
             )
         )
     order_volume = _decimal_field(settings.order_volume, "order_volume", errors)
@@ -134,7 +134,7 @@ def load_starter_config(settings: MT5Settings) -> tuple[StarterRiskConfig | None
             _blocker(
                 "strategy_missing_max_open_positions",
                 "max_open_positions is not configured.",
-                "Set max_open_positions explicitly; AXIOM will not choose a position limit.",
+                "Enter max_open_positions explicitly in the Strategy guided form; AXIOM will not choose a position limit.",
             )
         )
     else:
@@ -144,7 +144,7 @@ def load_starter_config(settings: MT5Settings) -> tuple[StarterRiskConfig | None
                 _blocker(
                     "strategy_invalid_max_open_positions",
                     "max_open_positions must be a positive whole number.",
-                    "Set max_open_positions to a positive whole number in the local profile.",
+                    "Enter max_open_positions as a positive whole number in the Strategy guided form.",
                 )
             )
         else:
@@ -155,7 +155,7 @@ def load_starter_config(settings: MT5Settings) -> tuple[StarterRiskConfig | None
             _blocker(
                 "strategy_emergency_stop_required",
                 "The starter emergency stop is not enabled.",
-                "Set emergency_stop_enabled=true explicitly after reviewing the emergency-stop behaviour.",
+                "Enable the emergency stop in the Strategy guided form after reviewing its behaviour.",
             )
         )
     stop_distance = settings.stop_distance_for(STARTER_PAIR)
@@ -319,6 +319,11 @@ class StarterStrategyWorker:
         self._review_baseline_established = False
         self._review_baseline_valid = False
         self._reviewed_spec_version = ""
+        #: Operator review is deliberately not a profile/JSON field. It is bound
+        # in memory to the current account fingerprint and broker specification
+        # only after the guided form has been reviewed and saved.
+        self._operator_review_fingerprint = ""
+        self._operator_review_spec_version = ""
         self._running = False
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -341,12 +346,21 @@ class StarterStrategyWorker:
             and not self.emergency_reason
             and self.config is not None
             and self.broker_review.valid
+            and self.operator_review_valid
             and self.spec is not None
             and self.spec.validate().valid
         )
 
     def readiness_blockers(self) -> tuple[dict[str, str], ...]:
         blockers = list(self._config_blockers) + list(self.broker_review.blockers)
+        if not self.operator_review_valid:
+            blockers.append(
+                _blocker(
+                    "strategy_operator_review_required",
+                    "The guided account and broker review has not been recorded for this worker.",
+                    "Complete and save the Strategy guided form after reviewing the current MT5 facts; execution remains blocked.",
+                )
+            )
         if self.emergency_reason:
             blockers.append(
                 _blocker(
@@ -364,6 +378,49 @@ class StarterStrategyWorker:
         if not self._review_baseline_valid and view.get("status") == "REVIEWED":
             view["status"] = "ATTACH_REVIEW_REQUIRED"
         return view
+
+    @property
+    def operator_review_valid(self) -> bool:
+        """Whether the current account and contract have an explicit review."""
+
+        if not self._operator_review_fingerprint or not self._operator_review_spec_version:
+            return False
+        if not self._review_baseline_valid or not self.broker_review.valid:
+            return False
+        if self.broker_review.spec_version != self._operator_review_spec_version:
+            return False
+        try:
+            fingerprint = self.workflow.account_fingerprint()
+        except Exception:
+            return False
+        return bool(fingerprint) and fingerprint == self._operator_review_fingerprint
+
+    def mark_operator_reviewed(self, *, account_fingerprint: str = "") -> dict[str, Any]:
+        """Bind the guided review to fresh account and broker facts.
+
+        This method is called by the workstation only after the guided form's
+        review checkboxes and fresh MT5 recheck have succeeded. It does not
+        authorize, arm, start, or send, and it cannot be set by editing JSON.
+        """
+
+        review = self.refresh_broker_review()
+        if review.get("status") != "REVIEWED" or review.get("attach_review_required"):
+            return {"ok": False, "reason": "strategy_broker_attach_review_required"}
+        try:
+            actual = str(account_fingerprint or self.workflow.account_fingerprint() or "").strip()
+        except Exception:
+            actual = ""
+        supplied = str(account_fingerprint or "").strip()
+        if not actual or (supplied and supplied != actual):
+            return {"ok": False, "reason": "strategy_account_identity_changed"}
+        self._operator_review_fingerprint = actual
+        self._operator_review_spec_version = self.broker_review.spec_version
+        return {
+            "ok": True,
+            "reviewed": True,
+            "account_fingerprint": actual,
+            "spec_version": self._operator_review_spec_version,
+        }
 
     @staticmethod
     def _with_review_blocker(review: SymbolReview, blocker: dict[str, str]) -> SymbolReview:
@@ -426,6 +483,11 @@ class StarterStrategyWorker:
                         "Review the new facts and reconnect LIVE from Setup; AXIOM will not silently adopt them.",
                     ),
                 )
+            if attach or not review.valid:
+                # A new attach or an invalid/changed snapshot invalidates the
+                # prior operator review. It must be explicitly recorded again.
+                self._operator_review_fingerprint = ""
+                self._operator_review_spec_version = ""
             self.broker_review = review
             self.spec = review.spec
             return self._review_view()
@@ -448,6 +510,8 @@ class StarterStrategyWorker:
                 return {"started": False, "reason": "strategy_broker_review_incomplete"}
             if self.config is None:
                 return {"started": False, "reason": "strategy_configuration_incomplete"}
+            if not self.operator_review_valid:
+                return {"started": False, "reason": "strategy_operator_review_required"}
             if self._running:
                 return {"started": True, "reason": "already_running"}
             self._stop_event.clear()
@@ -867,6 +931,11 @@ class StarterStrategyWorker:
                 "name": STRATEGY_NAME,
                 "performance_status": self.performance_status,
                 "running": self.running,
+                "operator_reviewed": self.operator_review_valid,
+                "operator_review": {
+                    "account_fingerprint": self._operator_review_fingerprint if self.operator_review_valid else "",
+                    "spec_version": self._operator_review_spec_version if self.operator_review_valid else "",
+                },
                 "broker_symbol": self.settings.broker_symbol,
                 "pair": self.broker_review.pair or (self.spec.canonical_pair if self.spec is not None else ""),
                 "broker_review": self._review_view(),

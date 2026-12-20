@@ -1,14 +1,15 @@
 """Non-secret local MetaTrader 5 connection profile.
 
-The LIVE workstation uses this file only to remember the selected terminal path
-and the exact server/account identity previously confirmed from that terminal.
-It is not an authentication profile: AXIOM never accepts a password, reads a
-vault, calls ``MT5.login()``, starts MT5, or switches accounts.
+The LIVE workstation uses this file to remember the selected terminal path,
+the exact server/account identity previously confirmed from that terminal, and
+operator choices entered through the guided Strategy form. It is not an
+authentication profile: AXIOM never accepts a password, reads a vault, calls
+``MT5.login()``, starts MT5, or switches accounts.
 
-Settings are deliberately narrow and atomically written only after the Setup
-read/confirm flow has revalidated the selected already-running process. A
-credential-shaped field in an existing document is refused but never removed or
-mutated by this module.
+Settings are atomically written only after the Setup read/confirm flow or the
+connected guided-form flow has revalidated the selected already-running
+process. A credential-shaped field in an existing document is refused but never
+removed or mutated by this module.
 """
 
 from __future__ import annotations
