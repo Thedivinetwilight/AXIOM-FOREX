@@ -6,9 +6,11 @@ already running and signed in::
     py -m axiom_forex.workstation.launch
 
 The workstation never asks for a broker password, invokes ``MT5.login``, starts
-a terminal, changes its account, or sends an order on launch.  Setup selects an
-existing process, attaches to its existing session, shows a masked identity, and
-requires an explicit confirmation before saving a non-secret local profile.
+a terminal, changes its account, or sends an order on launch.  A saved profile
+may be attached read-only at launch to refresh account and XAUUSD facts; this
+does not authorize, arm, start, or send.  Setup selects an existing process,
+attaches to its existing session, shows a masked identity, and requires an
+explicit confirmation before saving a non-secret local profile.
 """
 
 from __future__ import annotations
@@ -24,10 +26,12 @@ from ..database.audit import DurableAuditLog
 from ..database.threaded import ThreadLocalRepository
 from ..live import LiveExecutionWorkflow
 from ..brokers.mt5 import make_mt5_adapter
+from ..brokers.mt5.terminals import discovery_report, resolve as resolve_terminal_choice
 from ..strategies.m1_trend import StarterStrategyWorker
 from .app import WorkstationApp, make_server
 from .probes import probe_environment
-from .session import ObservationSession, locked_session, session_from_settings
+from .review_binding import saved_review_state
+from .session import ConnectionRefused, MT5ObservationSource, ObservationSession, locked_session, session_from_settings
 from .setup import SetupWizard
 
 DEFAULT_PORT = 8765
@@ -96,6 +100,84 @@ def _build_session(*, settings: MT5Settings | None, failure: str) -> Observation
     if settings is None:
         return _locked(failure or "no_settings_document")
     return session_from_settings(settings)
+
+
+def _launch_review(
+    *, attempted: bool = True, facts_match: bool = False, reason: str = "", account: Any = None, spec_version: str = ""
+) -> dict[str, Any]:
+    """Redacted launch facts; this record never contains terminal paths or logins."""
+
+    return {
+        "attempted": bool(attempted),
+        "facts_match": bool(facts_match),
+        "reason": str(reason or ""),
+        "account": dict(account or {}),
+        "spec_version": str(spec_version or ""),
+    }
+
+
+def refresh_launch(app: WorkstationApp) -> None:
+    """Refresh a saved profile read-only before serving the workstation.
+
+    The saved path must identify exactly one already-running terminal.  The
+    normal observation session and existing adapter perform all identity and
+    symbol checks.  This function stops after attachment/review: it never
+    authorizes, arms, starts the worker, or sends an order.
+    """
+
+    settings = app.settings
+    if settings is None:
+        return
+    app.launch_refresh_attempted = True
+    app.launch_review = _launch_review(reason="launch_refresh_incomplete")
+    try:
+        session = app.wizard.session
+        source = session.source
+        if not isinstance(source, MT5ObservationSource):
+            raise ConnectionRefused("mt5_launch_attach_unavailable")
+        report = discovery_report(
+            configured_path=str(settings.terminal_path),
+            process_lister=getattr(source, "process_lister", None),
+            title_lookup=getattr(source, "title_lookup", None),
+        )
+        errors = tuple(report.get("errors") or ())
+        if errors:
+            first = errors[0]
+            raise ConnectionRefused(str(getattr(first, "reason", "mt5_terminal_probe_failed")))
+        choice = resolve_terminal_choice(tuple(report["candidates"]), str(settings.terminal_path))
+        if choice is None:
+            raise ConnectionRefused("mt5_terminal_not_running")
+        source.select_terminal(f"{choice.path_key}#{int(choice.pid)}")
+        observed = session.connect()
+        if not observed.get("connected"):
+            error = dict(observed.get("error") or {})
+            raise ConnectionRefused(str(error.get("reason") or "mt5_launch_attach_failed"))
+        live = app.live
+        if live is None:
+            raise ConnectionRefused("live_adapter_unavailable")
+        attached = live.connect()
+        attached_view = attached.view() if hasattr(attached, "view") else {}
+        if not attached_view.get("ok", False):
+            raise ConnectionRefused(str(attached_view.get("reason") or "live_adapter_connect_refused"))
+        worker = getattr(live, "session", None)
+        review = worker.view().get("broker_review", {}) if worker is not None and hasattr(worker, "view") else {}
+        matches = bool(
+            saved_review_state(settings) == "ready"
+            and worker is not None
+            and bool(getattr(worker, "operator_review_valid", False))
+            and review.get("status") == "REVIEWED"
+        )
+        snapshot = dict(session.view().get("snapshot") or {})
+        app.launch_review = _launch_review(
+            facts_match=matches,
+            reason="matched" if matches else "review_required",
+            account=snapshot.get("account") or {},
+            spec_version=str(review.get("spec_version") or ""),
+        )
+    except Exception as exc:
+        reason = str(getattr(exc, "reason", "") or "mt5_launch_refresh_failed")
+        app.launch_review = _launch_review(reason=reason)
+        app._log(f"launch refresh blocked: {reason}")
 
 
 def _selection_binding(session: ObservationSession) -> dict[str, Any] | None:
@@ -209,11 +291,16 @@ def main(argv: list[str] | None = None) -> int:
         settings_path=settings_path,
     )
     app.live = _build_live_workflow(app, settings, settings_path)
+    refresh_launch(app)
 
     def rebuild_after_profile_save(profile: MT5Settings) -> None:
         app.live = _build_live_workflow(app, profile, settings_path)
         app.settings = profile
         app.settings_reason = ""
+        # A newly saved profile has just been reviewed in this process.  Keep
+        # the established separate-control flow until the next launch refresh.
+        app.launch_refresh_attempted = False
+        app.launch_review = {}
         app.wizard.environment = probe_environment(
             settings=profile,
             settings_path=None,

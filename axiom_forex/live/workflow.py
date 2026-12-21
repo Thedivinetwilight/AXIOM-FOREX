@@ -7,10 +7,12 @@ small and explicit:
 
 ``attached`` -> ``authorized`` -> ``armed`` -> ``running``
 
-Each transition is an operator action.  Attaching and authorizing cannot submit
-an order; arming asks the adapter to validate the terminal/account but still
-sends nothing; only a separately started, injected execution session can submit
-through the adapter.  No session is constructed automatically.
+Authorization, arming, and Start are operator actions.  Attaching may be a
+read-only saved-profile launch refresh; it cannot authorize or submit an order.
+Authorization cannot submit an order; arming asks the adapter to validate the
+terminal/account but still sends nothing; only a separately started, injected
+execution session can submit through the adapter.  No session is constructed
+automatically.
 """
 
 from __future__ import annotations
@@ -431,8 +433,12 @@ class LiveExecutionWorkflow:
 
     # -- explicit transitions ------------------------------------------
 
-    def connect(self) -> WorkflowResult:
+    def connect(self, *, reuse_saved_review: bool = True) -> WorkflowResult:
         """Adopt the already-attached observation terminal; never sends an order.
+
+        ``reuse_saved_review`` controls only whether a complete persisted guided
+        review may be validated against this attach.  It never changes the
+        authorization, arming, or execution state machine.
 
         The adapter's own attach-only checks require the selected observation
         session to be present. This is intentionally separate from authorization
@@ -465,7 +471,12 @@ class LiveExecutionWorkflow:
         refresh = getattr(self.session, "refresh_broker_review", None)
         if callable(begin) or callable(refresh):
             try:
-                review = begin() if callable(begin) else refresh()
+                if callable(begin) and not reuse_saved_review:
+                    review = begin(reuse_saved_review=False)
+                else:
+                    # The stock worker defaults to saved-review reuse.  Keep
+                    # the original no-argument hook for embedding workers.
+                    review = begin() if callable(begin) else refresh()
                 if isinstance(review, Mapping) and review.get("blockers"):
                     first = review["blockers"][0]
                     if isinstance(first, Mapping):

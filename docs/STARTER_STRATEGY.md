@@ -143,10 +143,14 @@ capability, select `TRADING_ENABLED`, explicitly tick the trading-enablement
 choice, and complete the account, broker-fact, and cost review checkboxes.
 Saving that declaration only updates the non-secret profile through AXIOM's
 safe retirement/rebuild/attach path. It does **not** authorize LIVE, arm the
-adapter, start the worker, or send an order. Those remain three separate LIVE
-actions. The operator-review binding is process-local and tied to the current
-account fingerprint and broker specification; restarting AXIOM or loading a
-manual profile starts unreviewed and requires the guided review again.
+adapter, start the worker, or send an order. The guided review also saves a
+non-secret binding to the current account facts and broker specification.
+On a later launch AXIOM refreshes those facts read-only; when they match, the
+LIVE page shows the saved summary and one **Start LIVE** action. That button is
+the explicit authorization/arming/Start confirmation and still passes through
+all existing readiness, gate, router, and order checks. The separate LIVE
+controls remain available. A missing, incomplete, or changed binding requires
+the guided review again; loading a manual profile never restores authority.
 
 ## Broker-demo validation
 
@@ -165,9 +169,10 @@ start MT5, or send an order during Setup or while saving the guided form.
    explicitly tick trading enablement, and save again after reviewing the
    current facts. AXIOM retires prior authority, disconnects, rebuilds, and
    reattaches; this still does not authorize, arm, start, or send.
-4. Open **LIVE readiness**. Authorize the displayed account fingerprint, arm
-   after the separate review confirmation, and press **Start execution** as
-   three separate actions.
+4. Open **LIVE readiness**. On a later matching launch, use the single
+   **Start LIVE** action, or use the separate authorize, arm, and **Start
+   execution** controls. Both paths require the same fresh account, symbol,
+   readiness, authorization, arming, gate, and router checks.
 5. Watch **Strategy** for a signal and order outcome, then inspect the demo
    position in MT5. Confirm requested volume, symbol, side, and broker-side
    stop loss. Stop and disarm with **Stop and disarm** when finished.
@@ -176,7 +181,7 @@ start MT5, or send an order during Setup or while saving the guided form.
    existing broker position; handle that position deliberately in MT5.
 7. Rejection and account/terminal drift are tested safely by FakeMT5. Do not
    deliberately send an unsafe order to a demo account just to force a
-   rejection; use `python -m pytest -q tests/test_starter_strategy.py`.
+   rejection; use `python -m pytest -q tests/test_starter_strategy.py tests/test_quick_start.py`.
 
 ## Exact external inputs needed to evaluate performance
 

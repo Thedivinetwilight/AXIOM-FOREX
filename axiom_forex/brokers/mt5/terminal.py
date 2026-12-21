@@ -315,6 +315,22 @@ def import_mt5() -> Any:
     return mt5
 
 
+def _reported_field_names(value: Any) -> tuple[str, ...]:
+    """Names actually supplied by an MT5 result, for fail-closed binding reads."""
+
+    if value is None:
+        return ()
+    if isinstance(value, Mapping):
+        return tuple(str(item) for item in value)
+    fields = getattr(value, "_fields", None)
+    if fields is not None:
+        return tuple(str(item) for item in fields)
+    try:
+        return tuple(str(item) for item in vars(value))
+    except TypeError:
+        return ()
+
+
 def _field(value: Any, name: str, default: Any = None) -> Any:
     """Read a named field from a namedtuple, dict, or attribute object."""
 
@@ -695,6 +711,10 @@ class MT5TerminalStatus:
     #: operator selected; neither value is a secret and neither is an account.
     terminal_pid: int = 0
     path: str = ""
+    #: Raw result field names are retained only to distinguish an absent value
+    #: from a reported zero/false.  They are not rendered or persisted.
+    account_reported_fields: tuple[str, ...] = field(default_factory=tuple)
+    terminal_reported_fields: tuple[str, ...] = field(default_factory=tuple)
 
     def audit_view(self) -> dict[str, Any]:
         return {
@@ -1021,6 +1041,8 @@ class MT5Terminal:
             module_version=str(getattr(self.module, "__version__", "") or ""),
             terminal_pid=int(_field(terminal, "process_id", 0) or 0),
             path=str(_field(terminal, "path", "") or ""),
+            account_reported_fields=_reported_field_names(account),
+            terminal_reported_fields=_reported_field_names(terminal),
         )
 
     # -- symbols --------------------------------------------------------

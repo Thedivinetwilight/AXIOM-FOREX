@@ -10,10 +10,12 @@ order endpoint:
 4. explicitly authorize LIVE for that verified account;
 5. separately arm and start an injected execution session.
 
-A request never reconnects, authorizes, arms, starts, or submits by itself.  The
-server accepts only local requests by default and browser forms carry an
-in-process nonce.  This module owns presentation and lifecycle sequencing; it
-does not construct a broker adapter or a strategy worker.
+A request never reconnects, authorizes, arms, starts, or submits by itself,
+except for the explicit one-button Start LIVE flow, which performs a fresh
+read-only attach before those guarded transitions.  The server accepts only
+local requests by default and browser forms carry an in-process nonce.  This
+module owns presentation and lifecycle sequencing; it does not construct a
+broker adapter or a strategy worker.
 """
 
 from __future__ import annotations
@@ -52,8 +54,9 @@ from .guided import (
     validate_guided_form,
     values_from_profile,
 )
-from .mode import ExecutionModeController, build_controller, default_mode_view
+from .mode import ExecutionModeController, LIVE_CONFIRMATION_PHRASE, build_controller, default_mode_view
 from .probes import TerminalCandidate as EnvironmentTerminalCandidate
+from .review_binding import account_binding_complete, account_binding_from_status
 from .session import ConnectionRefused, ExistingSessionIdentity, MT5ObservationSource
 from .setup import SetupWizard
 
@@ -203,6 +206,10 @@ class WorkstationApp:
     terminal_title_lookup: Any = None
     setup_runtime_rebuilder: Callable[[MT5Settings], None] | None = None
     setup_terminal_key: str = ""
+    #: Launch refresh is read-only.  It is used only to offer the explicit
+    #: quick-start action after a complete saved review matches fresh facts.
+    launch_refresh_attempted: bool = False
+    launch_review: dict[str, Any] = field(default_factory=dict)
     setup_pending_attach: _PendingSetupAttach | None = field(default=None, repr=False)
     setup_observed_identity: dict[str, Any] = field(default_factory=dict)
     setup_result: dict[str, Any] = field(default_factory=dict)
@@ -246,6 +253,58 @@ class WorkstationApp:
         if self.mode is None:
             return default_mode_view()
         return self.mode.view(blockers=blockers or ())
+
+    def quick_start_view(self, live: Mapping[str, Any]) -> dict[str, Any]:
+        """Describe the one-button flow without granting any authority."""
+
+        blockers = [dict(item) for item in (live.get("blockers") or ()) if isinstance(item, Mapping)]
+        other_blockers = [
+            item for item in blockers
+            if str(item.get("reason") or "") != "live_authorization_required"
+        ]
+        worker = getattr(self.live, "session", None)
+        matched = bool(
+            self.launch_refresh_attempted
+            and self.launch_review.get("facts_match")
+            and live.get("connected")
+            and not live.get("authorized")
+            and not live.get("armed")
+            and not live.get("running")
+            and getattr(worker, "settings", None) == self.settings
+            and bool(getattr(worker, "operator_review_valid", False))
+        )
+        available = bool(
+            matched
+            and self.settings is not None
+            and self.settings.trading_enabled
+            and live.get("start_available")
+            and not other_blockers
+        )
+        review = self.launch_review
+        risk = self.settings.strategy_view() if self.settings is not None else {}
+        risk_summary = " · ".join(
+            (
+                f"{risk.get('order_volume') or 'not set'} lots",
+                f"loss/trade {risk.get('max_loss_per_trade') or 'not set'}",
+                f"daily loss {risk.get('max_daily_loss') or 'not set'}",
+                f"cost allowance {risk.get('cost_allowance') or 'not set'}",
+            )
+        )
+        return {
+            "available": available,
+            "matched": matched,
+            "account_fingerprint": str(review.get("account", {}).get("fingerprint") or live.get("account_fingerprint") or ""),
+            "server": str(review.get("account", {}).get("server") or ""),
+            "spec_version": str(review.get("spec_version") or ""),
+            "risk_summary": risk_summary,
+            "summary": (
+                "Saved account and XAUUSD facts match. Start LIVE is your explicit authorization, arming, and execution confirmation."
+                if available else
+                "Saved account and XAUUSD facts match, but readiness blockers must be resolved."
+                if matched else
+                "Review the current MT5 account and XAUUSD facts before starting."
+            ),
+        }
 
     def live_view(self) -> dict[str, Any]:
         live = self.live
@@ -313,6 +372,17 @@ class WorkstationApp:
         view.setdefault("account_fingerprint", self.connected_account_fingerprint())
         view.setdefault("authorization", self.mode_view())
         view.setdefault("next_signal_sends_real_order", False)
+        quick_start = self.quick_start_view(view)
+        view["quick_start"] = quick_start
+        # Authorization is the expected prompt for the one-button flow.  Every
+        # other blocker remains visible and forces BLOCKED/disabled Start.
+        view["ui_blockers"] = [
+            item for item in (view.get("blockers") or ())
+            if not (
+                quick_start.get("available")
+                and str(item.get("reason") or "") == "live_authorization_required"
+            )
+        ]
         return sanitize_audit_value(view)
 
     def strategy_view(self, live: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -1194,6 +1264,27 @@ class WorkstationApp:
                 except Exception:
                     worker_view = {}
         review = dict(worker_view.get("broker_review") or {})
+        if (
+            (review.get("status") != "REVIEWED" or review.get("attach_review_required"))
+            and (current.reviewed_account or current.reviewed_spec_version)
+        ):
+            # Submitting the guided form is the operator's explicit request to
+            # review changed facts.  Start a new review cycle instead of letting
+            # the old saved binding permanently block that recovery.
+            begin = getattr(worker, "begin_broker_review", None)
+            if callable(begin):
+                try:
+                    begin(reuse_saved_review=False)
+                    worker_view = _safe_result(worker.view())
+                    review = dict(worker_view.get("broker_review") or {})
+                except Exception:
+                    blockers.append(
+                        {
+                            "reason": "strategy_broker_rereview_failed",
+                            "message": "The changed MT5 facts could not be prepared for a new guided review.",
+                            "hint": "Reconnect and review the account and XAUUSD facts again.",
+                        }
+                    )
         if review.get("status") != "REVIEWED" or review.get("attach_review_required"):
             blockers.append(
                 {
@@ -1218,6 +1309,7 @@ class WorkstationApp:
 
     def _save_guided_strategy_action(self, form: Mapping[str, list[str]]) -> tuple[int, str, str]:
         current = self.settings if isinstance(self.settings, MT5Settings) else None
+        binding_note = ""
         try:
             values = submitted_values(form)
         except GuidedSetupError as exc:
@@ -1246,11 +1338,52 @@ class WorkstationApp:
                 )
             if context_blockers:
                 raise GuidedSetupError(tuple(context_blockers))
+            # Persist the same fresh facts that the operator just reviewed.  Do
+            # this without calling mark_operator_reviewed: the existing
+            # post-rebuild review check must retain its current failure semantics.
+            worker = getattr(self.live, "session", None)
+            broker_review = getattr(worker, "broker_review", None)
+            terminal = self.wizard.session.market_data_source()
+            fresh_status = terminal.status() if terminal is not None else None
+            reviewed_account = account_binding_from_status(fresh_status)
+            reviewed_spec = str(getattr(broker_review, "spec_version", "") or "")
+            actual_fingerprint = self.connected_account_fingerprint()
+            if (
+                not reviewed_spec
+                or not actual_fingerprint
+                or (reviewed_account and reviewed_account.get("fingerprint") != actual_fingerprint)
+                or getattr(broker_review, "valid", False) is not True
+            ):
+                raise GuidedSetupError(
+                    ({"reason": "strategy_review_binding_incomplete", "message": "The fresh account and XAUUSD review is incomplete; the guided profile was not saved.", "hint": "Reattach and review all required MT5 facts again."},)
+                )
+            if account_binding_complete(reviewed_account):
+                candidate = replace(
+                    candidate,
+                    reviewed_account=reviewed_account,
+                    reviewed_spec_version=reviewed_spec,
+                )
+            else:
+                # Do not turn an unavailable optional/legacy account field into
+                # a reusable fact.  The reviewed risk choices can still be saved;
+                # the next launch will require a complete fresh binding.
+                candidate = replace(candidate, reviewed_account={}, reviewed_spec_version="")
+                binding_note = " The profile has no reusable account/spec binding; a complete fresh guided review is required before quick start."
+            if not candidate.validate().valid:
+                raise GuidedSetupError(
+                    ({"reason": "strategy_review_binding_invalid", "message": "The reviewed profile could not be saved safely.", "hint": ""},)
+                )
         except GuidedSetupError as exc:
             # Include attach/review failures and every form error in one response.
             combined = list(context_blockers) + [dict(item) for item in exc.blockers]
             unique = list({str(item.get("reason")): item for item in combined}.values())
             return self._guided_refusal(values, unique, "Guided setup was refused; nothing was authorized, armed, started, or sent.")
+        except Exception:
+            return self._guided_refusal(
+                values,
+                [{"reason": "strategy_review_binding_unavailable", "message": "The fresh review binding could not be read; the guided profile was not saved.", "hint": ""}],
+                "Guided setup was refused safely; nothing was authorized, armed, started, or sent.",
+            )
         if not self.settings_path:
             return self._guided_refusal(values, [{"reason": "strategy_settings_path_unavailable", "message": "No local settings location is configured; the guided profile was not saved.", "hint": ""}], "Guided setup was refused safely.")
         try:
@@ -1332,9 +1465,68 @@ class WorkstationApp:
             message = "Guided setup saved with TRADING_ENABLED. This declares capability only: authorization, arming, and Start remain separate, and no order was sent."
         else:
             message = "Guided setup saved in OBSERVE_ONLY. No trading capability, authorization, arming, Start, or order was enabled."
-        return HTTPStatus.SEE_OTHER, "/strategy", message + note + attach_note + review_note
+        return HTTPStatus.SEE_OTHER, "/strategy", message + note + attach_note + review_note + binding_note
 
     # -- LIVE controls ---------------------------------------------------
+
+    def _quick_start_action(self) -> tuple[int, str, str]:
+        """Run the explicit one-button flow after a completely fresh review."""
+
+        live = self.live
+        if live is None:
+            return HTTPStatus.CONFLICT, "/live", "No LIVE adapter is wired. Nothing was authorized, armed, started, or sent."
+        if not self.launch_refresh_attempted or not self.launch_review.get("facts_match"):
+            return HTTPStatus.CONFLICT, "/live", "The saved account and XAUUSD facts have not passed a fresh launch review. Review Setup and Strategy again; nothing was sent."
+        if live.authorized or live.armed or live.execution_session_running():
+            return HTTPStatus.CONFLICT, "/live", "LIVE authority is already in use. Use the separate Stop or LIVE controls; no order was sent."
+        try:
+            # Re-adopt and re-read immediately before the explicit action.  A
+            # matching launch screenshot is never sufficient by itself.
+            attached = live.connect()
+            attached_view = _safe_result(getattr(attached, "view", lambda: attached)()) if attached is not None else {}
+            if not attached_view.get("ok", False):
+                return HTTPStatus.CONFLICT, "/live", str(attached_view.get("message") or "The fresh LIVE attach was refused. Nothing was authorized, armed, started, or sent.")
+            worker = getattr(live, "session", None)
+            if (
+                not isinstance(self.settings, MT5Settings)
+                or getattr(worker, "settings", None) != self.settings
+                or not bool(getattr(worker, "operator_review_valid", False))
+            ):
+                return HTTPStatus.CONFLICT, "/live", "The fresh account or XAUUSD facts no longer match the saved review. Review Setup and Strategy again; nothing was authorized, armed, started, or sent."
+            blockers = live.readiness(include_authorization=False)
+            if blockers:
+                first = blockers[0]
+                return HTTPStatus.CONFLICT, "/live", f"LIVE readiness is blocked ({first.reason}). Nothing was authorized, armed, started, or sent."
+            fingerprint = live.account_fingerprint()
+            if not fingerprint:
+                return HTTPStatus.CONFLICT, "/live", "The fresh MT5 account identity is unavailable. Nothing was authorized, armed, started, or sent."
+            # The button itself is the explicit confirmation.  The existing
+            # methods still perform their phrase, identity, readiness, gate,
+            # router, and order-submission checks; no browser value is trusted.
+            authorized = live.authorize(
+                confirmation=LIVE_CONFIRMATION_PHRASE,
+                account_fingerprint=fingerprint,
+            )
+            auth_view = _safe_result(getattr(authorized, "view", lambda: authorized)())
+            if not auth_view.get("ok", False):
+                return HTTPStatus.CONFLICT, "/live", str(auth_view.get("message") or "LIVE authorization was refused. Nothing was armed, started, or sent.")
+            armed = live.arm(
+                confirmation=LIVE_CONFIRMATION_PHRASE,
+                account_fingerprint=fingerprint,
+                reviewed=True,
+            )
+            arm_view = _safe_result(getattr(armed, "view", lambda: armed)())
+            if not arm_view.get("ok", False):
+                return HTTPStatus.CONFLICT, "/live", str(arm_view.get("message") or "LIVE arming was refused. Start was not attempted and nothing was sent.")
+            started = live.start_session()
+            start_view = _safe_result(getattr(started, "view", lambda: started)())
+            ok = bool(start_view.get("ok", False))
+            message = str(start_view.get("message") or ("LIVE started." if ok else "LIVE Start was refused. Nothing was sent."))
+            self._log(f"LIVE quick start: {'accepted' if ok else 'refused'}")
+            return (HTTPStatus.SEE_OTHER if ok else HTTPStatus.CONFLICT), "/live", message
+        except Exception:
+            self._log("LIVE quick start refused safely")
+            return HTTPStatus.CONFLICT, "/live", "The quick-start review or LIVE transition was refused safely. Nothing was sent."
 
     def _field(self, form: Mapping[str, list[str]], name: str) -> str:
         raw = form.get(name) or [""]
@@ -1362,6 +1554,8 @@ class WorkstationApp:
                     reviewed=self._field(form, "reviewed") == "yes",
                 ) if callable(method) else None
             elif name == "start-live":
+                if self._field(form, "quick_start") == "1":
+                    return self._quick_start_action()
                 method = getattr(live, "start_session", None)
                 result = method() if callable(method) else None
             elif name == "stop-live":
@@ -1501,8 +1695,9 @@ def _form(app: WorkstationApp, action: str, body: str, *, tone: str = "") -> str
     )
 
 
-def _button(label: str, *, kind: str = "primary") -> str:
-    return f'<button class="button {_e(kind)}" type="submit">{_e(label)}</button>'
+def _button(label: str, *, kind: str = "primary", disabled: bool = False) -> str:
+    disabled_attribute = " disabled" if disabled else ""
+    return f'<button class="button {_e(kind)}" type="submit"{disabled_attribute}>{_e(label)}</button>'
 
 
 def _blockers(items: Any) -> str:
@@ -1547,7 +1742,15 @@ def _render_home(app: WorkstationApp, view: Mapping[str, Any]) -> str:
             f'<em>{"Complete" if stage["complete"] else "Open"}</em></a>'
         )
     live = view["live"]
-    status = "RUNNING" if live.get("running") else "ARMED" if live.get("armed") else "AUTHORIZED" if live.get("authorized") else "NOT AUTHORIZED"
+    ui_blockers = live.get("ui_blockers", live.get("blockers") or ())
+    status = (
+        "BLOCKED" if ui_blockers or ((live.get("quick_start") or {}).get("matched") and not (live.get("quick_start") or {}).get("available")) else
+        "READY FOR START LIVE" if (live.get("quick_start") or {}).get("available") else
+        "RUNNING" if live.get("running") else
+        "ARMED" if live.get("armed") else
+        "AUTHORIZED" if live.get("authorized") else
+        "NOT AUTHORIZED"
+    )
     sending = "Yes — a qualifying signal may reach the broker." if live.get("next_signal_sends_real_order") else "No — a broker order cannot be sent from the current state."
     session = view["session"]
     return (
@@ -1614,7 +1817,18 @@ def _render_live(app: WorkstationApp, view: Mapping[str, Any]) -> str:
     fingerprint = str(live.get("account_fingerprint") or "")
     authorization = dict(live.get("authorization") or {})
     phrase = str(authorization.get("confirmation_phrase") or "ENABLE LIVE TRADING")
-    state = "RUNNING" if live.get("running") else "ARMED" if live.get("armed") else "AUTHORIZED" if live.get("authorized") else "NOT AUTHORIZED"
+    blockers = list(live.get("ui_blockers", live.get("blockers") or ()))
+    quick_start = dict(live.get("quick_start") or {})
+    quick_available = bool(quick_start.get("available"))
+    quick_matched = bool(quick_start.get("matched"))
+    state = (
+        "BLOCKED" if blockers or (quick_matched and not quick_available) else
+        "READY FOR START LIVE" if quick_available else
+        "RUNNING" if live.get("running") else
+        "ARMED" if live.get("armed") else
+        "AUTHORIZED" if live.get("authorized") else
+        "NOT AUTHORIZED"
+    )
     auth_form = _form(
         app,
         "authorize-live",
@@ -1630,20 +1844,48 @@ def _render_live(app: WorkstationApp, view: Mapping[str, Any]) -> str:
         '<label class="check"><input type="checkbox" name="reviewed" value="yes"> I reviewed the attached account, MT5 broker facts, readiness checks, and understand Start is separate.</label>'
         + _button("Arm broker authority", kind="danger"),
     )
-    start_form = _form(app, "start-live", _button("Start execution", kind="danger"))
+    start_form = _form(
+        app,
+        "start-live",
+        _button(
+            "Start execution",
+            kind="danger",
+            disabled=bool(blockers) or not (live.get("authorized") and live.get("armed")),
+        ),
+    )
+    quick_form = _form(
+        app,
+        "start-live",
+        '<input type="hidden" name="quick_start" value="1">'
+        + _button("Start LIVE", kind="danger", disabled=not quick_available),
+    )
     stop_form = _form(app, "stop-live", _button("Stop and disarm", kind="quiet"))
     revoke_form = _form(app, "revoke-live", _button("Withdraw LIVE authorization", kind="quiet"))
     emergency_form = _form(app, "emergency-stop", _button("EMERGENCY STOP — revoke authority", kind="danger"))
+    if quick_matched:
+        action_panel = (
+            '<section class="panel"><p class="eyebrow">SAVED SETUP · READY</p><h2>Start LIVE</h2>'
+            '<p>' + _e(quick_start.get("summary") or "Saved facts match.") + '</p>'
+            '<dl class="facts"><div><dt>Account fingerprint</dt><dd>' + _e(quick_start.get("account_fingerprint") or fingerprint or "not available") + '</dd></div>'
+            '<div><dt>Broker server</dt><dd>' + _e(quick_start.get("server") or account.get("server") or "not available") + '</dd></div>'
+            '<div><dt>XAUUSD specification</dt><dd>' + _e(quick_start.get("spec_version") or "not available") + '</dd></div></dl>'
+            '<p><strong>Saved risk choices:</strong> ' + _e(quick_start.get("risk_summary") or "not available") + '</p>'
+            + quick_form + '</section>'
+        )
+    else:
+        action_panel = (
+            '<section class="grid three"><article class="panel step-card"><p class="eyebrow">4A · AUTHORIZE</p><h2>Authorize this process</h2><p>Names this verified account only. It sends nothing.</p>' + auth_form + revoke_form + '</article>'
+            '<article class="panel step-card"><p class="eyebrow">4B · ARM</p><h2>Arm after review</h2><p>Adapter validation only. It sends no broker order.</p>' + arm_form + '</article>'
+            '<article class="panel step-card"><p class="eyebrow">5 · START</p><h2>Start execution separately</h2><p>Start remains unavailable until attach, readiness, authorization, and arming all succeed.</p>' + start_form + stop_form + '</article></section>'
+        )
     return (
         '<section class="page-head"><p class="eyebrow">STEP 3–5 · LIVE ONLY</p><h1>Readiness, authorization, and execution</h1>'
-        '<p>These controls are intentionally separate. Authorization does not arm the adapter. Arming does not start execution. Start is the only action that can activate an injected execution session.</p></section>'
+        '<p>Authorization, arming, and Start remain guarded transitions. The one-button Start LIVE action is available only after the saved account and XAUUSD facts pass a fresh review.</p></section>'
         '<section class="state-banner"><div><span>LIVE state</span><strong>' + _e(state) + '</strong></div><div><span>Verified account</span><strong>' + _e(fingerprint or "not attached") + '</strong></div><div><span>Order path</span><strong>' + _e("enabled" if live.get("next_signal_sends_real_order") else "blocked") + '</strong></div></section>'
         '<section class="emergency-panel"><div><p class="eyebrow">STARTER SAFETY</p><h2>' + _e(strategy.get("name") or "AXIOM M1 Trend Starter") + ' · ' + _e(strategy.get("performance_status") or "UNVALIDATED") + '</h2><p>' + _e(strategy.get("next_action") or "Review the starter configuration.") + '</p></div><div>' + emergency_form + '<a class="text-link" href="/strategy">Rules and configuration →</a></div></section>'
         '<section class="grid two"><article class="panel"><p class="eyebrow">ATTACHED IDENTITY</p><h2>Terminal-reported facts</h2><dl class="facts"><div><dt>Server</dt><dd>' + _e(account.get("server") or "not available") + '</dd></div><div><dt>Account</dt><dd>' + _e(account.get("login_masked") or fingerprint or "not available") + '</dd></div><div><dt>Terminal permits trade</dt><dd>' + _e("yes" if account.get("trading_allowed") else "not verified") + '</dd></div></dl></article>'
-        '<article class="panel"><p class="eyebrow">READINESS BLOCKERS</p><h2>Resolve before starting</h2>' + _blockers(live.get("blockers")) + '</article></section>'
-        '<section class="grid three"><article class="panel step-card"><p class="eyebrow">4A · AUTHORIZE</p><h2>Authorize this process</h2><p>Names this verified account only. It sends nothing.</p>' + auth_form + revoke_form + '</article>'
-        '<article class="panel step-card"><p class="eyebrow">4B · ARM</p><h2>Arm after review</h2><p>Adapter validation only. It sends no broker order.</p>' + arm_form + '</article>'
-        '<article class="panel step-card"><p class="eyebrow">5 · START</p><h2>Start execution separately</h2><p>Start remains unavailable until attach, readiness, authorization, and arming all succeed.</p>' + start_form + stop_form + '</article></section>'
+        '<article class="panel"><p class="eyebrow">READINESS BLOCKERS</p><h2>Resolve before starting</h2>' + _blockers(blockers) + '</article></section>'
+        + action_panel
     )
 
 
@@ -1840,7 +2082,15 @@ def _render_document(app: WorkstationApp, title: str, page: str, feedback: Mappi
         content = '<section class="page-head"><p class="eyebrow">NOT FOUND</p><h1>Route unavailable</h1><p>Use the workstation navigation to continue.</p></section>'
     connected = bool(view["session"].get("connected"))
     live = view["live"]
-    top_status = "RUNNING" if live.get("running") else "ARMED" if live.get("armed") else "AUTHORIZED" if live.get("authorized") else "SAFE"
+    ui_blockers = live.get("ui_blockers", live.get("blockers") or ())
+    top_status = (
+        "BLOCKED" if ui_blockers or ((live.get("quick_start") or {}).get("matched") and not (live.get("quick_start") or {}).get("available")) else
+        "READY FOR START LIVE" if (live.get("quick_start") or {}).get("available") else
+        "RUNNING" if live.get("running") else
+        "ARMED" if live.get("armed") else
+        "AUTHORIZED" if live.get("authorized") else
+        "SAFE"
+    )
     disconnect = _form(app, "disconnect", _button("Disconnect", kind="top-quiet")) if connected else ""
     nav = ''.join(
         f'<a href="{_e(path)}" class="{"active" if page == key else ""}">{_e(label)}</a>'

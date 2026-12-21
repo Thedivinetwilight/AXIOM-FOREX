@@ -751,7 +751,12 @@ class ObservationSession:
     # -- the only mutating operations, both explicit --------------------
 
     def connect(self) -> dict[str, Any]:
-        """Connect because the operator asked.  Never called implicitly."""
+        """Attach explicitly, including the read-only saved-profile launch refresh.
+
+        This never calls ``MT5.login`` or changes the terminal account.  The
+        launch caller is the only implicit attach boundary; it stops before
+        authorization, arming, worker start, or order submission.
+        """
 
         if self.state == CONNECTED:
             # Idempotent: pressing Connect twice must not re-open a session or

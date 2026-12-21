@@ -129,6 +129,11 @@ class MT5Settings:
     protective_stop_points: int = 0
     timeout_ms: int = 60_000
     data_class: str = "OPERATOR_DECLARED"
+    #: Non-secret facts recorded by the guided review.  These are deliberately
+    #: optional for old profiles; an incomplete binding simply cannot be reused
+    #: for quick start and requires a fresh guided review.
+    reviewed_account: Mapping[str, Any] = field(default_factory=dict)
+    reviewed_spec_version: str = ""
 
     @property
     def mode_value(self) -> str:
@@ -195,6 +200,10 @@ class MT5Settings:
                 errors.append(f"invalid_{field_name}")
         if int(self.timeout_ms or 0) <= 0:
             errors.append("invalid_timeout_ms")
+        if not isinstance(self.reviewed_account, Mapping):
+            errors.append("invalid_reviewed_account")
+        if not isinstance(self.reviewed_spec_version, str):
+            errors.append("invalid_reviewed_spec_version")
         if not isinstance(self.protective_stops, Mapping):
             errors.append("invalid_protective_stops")
         else:
@@ -377,6 +386,8 @@ _ALLOWED_KEYS = {
     "protective_stops",
     "protective_stop_points",
     "timeout_ms",
+    "reviewed_account",
+    "reviewed_spec_version",
     "note",
 }
 
@@ -401,6 +412,22 @@ def _stops_from_document(document: Mapping[str, Any]) -> dict[str, str]:
 
 def settings_from_document(document: Mapping[str, Any]) -> MT5Settings:
     check_document_keys(document)
+    # Imported lazily to keep the profile module independent of the workstation
+    # import graph.  The binding validator is also used by the launch/worker.
+    from ..workstation.review_binding import account_binding_from_document
+
+    try:
+        raw_reviewed_account = document.get("reviewed_account", {})
+        if raw_reviewed_account is None:
+            raw_reviewed_account = {}
+        reviewed_account = account_binding_from_document(raw_reviewed_account)
+        reviewed_spec = document.get("reviewed_spec_version", "")
+        if reviewed_spec is None:
+            reviewed_spec = ""
+        if not isinstance(reviewed_spec, str):
+            raise ValueError("reviewed_spec_version_must_be_text")
+    except ValueError as exc:
+        raise MT5SettingsFileError("mt5_settings_file_invalid", str(exc)) from exc
     try:
         settings = MT5Settings(
             terminal_path=str(document.get("terminal_path", "")),
@@ -426,6 +453,8 @@ def settings_from_document(document: Mapping[str, Any]) -> MT5Settings:
             protective_stops=_stops_from_document(document),
             protective_stop_points=int(document.get("protective_stop_points", 0) or 0),
             timeout_ms=int(document.get("timeout_ms", 60_000) or 0),
+            reviewed_account=reviewed_account,
+            reviewed_spec_version=reviewed_spec,
         )
     except (TypeError, ValueError) as exc:
         raise MT5SettingsFileError("mt5_settings_file_invalid", type(exc).__name__) from exc
@@ -462,6 +491,8 @@ def mt5_settings_document(settings: MT5Settings) -> dict[str, Any]:
         "protective_stops": settings.protective_stop_view(),
         "protective_stop_points": settings.protective_stop_points,
         "timeout_ms": settings.timeout_ms,
+        "reviewed_account": dict(settings.reviewed_account),
+        "reviewed_spec_version": settings.reviewed_spec_version,
         "note": "No credential belongs in this file. AXIOM attaches only to the selected terminal's existing signed-in account.",
     }
 

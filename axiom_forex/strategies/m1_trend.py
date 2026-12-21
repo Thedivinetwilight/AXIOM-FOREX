@@ -33,6 +33,12 @@ from ..live.approval import LiveOrderIntent
 from ..live.contracts import OrderSide
 from ..live.instruments import CurrencyPairSpec
 from ..live.validation import as_utc, parse_decimal
+from ..workstation.review_binding import (
+    account_binding_from_status,
+    review_binding_matches,
+    saved_review,
+    saved_review_state,
+)
 
 STRATEGY_ID = "axiom_m1_trend_starter_v1"
 STRATEGY_NAME = "AXIOM M1 Trend Starter"
@@ -321,11 +327,19 @@ class StarterStrategyWorker:
         self._review_baseline_established = False
         self._review_baseline_valid = False
         self._reviewed_spec_version = ""
-        #: Operator review is deliberately not a profile/JSON field. It is bound
-        # in memory to the current account fingerprint and broker specification
-        # only after the guided form has been reviewed and saved.
+        #: A complete guided review may be persisted as non-secret account/spec
+        #: facts.  It is still only reusable after a fresh attach reproduces the
+        #: complete binding; no authority is restored by loading this profile.
+        self._saved_review = saved_review(settings)
+        self._saved_review_state = saved_review_state(settings)
         self._operator_review_fingerprint = ""
         self._operator_review_spec_version = ""
+        if self._saved_review is not None:
+            saved_account, saved_spec = self._saved_review
+            self._operator_review_fingerprint = str(saved_account.get("fingerprint") or "")
+            self._operator_review_spec_version = saved_spec
+        self._review_account: dict[str, Any] = {}
+        self._review_problem = ""
         self._running = False
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -356,13 +370,30 @@ class StarterStrategyWorker:
     def readiness_blockers(self) -> tuple[dict[str, str], ...]:
         blockers = list(self._config_blockers) + list(self.broker_review.blockers)
         if not self.operator_review_valid:
-            blockers.append(
-                _blocker(
-                    "strategy_operator_review_required",
-                    "The guided account and broker review has not been recorded for this worker.",
-                    "Complete and save the Strategy guided form after reviewing the current MT5 facts; execution remains blocked.",
+            if self._saved_review_state == "ready" and self._review_problem == "account_changed":
+                blockers.append(
+                    _blocker(
+                        "strategy_saved_account_review_changed",
+                        "The freshly read MT5 account facts differ from the saved reviewed account.",
+                        "Review the new account and save the Strategy guided form again; execution remains blocked.",
+                    )
                 )
-            )
+            elif self._saved_review_state == "ready" and self._review_problem == "symbol_changed":
+                blockers.append(
+                    _blocker(
+                        "strategy_broker_metadata_changed",
+                        "MT5 XAUUSD contract metadata differs from the saved reviewed specification.",
+                        "Review the new facts and save the Strategy guided form again; execution remains blocked.",
+                    )
+                )
+            else:
+                blockers.append(
+                    _blocker(
+                        "strategy_operator_review_required",
+                        "The guided account and broker review has not been recorded for this worker.",
+                        "Complete and save the Strategy guided form after reviewing the current MT5 facts; execution remains blocked.",
+                    )
+                )
         if self.emergency_reason:
             blockers.append(
                 _blocker(
@@ -371,7 +402,12 @@ class StarterStrategyWorker:
                     "Review the reason and restart the workstation before starting the starter again.",
                 )
             )
-        return tuple(blockers)
+        # A saved-symbol mismatch can be reported by both the review and the
+        # operator-binding check.  Present one stable blocker per reason.
+        unique: dict[str, dict[str, str]] = {}
+        for item in blockers:
+            unique.setdefault(str(item.get("reason") or "strategy_blocked"), dict(item))
+        return tuple(unique.values())
 
     def _review_view(self) -> dict[str, Any]:
         view = self.broker_review.view()
@@ -383,7 +419,7 @@ class StarterStrategyWorker:
 
     @property
     def operator_review_valid(self) -> bool:
-        """Whether the current account and contract have an explicit review."""
+        """Whether fresh account and contract facts exactly match a review."""
 
         if not self._operator_review_fingerprint or not self._operator_review_spec_version:
             return False
@@ -391,6 +427,12 @@ class StarterStrategyWorker:
             return False
         if self.broker_review.spec_version != self._operator_review_spec_version:
             return False
+        if self._saved_review is not None:
+            matched, _reason = review_binding_matches(
+                self.settings, self._review_account, self.broker_review.spec_version
+            )
+            if not matched:
+                return False
         try:
             fingerprint = self.workflow.account_fingerprint()
         except Exception:
@@ -401,8 +443,10 @@ class StarterStrategyWorker:
         """Bind the guided review to fresh account and broker facts.
 
         This method is called by the workstation only after the guided form's
-        review checkboxes and fresh MT5 recheck have succeeded. It does not
-        authorize, arm, start, or send, and it cannot be set by editing JSON.
+        review checkboxes and fresh MT5 recheck have succeeded. It records the
+        in-memory review and returns the non-secret facts for the guided save;
+        it does not authorize, arm, start, or send.  The on-disk binding is
+        written only by that guided save action.
         """
 
         review = self.refresh_broker_review()
@@ -417,11 +461,13 @@ class StarterStrategyWorker:
             return {"ok": False, "reason": "strategy_account_identity_changed"}
         self._operator_review_fingerprint = actual
         self._operator_review_spec_version = self.broker_review.spec_version
+        self._review_problem = ""
         return {
             "ok": True,
             "reviewed": True,
             "account_fingerprint": actual,
             "spec_version": self._operator_review_spec_version,
+            "account": dict(self._review_account),
         }
 
     @staticmethod
@@ -430,13 +476,13 @@ class StarterStrategyWorker:
             return review
         return replace(review, blockers=tuple(review.blockers) + (blocker,))
 
-    def refresh_broker_review(self, *, attach: bool = False) -> dict[str, Any]:
+    def refresh_broker_review(self, *, attach: bool = False, reuse_saved_review: bool = True) -> dict[str, Any]:
         """Refresh read-only MT5 facts; never connect, select, or send.
 
-        ``attach=True`` is reserved for the explicit operator attach review.  It
-        establishes a new contract snapshot, even when that snapshot has
-        blockers.  Ordinary polls only revalidate the snapshot already reviewed;
-        changed contract terms require another explicit attach review.
+        ``attach=True`` establishes a fresh contract snapshot.  Launch and
+        quick-start attaches reuse a saved binding only after an exact match;
+        an explicit guided re-review can pass ``reuse_saved_review=False`` to
+        retire the old binding for this review cycle.
         """
 
         terminal = None
@@ -445,6 +491,13 @@ class StarterStrategyWorker:
                 terminal = self.adapter.terminal
         except Exception:
             terminal = None
+        account: dict[str, Any] = {}
+        account_error = False
+        if terminal is not None:
+            try:
+                account = account_binding_from_status(terminal.status())
+            except Exception:
+                account_error = True
         try:
             review = read_symbol_review(
                 terminal,
@@ -463,9 +516,52 @@ class StarterStrategyWorker:
                 ),
             )
         with self._state_lock:
+            if attach and not reuse_saved_review:
+                # This is an explicit new review cycle, not a launch reuse.
+                # Retire the old binding in this worker so changed facts can be
+                # reviewed and saved; the on-disk profile is changed only by
+                # the guided save action.
+                self._saved_review = None
+                self._saved_review_state = "missing"
+                self._operator_review_fingerprint = ""
+                self._operator_review_spec_version = ""
+            self._review_account = dict(account)
+            matched = False
+            comparison_reason = "missing"
+            if self._saved_review is not None:
+                matched, comparison_reason = review_binding_matches(
+                    self.settings, account, review.spec_version
+                )
+                if account_error or not account:
+                    review = self._with_review_blocker(
+                        review,
+                        _blocker(
+                            "strategy_account_facts_unavailable",
+                            "MT5 could not provide the fresh account facts required to reuse the saved review.",
+                            "Reconnect and review the account and XAUUSD facts again; execution remains blocked.",
+                        ),
+                    )
+                elif not matched and comparison_reason == "account_changed":
+                    review = self._with_review_blocker(
+                        review,
+                        _blocker(
+                            "strategy_saved_account_review_changed",
+                            "The freshly read MT5 account facts differ from the saved reviewed account.",
+                            "Review the new account and save the Strategy guided form again; execution remains blocked.",
+                        ),
+                    )
+                elif not matched and comparison_reason == "symbol_changed":
+                    review = self._with_review_blocker(
+                        review,
+                        _blocker(
+                            "strategy_broker_metadata_changed",
+                            "MT5 XAUUSD contract metadata differs from the saved reviewed specification.",
+                            "Review the new facts and save the Strategy guided form again; execution remains blocked.",
+                        ),
+                    )
+            self._review_problem = comparison_reason if self._saved_review is not None else ""
             if attach:
                 self._review_baseline_established = True
-                self._review_baseline_valid = review.valid
                 self._reviewed_spec_version = review.spec_version
             elif not self._review_baseline_established or not self._review_baseline_valid:
                 review = self._with_review_blocker(
@@ -485,19 +581,28 @@ class StarterStrategyWorker:
                         "Review the new facts and reconnect LIVE from Setup; AXIOM will not silently adopt them.",
                     ),
                 )
-            if attach or not review.valid:
-                # A new attach or an invalid/changed snapshot invalidates the
-                # prior operator review. It must be explicitly recorded again.
+            self._review_baseline_valid = bool(review.valid)
+            # A saved binding survives an attach only when every fresh fact
+            # matches.  Profiles without one retain the old explicit-review
+            # behavior: a new attach must be marked by the guided form again.
+            if not review.valid or (attach and self._saved_review is None) or (self._saved_review is not None and not matched):
                 self._operator_review_fingerprint = ""
                 self._operator_review_spec_version = ""
+            elif self._saved_review is not None:
+                saved_account, saved_spec = self._saved_review
+                self._operator_review_fingerprint = str(saved_account.get("fingerprint") or "")
+                self._operator_review_spec_version = saved_spec
             self.broker_review = review
             self.spec = review.spec
             return self._review_view()
 
-    def begin_broker_review(self) -> dict[str, Any]:
-        """Establish a fresh snapshot only on an explicit LIVE attach."""
+    def begin_broker_review(self, *, reuse_saved_review: bool = True) -> dict[str, Any]:
+        """Establish a fresh snapshot on an explicit LIVE attach."""
 
-        return self.refresh_broker_review(attach=True)
+        return self.refresh_broker_review(
+            attach=True,
+            reuse_saved_review=reuse_saved_review,
+        )
 
     def start(self) -> dict[str, Any]:
         with self._state_lock:
