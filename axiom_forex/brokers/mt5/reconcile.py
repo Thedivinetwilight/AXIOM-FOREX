@@ -19,8 +19,19 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Iterable, Mapping, Sequence
 
-from .orders import POSITION_TYPE_BUY, MT5Position
-from .terminal import MT5Error, MT5Terminal, _decimal, _field, _sequence, _utc
+from .orders import POSITION_TYPE_BUY, MT5Position, broker_comment
+from .terminal import (
+    TIME_BASIS_UNCONFIRMED,
+    TIME_BASIS_UTC,
+    _module_timestamp_basis,
+    _resolve_timestamp_basis,
+    MT5Error,
+    MT5Terminal,
+    _decimal,
+    _field,
+    _sequence,
+    _utc,
+)
 
 DEAL_ENTRY_IN = 0
 DEAL_ENTRY_OUT = 1
@@ -35,7 +46,7 @@ ORDER_STATE_REJECTED = 5
 ORDER_STATE_EXPIRED = 6
 
 #: Durable states that mean "nothing further can happen to this request".
-MT5_FINAL_STATES = frozenset({"FILLED", "REJECTED", "CANCELLED", "RESOLVED_NOT_PLACED"})
+MT5_FINAL_STATES = frozenset({"FILLED", "REJECTED", "CANCELLED", "RESOLVED_NOT_PLACED", "REFUSED"})
 #: Durable states in which another order must not be sent.
 MT5_BLOCKING_STATES = frozenset({"SUBMITTING", "ACCEPTED", "PARTIAL", "UNRESOLVED"})
 
@@ -46,6 +57,17 @@ RECOVERY_WINDOW_PAD = timedelta(minutes=5)
 
 class MT5ReconciliationError(MT5Error):
     """History or positions could not be read; nothing may be concluded."""
+
+
+def _history_int(value: Any, default: int = 0, *, strict: bool = False) -> int:
+    """Parse a broker integer without leaking malformed-row exceptions."""
+
+    try:
+        return int(default if value is None else value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        if strict:
+            raise MT5ReconciliationError("mt5_history_invalid") from exc
+        return default
 
 
 @dataclass(frozen=True)
@@ -64,6 +86,7 @@ class MT5Deal:
     magic: int
     comment: str
     time: datetime | None
+    time_basis: str = TIME_BASIS_UNCONFIRMED
 
     @property
     def entry_name(self) -> str:
@@ -90,6 +113,7 @@ class MT5Deal:
             "magic": self.magic,
             "comment": self.comment,
             "time": self.time,
+            "time_basis": self.time_basis,
             "source": "mt5_history_deals_get",
         }
 
@@ -107,6 +131,7 @@ class MT5HistoryOrder:
     comment: str
     time_setup: datetime | None
     time_done: datetime | None
+    time_basis: str = TIME_BASIS_UNCONFIRMED
 
     @property
     def state_name(self) -> str:
@@ -132,37 +157,91 @@ class MT5HistoryOrder:
             "comment": self.comment,
             "time_setup": self.time_setup,
             "time_done": self.time_done,
+            "time_basis": self.time_basis,
             "source": "mt5_history_orders_get",
         }
 
 
-def _time_window(record: Mapping[str, Any]) -> tuple[datetime, datetime]:
-    end = datetime.now(timezone.utc)
-    raw = record.get("sent_at") or record.get("updated_at")
-    start = None
-    if isinstance(raw, datetime):
-        start = raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
-    elif isinstance(raw, str):
+def _record_time(value: Any) -> datetime | None:
+    """Convert one persisted MT5/AXIOM instant without applying a local offset."""
+
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            # Naive values in old local records are explicitly labelled UTC;
+            # no machine-local timezone is consulted.
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    if isinstance(value, str):
         try:
-            start = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            if start.tzinfo is None:
-                start = start.replace(tzinfo=timezone.utc)
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
-            start = None
-    if start is None:
-        start = end - timedelta(days=1)
-    if start.tzinfo is None:
-        start = start.replace(tzinfo=timezone.utc)
+            return None
+        return _record_time(parsed)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return _utc(value)
+    return None
+
+
+def _time_window(
+    record: Mapping[str, Any], *, now: datetime | None = None
+) -> tuple[datetime, datetime]:
+    """Return a bounded recovery window anchored at the original send time.
+
+    ``updated_at`` is deliberately not a fallback: it changes after every
+    recovery attempt and would make old evidence disappear from the search.
+    Missing, malformed, or future send times fail closed instead of inventing a
+    one-day (or broker-offset) window.
+    """
+
+    end = _record_time(now) if now is not None else datetime.now(timezone.utc)
+    start = _record_time(record.get("sent_at"))
+    if end is None or start is None:
+        raise MT5ReconciliationError("mt5_recovery_window_invalid")
     if start > end:
-        start = end
+        raise MT5ReconciliationError("mt5_recovery_window_future")
     return start - RECOVERY_WINDOW_PAD, end
 
 
-def history_deals(
-    terminal: MT5Terminal, *, start: datetime, end: datetime
-) -> list[MT5Deal]:
+def _strict_history_entries(raw: Any, reason: str) -> list[Any]:
+    """Materialize a strict history response without treating bad shapes as empty."""
+
+    if isinstance(raw, (str, bytes, bytearray, Mapping)):
+        raise MT5ReconciliationError(reason)
     try:
-        raw = terminal.module.history_deals_get(start, end)
+        return list(raw)
+    except Exception as exc:
+        raise MT5ReconciliationError(reason) from exc
+
+
+def _strict_history_bound(value: Any) -> datetime | None:
+    """Accept an aware instant or an explicit Unix epoch for a strict window."""
+
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            return None
+        try:
+            return value.astimezone(timezone.utc)
+        except (OverflowError, ValueError):
+            return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return _utc(value)
+    return None
+
+
+def history_deals(
+    terminal: MT5Terminal, *, start: datetime, end: datetime, strict: bool = False
+) -> list[MT5Deal]:
+    start = _strict_history_bound(start) if strict else _record_time(start)
+    end = _strict_history_bound(end) if strict else _record_time(end)
+    if start is None or end is None or start > end:
+        raise MT5ReconciliationError("mt5_deal_history_window_invalid")
+    # Strict windows use the API's documented Unix-epoch number form rather
+    # than relying on the native package's conversion of aware datetimes.
+    # Non-strict audit reads retain their existing datetime call shape.
+    api_start = start.timestamp() if strict else start
+    api_end = end.timestamp() if strict else end
+    try:
+        raw = terminal.module.history_deals_get(api_start, api_end)
     except Exception as exc:
         raise MT5ReconciliationError(
             "mt5_deal_history_failed", type(exc).__name__
@@ -170,38 +249,64 @@ def history_deals(
     if raw is None:
         code, text = terminal._last_error()
         raise MT5ReconciliationError("mt5_deal_history_unavailable", f"{code}:{text}")
+    response_basis = _module_timestamp_basis(terminal.module)
+    entries = _strict_history_entries(raw, "mt5_deal_history_invalid") if strict else _sequence(raw)
+    # An empty strict result is evidence only when the response/window basis is
+    # known.  Nonempty records may instead carry their own explicit UTC basis.
+    if strict and not entries and response_basis != TIME_BASIS_UTC:
+        raise MT5ReconciliationError("mt5_deal_time_basis_unconfirmed")
     deals: list[MT5Deal] = []
-    for entry in _sequence(raw):
+    for entry in entries:
         volume = _decimal(_field(entry, "volume"))
         price = _decimal(_field(entry, "price"))
-        if volume is None or price is None:
+        time_basis = _resolve_timestamp_basis(terminal.module, entry)
+        if strict and time_basis != TIME_BASIS_UTC:
+            raise MT5ReconciliationError("mt5_deal_time_basis_unconfirmed")
+        # Non-strict history is display/reconciliation evidence only.  Do not
+        # turn an unlabelled raw value into a UTC instant; strict callers have
+        # already refused above and therefore cannot use it for a UTC window.
+        when = _utc(_field(entry, "time")) if time_basis == TIME_BASIS_UTC else None
+        if volume is None or price is None or (strict and when is None):
+            if strict:
+                raise MT5ReconciliationError("mt5_deal_history_invalid")
             continue
+        if strict and when is not None and not (start <= when <= end):
+            raise MT5ReconciliationError("mt5_deal_history_window_invalid")
         deals.append(
             MT5Deal(
-                ticket=int(_field(entry, "ticket", 0) or 0),
-                order=int(_field(entry, "order", 0) or 0),
-                position_id=int(_field(entry, "position_id", 0) or 0),
+                ticket=_history_int(_field(entry, "ticket", 0), strict=strict),
+                order=_history_int(_field(entry, "order", 0), strict=strict),
+                position_id=_history_int(_field(entry, "position_id", 0), strict=strict),
                 symbol=str(_field(entry, "symbol", "") or ""),
-                side="BUY" if int(_field(entry, "type", POSITION_TYPE_BUY)) == POSITION_TYPE_BUY else "SELL",
-                entry=int(_field(entry, "entry", DEAL_ENTRY_IN) or 0),
+                side="BUY" if _history_int(_field(entry, "type", POSITION_TYPE_BUY), strict=strict) == POSITION_TYPE_BUY else "SELL",
+                entry=_history_int(_field(entry, "entry", DEAL_ENTRY_IN), strict=strict),
                 volume=volume,
                 price=price,
                 profit=_decimal(_field(entry, "profit")),
                 swap=_decimal(_field(entry, "swap")),
                 commission=_decimal(_field(entry, "commission")),
-                magic=int(_field(entry, "magic", 0) or 0),
+                magic=_history_int(_field(entry, "magic", 0), strict=strict),
                 comment=str(_field(entry, "comment", "") or ""),
-                time=_utc(_field(entry, "time")),
+                time=when,
+                time_basis=time_basis,
             )
         )
     return sorted(deals, key=lambda item: (item.time or datetime.min.replace(tzinfo=timezone.utc), item.ticket))
 
 
 def history_orders(
-    terminal: MT5Terminal, *, start: datetime, end: datetime
+    terminal: MT5Terminal, *, start: datetime, end: datetime, strict: bool = False
 ) -> list[MT5HistoryOrder]:
+    start = _strict_history_bound(start) if strict else _record_time(start)
+    end = _strict_history_bound(end) if strict else _record_time(end)
+    if start is None or end is None or start > end:
+        raise MT5ReconciliationError("mt5_order_history_window_invalid")
+    # Use the same documented epoch representation as strict deal history;
+    # non-strict audit reads keep their original datetime arguments.
+    api_start = start.timestamp() if strict else start
+    api_end = end.timestamp() if strict else end
     try:
-        raw = terminal.module.history_orders_get(start, end)
+        raw = terminal.module.history_orders_get(api_start, api_end)
     except Exception as exc:
         raise MT5ReconciliationError(
             "mt5_order_history_failed", type(exc).__name__
@@ -211,27 +316,50 @@ def history_orders(
         raise MT5ReconciliationError(
             "mt5_order_history_unavailable", f"{code}:{text}"
         )
+    response_basis = _module_timestamp_basis(terminal.module)
+    entries = _strict_history_entries(raw, "mt5_order_history_invalid") if strict else _sequence(raw)
+    if strict and not entries and response_basis != TIME_BASIS_UTC:
+        raise MT5ReconciliationError("mt5_order_time_basis_unconfirmed")
     orders: list[MT5HistoryOrder] = []
-    for entry in _sequence(raw):
+    for entry in entries:
         initial = _decimal(_field(entry, "volume_initial"))
         current = _decimal(_field(entry, "volume_current"))
-        if initial is None:
+        time_basis = _resolve_timestamp_basis(terminal.module, entry)
+        if strict and time_basis != TIME_BASIS_UTC:
+            raise MT5ReconciliationError("mt5_order_time_basis_unconfirmed")
+        setup = _utc(_field(entry, "time_setup")) if time_basis == TIME_BASIS_UTC else None
+        done = _utc(_field(entry, "time_done")) if time_basis == TIME_BASIS_UTC else None
+        state_value = _history_int(_field(entry, "state", 0), strict=strict)
+        final_state = state_value in {
+            ORDER_STATE_FILLED,
+            ORDER_STATE_CANCELED,
+            ORDER_STATE_REJECTED,
+            ORDER_STATE_EXPIRED,
+        }
+        if initial is None or (strict and setup is None) or (strict and final_state and done is None):
+            if strict:
+                raise MT5ReconciliationError("mt5_order_history_invalid")
             continue
+        if strict and setup is not None and not (start <= setup <= end):
+            raise MT5ReconciliationError("mt5_order_history_window_invalid")
+        if strict and done is not None and not (start <= done <= end):
+            raise MT5ReconciliationError("mt5_order_history_window_invalid")
         orders.append(
             MT5HistoryOrder(
-                ticket=int(_field(entry, "ticket", 0) or 0),
+                ticket=_history_int(_field(entry, "ticket", 0), strict=strict),
                 symbol=str(_field(entry, "symbol", "") or ""),
                 side="BUY"
-                if int(_field(entry, "type", POSITION_TYPE_BUY)) == POSITION_TYPE_BUY
+                if _history_int(_field(entry, "type", POSITION_TYPE_BUY), strict=strict) == POSITION_TYPE_BUY
                 else "SELL",
                 volume_initial=initial,
                 volume_current=current if current is not None else initial,
                 price_open=_decimal(_field(entry, "price_open")),
-                state=int(_field(entry, "state", 0) or 0),
-                magic=int(_field(entry, "magic", 0) or 0),
+                state=state_value,
+                magic=_history_int(_field(entry, "magic", 0), strict=strict),
                 comment=str(_field(entry, "comment", "") or ""),
-                time_setup=_utc(_field(entry, "time_setup")),
-                time_done=_utc(_field(entry, "time_done")),
+                time_setup=setup,
+                time_done=done,
+                time_basis=time_basis,
             )
         )
     return sorted(orders, key=lambda item: (item.time_setup or datetime.min.replace(tzinfo=timezone.utc), item.ticket))
@@ -460,6 +588,8 @@ class RecoveryResult:
 def reconcile_record(
     terminal: MT5Terminal,
     record: Mapping[str, Any],
+    *,
+    now: datetime | None = None,
 ) -> RecoveryResult:
     """Determine what happened to one unresolved order.  Sends nothing.
 
@@ -472,19 +602,92 @@ def reconcile_record(
 
     previous = str(record.get("state", "UNRESOLVED")).upper()
     request_id = str(record.get("request_id", ""))
-    magic = int(record.get("magic") or 0)
-    comment = str(record.get("comment") or request_id)[:31]
+    try:
+        magic = int(record.get("magic") or 0)
+        ticket = int(record.get("order_ticket") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return RecoveryResult(
+            request_id=request_id,
+            previous_state=previous,
+            state="UNRESOLVED",
+            evidence="recovery_identity_invalid",
+            order_ticket=0,
+            deal_tickets=(),
+            volume_matched=Decimal(0),
+            resolved=False,
+            resend_allowed=False,
+        )
+
+    # New records persist the exact deterministic comment sent to MT5.  Legacy
+    # records may contain the old full short id or its truncated prefix.  Never
+    # trust an arbitrary stored value: it must match the id-derived comment or
+    # the legacy representation, and a truncated long id is not exact evidence.
+    explicit_comment = str(record.get("broker_comment") or "")
+    legacy_comment = str(record.get("comment") or "")
+    try:
+        derived_comment = broker_comment(request_id)
+    except (TypeError, ValueError):
+        derived_comment = ""
+    stored_comment = explicit_comment or legacy_comment
+    legacy_prefix = request_id[:31] if request_id else ""
+    if (
+        not stored_comment
+        or not derived_comment
+        or len(stored_comment.encode("utf-8")) > 31
+    ):
+        return RecoveryResult(
+            request_id=request_id,
+            previous_state=previous,
+            state="UNRESOLVED",
+            evidence="request_comment_unavailable",
+            order_ticket=ticket,
+            deal_tickets=(),
+            volume_matched=Decimal(0),
+            resolved=False,
+            resend_allowed=False,
+            detail="exact MT5 request comment is not available",
+        )
+    if stored_comment not in {derived_comment, legacy_prefix}:
+        return RecoveryResult(
+            request_id=request_id,
+            previous_state=previous,
+            state="UNRESOLVED",
+            evidence="request_comment_mismatch",
+            order_ticket=ticket,
+            deal_tickets=(),
+            volume_matched=Decimal(0),
+            resolved=False,
+            resend_allowed=False,
+            detail="stored request comment does not belong to this request id",
+        )
+    legacy_prefix_only = (
+        stored_comment == legacy_prefix
+        and stored_comment != derived_comment
+        and len(request_id.encode("utf-8")) > 31
+    )
+    if legacy_prefix_only and not ticket:
+        return RecoveryResult(
+            request_id=request_id,
+            previous_state=previous,
+            state="UNRESOLVED",
+            evidence="legacy_comment_ambiguous",
+            order_ticket=ticket,
+            deal_tickets=(),
+            volume_matched=Decimal(0),
+            resolved=False,
+            resend_allowed=False,
+            detail="a truncated legacy comment needs a broker ticket for recovery",
+        )
+    comment = stored_comment
     symbol = str(record.get("provider_symbol") or record.get("symbol") or "")
     side = str(record.get("side") or "")
-    ticket = int(record.get("order_ticket") or 0)
 
-    start, end = _time_window(record)
     try:
-        orders = history_orders(terminal, start=start, end=end)
-        deals = history_deals(terminal, start=start, end=end)
+        start, end = _time_window(record, now=now)
+        orders = history_orders(terminal, start=start, end=end, strict=True)
+        deals = history_deals(terminal, start=start, end=end, strict=True)
         positions = terminal_positions(terminal)
-        history_ok = True
-    except MT5ReconciliationError as exc:
+    except MT5Error as exc:
         return RecoveryResult(
             request_id=request_id,
             previous_state=previous,
@@ -498,47 +701,135 @@ def reconcile_record(
             detail=exc.reason,
         )
 
-    matching_orders = [
+    def unresolved(evidence: str, detail: str = "") -> RecoveryResult:
+        return RecoveryResult(
+            request_id=request_id,
+            previous_state=previous,
+            state="UNRESOLVED",
+            evidence=evidence,
+            order_ticket=ticket,
+            deal_tickets=(),
+            volume_matched=Decimal(0),
+            resolved=False,
+            resend_allowed=False,
+            detail=detail,
+        )
+
+    if not symbol or not magic or side.upper() not in {"BUY", "SELL"}:
+        return unresolved("recovery_identity_missing")
+
+    def same_symbol(value: Any) -> bool:
+        return str(getattr(value, "symbol", "") or "").upper() == symbol.upper()
+
+    def same_magic(value: Any) -> bool:
+        return not magic or int(getattr(value, "magic", 0) or 0) == magic
+
+    def same_comment(value: Any) -> bool:
+        # A ticket identifies a position/order, not permission to ignore a
+        # conflicting broker comment.  The stored value has already been
+        # checked against either the derived comment or an allowed legacy form.
+        return str(getattr(value, "comment", "") or "") == comment
+
+    def conflicting_comment(value: Any) -> bool:
+        observed = str(getattr(value, "comment", "") or "")
+        # Missing comment metadata is not evidence; it remains unresolved if
+        # there is no exact row.  A different nonempty comment is a conflict
+        # even when another row for the same ticket happens to match.
+        return bool(observed) and observed != comment
+
+    ticket_orders_all = [item for item in orders if ticket and item.ticket == ticket]
+    ticket_deals_all = [item for item in deals if ticket and item.order == ticket]
+    if ticket and (
+        any(
+            not same_symbol(item)
+            or not same_magic(item)
+            or item.side.upper() != side.upper()
+            for item in ticket_orders_all + ticket_deals_all
+        )
+    ):
+        return unresolved("recovery_identity_mismatch")
+
+    if ticket and any(
+        conflicting_comment(item) for item in ticket_orders_all + ticket_deals_all
+    ):
+        return unresolved("recovery_comment_mismatch")
+
+    if ticket:
+        # A ticket supplements, but never replaces, exact comment evidence.
+        matching_orders = [item for item in ticket_orders_all if same_comment(item)]
+        matching_deals = [item for item in ticket_deals_all if same_comment(item)]
+    else:
+        matching_orders = [
+            item
+            for item in orders
+            if item.magic == magic
+            and item.comment == comment
+            and same_symbol(item)
+            and (not side or item.side.upper() == side.upper())
+        ]
+        matching_deals = [
+            item
+            for item in deals
+            if item.magic == magic
+            and item.comment == comment
+            and same_symbol(item)
+            and (not side or item.side.upper() == side.upper())
+        ]
+
+    if len({item.ticket for item in matching_orders}) > 1:
+        return unresolved("ambiguous_order_history")
+    if len({item.order or item.ticket for item in matching_deals}) > 1:
+        return unresolved("ambiguous_deal_history")
+
+    try:
+        requested = Decimal(str(record.get("volume") or record.get("volume_requested") or 0))
+    except Exception:
+        return unresolved("recovery_volume_invalid")
+    if not requested.is_finite() or requested <= 0:
+        return unresolved("recovery_volume_invalid")
+    is_close = bool(record.get("close_position_id"))
+    fill_deals = [
         item
-        for item in orders
-        if (ticket and item.ticket == ticket)
-        or (
-            (not ticket)
-            and item.magic == magic
-            and item.comment[: len(comment)] == comment
-            and item.symbol.upper() == symbol.upper()
+        for item in matching_deals
+        if (
+            item.entry in (DEAL_ENTRY_OUT, DEAL_ENTRY_OUT_BY)
+            if is_close
+            else item.entry in (DEAL_ENTRY_IN, DEAL_ENTRY_INOUT)
         )
     ]
-    matching_deals = [
-        item
-        for item in deals
-        if (ticket and item.order == ticket)
-        or (
-            item.magic == magic
-            and item.comment[: len(comment)] == comment
-            and item.symbol.upper() == symbol.upper()
-            and item.side.upper() == side.upper()
-        )
-    ]
-    filled = sum(
-        (item.volume for item in matching_deals if item.entry in (DEAL_ENTRY_IN, DEAL_ENTRY_INOUT)),
-        Decimal(0),
-    )
-    requested = Decimal(str(record.get("volume") or record.get("volume_requested") or 0))
+    filled = sum((item.volume for item in fill_deals), Decimal(0))
     deal_tickets = tuple(item.ticket for item in matching_deals)
 
     if matching_orders:
-        state = matching_orders[-1].state_name
+        latest = matching_orders[-1]
+        state = latest.state_name
+        if matching_deals and filled > requested:
+            return unresolved("recovery_volume_mismatch")
+        if matching_deals and state in {"PLACED", "CANCELED", "REJECTED", "EXPIRED"}:
+            # Any deal attached to a supposedly unfilled/placed order is
+            # conflicting evidence, even when it is not the requested fill type.
+            return unresolved("recovery_order_deal_conflict")
         if state == "FILLED":
+            # An order marked FILLED is not sufficient proof of the requested
+            # quantity.  The corresponding deal(s) must also be present and
+            # account for the full fill; otherwise leave the request blocking.
+            if not matching_deals:
+                return unresolved("recovery_fill_volume_unavailable")
+            if filled < requested:
+                resolved_state = "PARTIAL"
+                resolved = False
+            else:
+                resolved_state = "FILLED"
+                resolved = True
             return RecoveryResult(
                 request_id=request_id,
                 previous_state=previous,
-                state="FILLED",
+                state=resolved_state,
                 evidence="order_history",
-                order_ticket=matching_orders[-1].ticket,
+                order_ticket=latest.ticket,
                 deal_tickets=deal_tickets,
                 volume_matched=filled,
-                resolved=True,
+                resolved=resolved,
                 resend_allowed=False,
             )
         if state in {"CANCELED", "REJECTED", "EXPIRED"}:
@@ -547,7 +838,7 @@ def reconcile_record(
                 previous_state=previous,
                 state="REJECTED",
                 evidence=f"order_history_{state.lower()}",
-                order_ticket=matching_orders[-1].ticket,
+                order_ticket=latest.ticket,
                 deal_tickets=deal_tickets,
                 volume_matched=filled,
                 resolved=True,
@@ -559,19 +850,18 @@ def reconcile_record(
                 previous_state=previous,
                 state="PARTIAL",
                 evidence="order_history_partial",
-                order_ticket=matching_orders[-1].ticket,
+                order_ticket=latest.ticket,
                 deal_tickets=deal_tickets,
                 volume_matched=filled,
                 resolved=False,
                 resend_allowed=False,
             )
-        # PLACED: still live at the broker.
         return RecoveryResult(
             request_id=request_id,
             previous_state=previous,
             state="ACCEPTED",
             evidence="order_history_placed",
-            order_ticket=matching_orders[-1].ticket,
+            order_ticket=latest.ticket,
             deal_tickets=deal_tickets,
             volume_matched=filled,
             resolved=False,
@@ -579,6 +869,10 @@ def reconcile_record(
         )
 
     if matching_deals:
+        if filled <= 0:
+            return unresolved("recovery_deal_volume_unavailable")
+        if filled > requested:
+            return unresolved("recovery_volume_mismatch")
         state = "PARTIAL" if filled < requested else "FILLED"
         return RecoveryResult(
             request_id=request_id,
@@ -592,53 +886,75 @@ def reconcile_record(
             resend_allowed=False,
         )
 
-    matching_positions = [
-        item
-        for item in positions
-        if item.magic == magic and item.symbol.upper() == symbol.upper()
-    ]
+    if ticket:
+        ticket_positions_all = [item for item in positions if item.ticket == ticket]
+        matching_positions = [item for item in ticket_positions_all if same_comment(item)]
+    else:
+        ticket_positions_all = []
+        matching_positions = [
+            item
+            for item in positions
+            if item.magic == magic
+            and item.comment == comment
+            and same_symbol(item)
+            and (not side or item.side.upper() == side.upper())
+        ]
+    if ticket and any(
+        not same_symbol(item)
+        or not same_magic(item)
+        or item.side.upper() != side.upper()
+        for item in ticket_positions_all
+    ):
+        return unresolved("recovery_identity_mismatch")
+    if ticket and any(conflicting_comment(item) for item in ticket_positions_all):
+        return unresolved("recovery_comment_mismatch")
+    if len(matching_positions) > 1:
+        return unresolved("ambiguous_open_position")
     if matching_positions:
-        # A position exists with our magic but no history row in the window:
-        # the order did execute, but the volume cannot be proven.
         return RecoveryResult(
             request_id=request_id,
             previous_state=previous,
             state="ACCEPTED",
-            evidence="open_position_magic_match",
-            order_ticket=ticket,
+            evidence="open_position_comment_match" if not ticket else "open_position_ticket_match",
+            order_ticket=ticket or matching_positions[0].ticket,
             deal_tickets=(),
-            volume_matched=sum((item.volume for item in matching_positions), Decimal(0)),
+            volume_matched=matching_positions[0].volume,
             resolved=False,
             resend_allowed=False,
         )
-
-    if history_ok:
-        return RecoveryResult(
-            request_id=request_id,
-            previous_state=previous,
-            state="RESOLVED_NOT_PLACED",
-            evidence="history_absence",
-            order_ticket=ticket,
-            deal_tickets=(),
-            volume_matched=Decimal(0),
-            resolved=True,
-            resend_allowed=False,
-            detail=f"window={start.isoformat()}..{end.isoformat()}",
+    # A same-strategy/symbol open position with a different or missing comment
+    # is not proof that this request was not placed.  Keep it unresolved rather
+    # than turning an ambiguous broker state into a clean negative answer.
+    if any(same_magic(item) and same_symbol(item) for item in positions):
+        return unresolved("open_position_comment_mismatch")
+    # Absence of an exact comment is not proof of absence when the broker has
+    # other history for the same strategy and symbol in the same window.  A
+    # rewritten/missing comment or an unrelated same-strategy row must keep the
+    # request unresolved rather than turning uncertainty into RESOLVED_NOT_PLACED.
+    related_history = [
+        item for item in (*orders, *deals) if same_magic(item) and same_symbol(item)
+    ]
+    if related_history:
+        return unresolved(
+            "history_comment_mismatch",
+            f"unmatched_history_rows={len(related_history)}",
         )
-    return RecoveryResult(  # pragma: no cover - guarded above
+
+    return RecoveryResult(
         request_id=request_id,
         previous_state=previous,
-        state="UNRESOLVED",
-        evidence="history_unavailable",
+        state="RESOLVED_NOT_PLACED",
+        evidence="history_absence",
         order_ticket=ticket,
         deal_tickets=(),
         volume_matched=Decimal(0),
-        resolved=False,
+        resolved=True,
         resend_allowed=False,
+        detail=f"window={start.isoformat()}..{end.isoformat()}",
     )
 
 
 def terminal_positions(terminal: MT5Terminal) -> list[MT5Position]:
     from .orders import open_positions
 
-    return open_positions(terminal)
+    return open_positions(terminal, strict=True)

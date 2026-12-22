@@ -110,16 +110,16 @@ class ConnectionRefused(Exception):
 #: relaxing a check, and none echoes a value from the settings document.
 CONNECT_HINTS: dict[str, str] = {
     "mt5_account_mismatch": (
-        "MetaTrader 5 has a different account open than the one "
-        "mt5_settings.local.json names. Change to the configured account inside "
-        "MetaTrader 5, then attach again. Setup will not accept a different "
-        "account, overwrite the expected identity, or switch accounts."
+        "MetaTrader 5 has a different account open than the one saved in the "
+        "connection profile. Change to the intended account inside MetaTrader 5, "
+        "then attach again. Setup will not accept a different account, overwrite "
+        "the expected identity, or switch accounts."
     ),
     "mt5_server_mismatch": (
-        "The terminal is connected to a different broker server than the one "
-        "mt5_settings.local.json names. Switch to an account on the configured "
-        "server inside MetaTrader 5, then press Connect again -- or correct the "
-        "settings document if that server is the one you meant."
+        "The terminal is connected to a different broker server than the one saved "
+        "in the connection profile. Switch to an account on the intended server "
+        "inside MetaTrader 5, then press Connect again. AXIOM will not overwrite "
+        "the expected identity or switch accounts."
     ),
     "mt5_saved_identity_mismatch": (
         "The selected terminal reports a different server or account from the "
@@ -274,7 +274,7 @@ class MT5ObservationSource:
             raise ConnectionRefused(
                 "mt5_settings_invalid",
                 validation.reason,
-                "Fix the local settings document, then try again.",
+                "Open Setup and the Strategy guided form to create a valid non-secret profile, then try again.",
             )
         selection, selection_error = self._selection_for_connect()
         if selection_error is not None:
@@ -751,7 +751,12 @@ class ObservationSession:
     # -- the only mutating operations, both explicit --------------------
 
     def connect(self) -> dict[str, Any]:
-        """Connect because the operator asked.  Never called implicitly."""
+        """Attach explicitly, including the read-only saved-profile launch refresh.
+
+        This never calls ``MT5.login`` or changes the terminal account.  The
+        launch caller is the only implicit attach boundary; it stops before
+        authorization, arming, worker start, or order submission.
+        """
 
         if self.state == CONNECTED:
             # Idempotent: pressing Connect twice must not re-open a session or
@@ -982,10 +987,10 @@ def locked_session(
     """
 
     resolved_detail = detail or (
-        "No MetaTrader 5 connection profile has been saved yet (mt5_settings.local.json)."
+        "No MetaTrader 5 connection profile has been saved yet."
     )
     resolved_hint = hint or (
-        "Open Setup, select a running terminal, and save the non-secret connection profile."
+        "Open Setup, select a running terminal, and confirm its existing identity; then use the Strategy guided form."
     )
 
     class _Unavailable:

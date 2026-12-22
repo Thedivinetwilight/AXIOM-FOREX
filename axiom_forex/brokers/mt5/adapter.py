@@ -40,6 +40,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from ...live.approval import LiveApprovalDecision, LiveOrderIntent
 from ...live.instruments import CurrencyPairSpec
+from ...request_id import is_safe_request_id
 
 from ...config.mt5 import (
     MT5ExecutionMode,
@@ -59,6 +60,7 @@ from .orders import (
     MT5Position,
     MT5ProtectionOutcome,
     TRADE_ACTION_SLTP,
+    broker_comment,
     build_market_request,
     check_order,
     close_volume_check,
@@ -70,6 +72,7 @@ from .orders import (
     send_protection_modification,
     stop_distance_points,
     stop_loss_confirmed,
+    take_profit_price,
 )
 from .reconcile import (
     MT5_BLOCKING_STATES,
@@ -88,13 +91,24 @@ from .symbols import (
 )
 from .terminal import (
     ACCOUNT_MODE_UNCONFIRMED,
+    TIME_BASIS_UNCONFIRMED,
+    TIME_BASIS_UTC,
     MT5DataRefused,
     MT5Error,
     MT5Terminal,
     MT5TerminalStatus,
+    quote_age_seconds,
 )
 
 CAPABILITY_VERSION = "1"
+
+# Protection amendments are mutations too, but they do not have fill volume.
+# Keep their journal separate from market-order recovery records.  A pending or
+# unreadable journal entry is a broker-mutation blocker, never permission to
+# replay an SL/TP request.
+PROTECTION_SNAPSHOT_KIND = "mt5_protection_modification"
+PROTECTION_JOURNAL_BLOCKER = "__protection_journal_unavailable__"
+PROTECTION_FINAL_STATES = frozenset({"CONFIRMED", "REJECTED", "REFUSED"})
 BROKER_ID = "mt5_terminal"
 
 #: A durable epoch marks an identity-authority boundary before a connection
@@ -289,6 +303,8 @@ class MT5TradingAdapter:
         #: Request-id idempotency for non-volume SL/TP actions. Unresolved
         #: outcomes are reconciled against the position read-back, never resent.
         self._protection_modification_results: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        self._protection_journal_error = ""
+        self._load_protection_modification_journal()
 
     # -- connection -----------------------------------------------------
 
@@ -369,6 +385,17 @@ class MT5TradingAdapter:
             raise MT5SubmitRefused("mt5_execution_controller_unrecognized")
         if not self._armed or not self.armed_account_matches_current:
             raise MT5SubmitRefused("mt5_execution_not_armed")
+        if not self.account_is_demo or not self.account_mode_confirmed:
+            raise MT5SubmitRefused("mt5_demo_account_required")
+        session = getattr(controller, "session", None)
+        strategy_id = str(getattr(session, "strategy_id", "") or "").strip()
+        if strategy_id == "axiom_m1_trend_starter_v1" or self._starter_risk_fields_present():
+            # Start is a broker-mutation boundary for every route, including
+            # closes and SL/TP amendments.  Do not let an incomplete starter
+            # profile open that boundary merely because the worker is injected.
+            # The exact starter identity is checked too: blank risk fields must
+            # not turn a missing policy into an apparently ready Start action.
+            self._exit_policy(strategy_id)
         selection_problem = self._selection_problem(self._terminal)
         if selection_problem is not None:
             raise MT5SubmitRefused(*selection_problem)
@@ -610,6 +637,8 @@ class MT5TradingAdapter:
         self._symbol_cache.clear()
         self._last_recovery = ()
         self._protection_modification_results.clear()
+        self._protection_journal_error = ""
+        self._load_protection_modification_journal()
         self._identity_verified = False
 
     def _write_authority_invalidation_epoch(self) -> bool:
@@ -703,9 +732,9 @@ class MT5TradingAdapter:
 
     @property
     def account_is_demo(self) -> bool:
-        """True only when the terminal positively says DEMO."""
+        """True only for a positively reported, confirmed DEMO mode."""
 
-        return self.account_mode == "DEMO"
+        return self.account_mode == "DEMO" and self.account_mode_confirmed
 
     def account_fingerprint(self, login: int | None = None) -> str:
         """Stable, non-reversible account identifier for audits and reports."""
@@ -753,9 +782,9 @@ class MT5TradingAdapter:
 
         Nothing here is inherited from another account: currency, leverage,
         margin/position accounting, and any declared profile are read from the
-        terminal for this account and checked on their own.  Account mode is
-        reported and audited, but it is **not** a trading gate: the account is
-        the operator's choice in the terminal.
+        terminal for this account and checked on their own.  This deployment
+        is strictly demo-only: an unconfirmed or real account invalidates the
+        terms and therefore also blocks authorization and every order route.
         """
 
         problems: list[str] = []
@@ -780,9 +809,12 @@ class MT5TradingAdapter:
             problems.append("position_accounting_unsupported")
         if not terms.trade_allowed:
             problems.append("terminal_trading_not_allowed")
-        if not self._status.account_mode_confirmed:
-            # Visible and audited, deliberately not a blocker.
-            notes.append(f"account_mode_unconfirmed:{self._status.account_mode}")
+        if not self.account_is_demo or not self.account_mode_confirmed:
+            problems.append(
+                "real_account_forbidden"
+                if self._status.account_mode == "REAL"
+                else "account_mode_not_confirmed_demo"
+            )
 
         declared_currency = self.settings.declared_account_currency
         if declared_currency and terms.currency != declared_currency.strip().upper():
@@ -915,7 +947,8 @@ class MT5TradingAdapter:
         return {
             "account": self.redacted_account(),
             "account_id": self.account_fingerprint() if self._status else "",
-            # The trading setting and the account mode are independent.
+            # The trading setting is separate from authorization; a confirmed
+            # DEMO account is additionally required by the demo-only gate.
             "trading_enabled_setting": self.settings.trading_enabled,
             "trading_mode_setting": self.settings.mode_label(),
             "armed": self._armed,
@@ -1101,11 +1134,12 @@ class MT5TradingAdapter:
     # -- instruments and data -------------------------------------------
 
     def symbol_for(self, spec: CurrencyPairSpec) -> str:
-        cached = self._symbol_cache.get(str(spec.pair))
+        identity = str(getattr(spec, "instrument_key", "") or spec.pair or "")
+        cached = self._symbol_cache.get(identity)
         if cached and cached[1] is spec:
             return cached[0]
         symbol = self.terminal.resolve_symbol(spec)
-        self._symbol_cache[str(spec.pair)] = (symbol, spec)
+        self._symbol_cache[identity] = (symbol, spec)
         return symbol
 
     def symbol_info(self, spec: CurrencyPairSpec):
@@ -1167,7 +1201,10 @@ class MT5TradingAdapter:
         """
 
         pair = str(
-            getattr(spec, "canonical_pair", "") or getattr(spec, "pair", "") or ""
+            getattr(spec, "instrument_key", "")
+            or getattr(spec, "canonical_pair", "")
+            or getattr(spec, "pair", "")
+            or ""
         )
         declared = (
             str(text).strip()
@@ -1279,6 +1316,100 @@ class MT5TradingAdapter:
 
         return list(_unprotected(self.positions(), magic=int(self.settings.magic)))
 
+    # -- durable protection-mutation journal -----------------------------
+
+    @staticmethod
+    def _protection_snapshot_id(request_id: str) -> str:
+        return f"mt5-protection:{request_id}"
+
+    def _load_protection_modification_journal(self) -> None:
+        """Restore durable SL/TP requests without treating missing evidence as safe."""
+
+        try:
+            snapshots = self.repository.list_snapshots(kind=PROTECTION_SNAPSHOT_KIND)
+        except Exception:
+            self._protection_journal_error = "mt5_protection_journal_unavailable"
+            return
+        for payload in snapshots:
+            try:
+                if not isinstance(payload, Mapping):
+                    raise ValueError("protection_journal_payload_invalid")
+                request_id = payload.get("request_id")
+                if not is_safe_request_id(request_id):
+                    raise ValueError("protection_journal_request_id_invalid")
+                if payload.get("snapshot_id") != self._protection_snapshot_id(request_id):
+                    raise ValueError("protection_journal_snapshot_mismatch")
+                identity = payload.get("identity")
+                result = payload.get("result")
+                if not isinstance(identity, Mapping) or not isinstance(result, Mapping):
+                    raise ValueError("protection_journal_record_invalid")
+                if str(identity.get("request_id") or "") != request_id:
+                    raise ValueError("protection_journal_identity_mismatch")
+                if request_id in self._protection_modification_results:
+                    raise ValueError("protection_journal_duplicate")
+                self._protection_modification_results[request_id] = (
+                    dict(identity), dict(result)
+                )
+            except Exception:
+                # One corrupt durable record must not make the journal look empty.
+                self._protection_modification_results.clear()
+                self._protection_journal_error = "mt5_protection_journal_invalid"
+                return
+
+    def _store_protection_modification(
+        self,
+        request_id: str,
+        identity: Mapping[str, Any],
+        result: Mapping[str, Any],
+    ) -> None:
+        """Write the durable record and update the in-memory idempotency index."""
+
+        stored_identity = dict(identity)
+        stored_result = dict(result)
+        self._protection_modification_results[request_id] = (stored_identity, stored_result)
+        snapshot_id = self._protection_snapshot_id(request_id)
+        try:
+            existing = self.repository.get_snapshot(snapshot_id)
+            if existing is not None:
+                if not isinstance(existing, Mapping):
+                    raise ValueError("protection_journal_existing_invalid")
+                if (
+                    str(existing.get("request_id") or "") != request_id
+                    or existing.get("identity") != stored_identity
+                ):
+                    raise ValueError("protection_journal_request_id_reused")
+                existing_result = existing.get("result")
+                if not isinstance(existing_result, Mapping):
+                    raise ValueError("protection_journal_existing_result_invalid")
+                existing_state = str(existing_result.get("state") or "").upper()
+                new_state = str(stored_result.get("state") or "").upper()
+                # A pending write-ahead record is never a license to send the
+                # same request again.  Final evidence is likewise not overwritten
+                # by a later ambiguous result from another adapter instance.
+                if new_state == "SUBMITTING" or (
+                    existing_state in PROTECTION_FINAL_STATES
+                    and existing_state != new_state
+                ):
+                    raise ValueError("protection_journal_state_regression")
+            self.repository.save_snapshot(
+                snapshot_id,
+                PROTECTION_SNAPSHOT_KIND,
+                {
+                    "request_id": request_id,
+                    "identity": stored_identity,
+                    "result": stored_result,
+                },
+            )
+        except Exception as exc:
+            self._protection_journal_error = "mt5_protection_journal_unavailable"
+            try:
+                self.disarm(reason="protection_journal_write_failed")
+            except Exception:
+                pass
+            raise MT5SubmitRefused(
+                "mt5_protection_journal_unavailable", type(exc).__name__
+            ) from exc
+
     # -- recover --------------------------------------------------------
 
     def _record_account_fingerprint(self, record: Mapping[str, Any]) -> str:
@@ -1338,7 +1469,7 @@ class MT5TradingAdapter:
 
         blocking = []
         for record in self._mt5_orders():
-            if str(record.get("state", "")).upper() not in MT5_BLOCKING_STATES:
+            if str(record.get("state", "")).upper() in MT5_FINAL_STATES:
                 continue
             if not self._record_account_fingerprint(record):
                 blocking.append(str(record.get("request_id", "")))
@@ -1349,18 +1480,29 @@ class MT5TradingAdapter:
 
         ids: list[str] = []
         for record in self.account_orders():
-            if str(record.get("state", "")).upper() in MT5_BLOCKING_STATES:
+            if str(record.get("state", "")).upper() not in MT5_FINAL_STATES:
                 ids.append(str(record.get("request_id", "")))
         return sorted(item for item in ids if item)
 
     def unresolved_protection_modification_ids(self) -> list[str]:
         """Protection changes whose exact SL/TP pair lacks broker read-back."""
 
-        return sorted(
-            request_id
-            for request_id, (_identity, result) in self._protection_modification_results.items()
-            if str(result.get("state") or "").upper() == "UNRESOLVED"
-        )
+        if self._protection_journal_error:
+            return [PROTECTION_JOURNAL_BLOCKER]
+        current = self._current_fingerprint()
+        ids: list[str] = []
+        for request_id, (_identity, result) in self._protection_modification_results.items():
+            state = str(result.get("state") or "").upper()
+            if state in PROTECTION_FINAL_STATES:
+                continue
+            # A different, positively identified account does not inherit this
+            # account's uncertainty.  An unattributed record does block, because
+            # silently dropping it would be a fail-open restart path.
+            fingerprint = str(result.get("account_fingerprint") or "")
+            if current and fingerprint and fingerprint != current:
+                continue
+            ids.append(request_id)
+        return sorted(ids)
 
     @_account_serialized
     def reconcile_protection_modifications(self) -> dict[str, list[str]]:
@@ -1368,6 +1510,8 @@ class MT5TradingAdapter:
 
         resolved: list[str] = []
         unresolved = self.unresolved_protection_modification_ids()
+        if self._protection_journal_error:
+            return {"resolved": resolved, "unresolved": unresolved}
         # No ambiguous mutation exists to reconcile, so do not perform an
         # unrelated account refresh before the caller's own authorization
         # checks.  That preserves the precise account-change refusal reason.
@@ -1382,6 +1526,8 @@ class MT5TradingAdapter:
             return {"resolved": resolved, "unresolved": unresolved}
 
         for request_id in unresolved:
+            if request_id not in self._protection_modification_results:
+                continue
             identity, prior = self._protection_modification_results[request_id]
             if (
                 not current_fingerprint
@@ -1445,7 +1591,13 @@ class MT5TradingAdapter:
                 ),
                 "permits_resend": False,
             }
-            self._protection_modification_results[request_id] = (identity, reconciled)
+            try:
+                self._store_protection_modification(request_id, identity, reconciled)
+            except Exception:
+                # A confirmed readback is not durably recorded if the journal
+                # write failed; keep the pending record blocking.
+                self._protection_modification_results[request_id] = (identity, prior)
+                continue
             self._audit(
                 "MT5_PROTECTION_MODIFICATION_RECONCILED",
                 allowed=True,
@@ -1464,29 +1616,41 @@ class MT5TradingAdapter:
         """Resolve what happened to every MT5 order left in doubt."""
 
         results: list[RecoveryResult] = []
-        for record in self.account_orders():
+        records = self.account_orders()
+        unknown_state = any(
+            str(record.get("state", "")).upper() not in MT5_FINAL_STATES
+            and str(record.get("state", "")).upper() not in MT5_BLOCKING_STATES
+            for record in records
+        )
+        for record in records:
             state = str(record.get("state", "")).upper()
             if state not in MT5_BLOCKING_STATES:
+                # Unknown states remain blocking through unresolved_request_ids;
+                # they are never guessed to be final or to mean "not placed".
                 continue
             try:
-                result = reconcile_record(self.terminal, record)
-            except MT5Error as exc:
+                result = reconcile_record(self.terminal, record, now=self.clock())
+            except Exception as exc:
+                try:
+                    order_ticket = int(record.get("order_ticket") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    order_ticket = 0
                 result = RecoveryResult(
                     request_id=str(record.get("request_id", "")),
                     previous_state=state,
                     state="UNRESOLVED",
                     evidence="recovery_failed",
-                    order_ticket=int(record.get("order_ticket") or 0),
+                    order_ticket=order_ticket,
                     deal_tickets=(),
                     volume_matched=Decimal(0),
                     resolved=False,
                     resend_allowed=False,
-                    detail=exc.reason,
+                    detail=str(getattr(exc, "reason", "") or type(exc).__name__),
                 )
             self._persist_recovery(record, result)
             results.append(result)
         self._last_recovery = tuple(results)
-        if any(item.state in {"UNRESOLVED", "ACCEPTED"} for item in results):
+        if unknown_state or any(item.state in {"UNRESOLVED", "ACCEPTED", "PARTIAL"} for item in results):
             # An order in doubt is a trading gate, not an account artifact: no
             # new order goes out until it is explained.  (A partial fill is
             # likewise already blocking through ``unresolved_request_ids``.)
@@ -1530,7 +1694,8 @@ class MT5TradingAdapter:
 
         broker = self.positions()
         mapping = {
-            symbol: str(spec.pair) for symbol, spec in self._symbol_cache.values()
+            symbol: str(getattr(spec, "instrument_key", "") or spec.pair)
+            for symbol, spec in self._symbol_cache.values()
         }
         current = self._current_fingerprint()
         scoped = [
@@ -1644,7 +1809,14 @@ class MT5TradingAdapter:
                 symbol=str(symbol or ""),
                 reason="mt5_execution_route_required",
             )
-        request_id = str(request_id or "").strip()
+        if not self.account_is_demo or not self.account_mode_confirmed:
+            return self._protection_refusal(
+                request_id=str(request_id or "").strip(),
+                ticket=0,
+                symbol=str(symbol or ""),
+                reason="mt5_demo_account_required",
+            )
+        request_id = request_id if isinstance(request_id, str) else ""
         try:
             position_ticket = int(ticket)
         except (TypeError, ValueError, OverflowError):
@@ -1671,7 +1843,7 @@ class MT5TradingAdapter:
                 detail=detail,
             )
 
-        if not request_id or len(request_id) > 128 or position_ticket <= 0:
+        if not is_safe_request_id(request_id) or position_ticket <= 0:
             return self._protection_refusal(
                 request_id=request_id,
                 ticket=position_ticket,
@@ -1689,7 +1861,11 @@ class MT5TradingAdapter:
             "stop_price": str(requested_stop),
             "target_price": None if requested_target is None else str(requested_target),
             "expected_position": {
-                key: str(expected.get(key, ""))
+                key: (
+                    int(expected.get(key, -1))
+                    if key == "magic" and str(expected.get(key, "")).strip().lstrip("-").isdigit()
+                    else str(expected.get(key, ""))
+                )
                 for key in (
                     "ticket", "symbol", "side", "lots", "volume", "entry_price",
                     "price_open", "stop_price", "stop_loss", "target_price",
@@ -1698,6 +1874,13 @@ class MT5TradingAdapter:
             },
         }
         self.reconcile_protection_modifications()
+        if self._protection_journal_error:
+            return self._protection_refusal(
+                request_id=request_id,
+                ticket=position_ticket,
+                symbol=symbol,
+                reason="mt5_protection_journal_unavailable",
+            )
         previous = self._protection_modification_results.get(request_id)
         if previous is not None:
             previous_identity, previous_result = previous
@@ -1726,6 +1909,11 @@ class MT5TradingAdapter:
             if not validation.valid:
                 raise MT5SubmitRefused("mt5_settings_invalid", validation.reason)
             self.settings.assert_trading_allowed()
+            policy = self._exit_policy(strategy_id)
+            if policy == "MANUAL_CLOSE" and requested_target is not None:
+                raise MT5SubmitRefused("mt5_exit_policy_conflict")
+            if policy == "TAKE_PROFIT" and requested_target is None:
+                raise MT5SubmitRefused("mt5_exit_policy_target_required")
             if not self.connected or self._status is None:
                 raise MT5SubmitRefused("mt5_not_connected")
             # The order route is the shared session, and that session must still
@@ -1904,9 +2092,7 @@ class MT5TradingAdapter:
                     classification="NO_CHANGES",
                     live=True,
                 )
-                self._protection_modification_results[request_id] = (
-                    request_identity, already
-                )
+                self._store_protection_modification(request_id, request_identity, already)
                 return already
 
             if requested_stop.as_tuple().exponent < -int(info.digits):
@@ -1914,6 +2100,7 @@ class MT5TradingAdapter:
             if requested_target is not None and requested_target.as_tuple().exponent < -int(info.digits):
                 raise MT5SubmitRefused("mt5_protection_target_precision_invalid")
             tick = self.terminal.tick(symbol)
+            self._require_fresh_quote(tick, None)
             minimum_points = max(int(info.stops_level or 0), int(info.freeze_level or 0))
             minimum_distance = info.point * minimum_points
             if position.side == "BUY":
@@ -1976,11 +2163,29 @@ class MT5TradingAdapter:
                     verified=False,
                     live=True,
                 )
-                self._protection_modification_results[request_id] = (
-                    request_identity, refused
-                )
+                self._store_protection_modification(request_id, request_identity, refused)
                 return refused
 
+            pending = {
+                "request_id": request_id,
+                "ticket": str(position_ticket),
+                "symbol": symbol,
+                "state": "SUBMITTING",
+                "sent": False,
+                "unknown": True,
+                "verified": False,
+                "reason": "mt5_protection_write_ahead",
+                "detail": "durable record written before order_send",
+                "requested_stop_loss": str(requested_stop),
+                "requested_take_profit": (
+                    None if requested_target is None else str(requested_target)
+                ),
+                "account_fingerprint": fingerprint,
+                "permits_resend": False,
+            }
+            # This write-ahead record is mandatory.  If it cannot be persisted,
+            # the outer refusal path returns before order_send is entered.
+            self._store_protection_modification(request_id, request_identity, pending)
             self._audit(
                 "MT5_PROTECTION_MODIFICATION_SUBMITTING",
                 allowed=True,
@@ -2082,9 +2287,7 @@ class MT5TradingAdapter:
                 reason=reason,
                 live=True,
             )
-            self._protection_modification_results[request_id] = (
-                request_identity, result
-            )
+            self._store_protection_modification(request_id, request_identity, result)
             return result
         except Exception as exc:
             reason = str(getattr(exc, "reason", "") or "mt5_protection_modification_refused")
@@ -2111,9 +2314,14 @@ class MT5TradingAdapter:
                     ),
                     "account_fingerprint": fingerprint,
                 }
-                self._protection_modification_results[request_id] = (
-                    request_identity, unresolved
-                )
+                try:
+                    self._store_protection_modification(
+                        request_id, request_identity, unresolved
+                    )
+                except Exception:
+                    # The in-memory unresolved entry remains a local blocker;
+                    # the journal error also prevents a clean restart bypass.
+                    pass
                 try:
                     self._audit(
                         "MT5_PROTECTION_MODIFICATION_RESULT",
@@ -2195,7 +2403,12 @@ class MT5TradingAdapter:
             raise MT5SubmitRefused("mt5_execution_not_started")
         if route is not self._execution_router:
             raise MT5SubmitRefused("mt5_execution_route_required")
+        try:
+            request_comment = broker_comment(intent.request_id)
+        except (TypeError, ValueError) as exc:
+            raise MT5SubmitRefused("mt5_request_id_invalid") from exc
         preflight = self._preflight(decision, intent, spec, max_quote_age_seconds)
+        exit_policy = self._exit_policy(intent)
         symbol, info = self.symbol_info(spec)
         lots, volume_result = to_broker_volume(spec, Decimal(str(intent.quantity)), info)
         if lots is None:
@@ -2208,13 +2421,24 @@ class MT5TradingAdapter:
 
         side = intent.side.value if hasattr(intent.side, "value") else str(intent.side).upper()
         tick = self.terminal.tick(symbol)
+        self._require_fresh_quote(tick, max_quote_age_seconds)
         price = tick.ask if side == "BUY" else tick.bid
+        # The second market-data read is also a mutation boundary: re-check
+        # price drift instead of letting preflight approve one price and send
+        # another without comparison.
+        send_drift = abs(price - Decimal(str(intent.executable_price)))
+        send_point = spec.price_tick_size_decimal()
+        send_drift_points = send_drift / send_point if send_point > 0 else Decimal("Infinity")
+        if send_drift_points > Decimal(self.settings.max_price_drift_points):
+            raise MT5SubmitRefused("mt5_price_drift_exceeded", f"drift_points={send_drift_points.normalize()}")
         # A close never carries a new stop: it removes the exposure the stop was
         # protecting.  An entry must carry one, sized from the declared settings.
         entry = intent.close_position_id is None
         stop_price: Decimal | None = None
         stop_points = 0
         stop_declared = ""
+        take_profit: Decimal | None = None
+        take_profit_points = 0
         if entry:
             requirement = self.stop_requirement(spec, symbol=symbol, info=info)
             stop_declared = str(requirement.get("declared", ""))
@@ -2249,6 +2473,9 @@ class MT5TradingAdapter:
                     live=False,
                 )
                 raise MT5SubmitRefused(stop_problem or "mt5_protective_stop_unavailable")
+            exit_policy, take_profit, take_profit_points = self._entry_exit(
+                intent, side=side, reference=price, info=info
+            )
         request = build_market_request(
             symbol=symbol,
             side=side,
@@ -2256,10 +2483,11 @@ class MT5TradingAdapter:
             price=price,
             deviation=self.settings.deviation_points,
             magic=self.settings.magic,
-            comment=intent.request_id,
+            comment=request_comment,
             filling=filling,
             position_ticket=close_ticket,
             stop_loss=stop_price,
+            take_profit=take_profit,
         )
         check: MT5OrderCheck = check_order(self.terminal, request)
         if not check.allowed:
@@ -2280,14 +2508,15 @@ class MT5TradingAdapter:
             "request_id": intent.request_id,
             "state": "SUBMITTING",
             "side": side,
-            "pair": intent.pair,
+            "pair": str(getattr(intent, "instrument_key", "") or intent.pair),
             "provider_symbol": symbol,
             "quantity": str(intent.quantity),
             "volume": str(lots),
             "price_gated": str(intent.executable_price),
             "price_sent": str(price),
             "magic": self.settings.magic,
-            "comment": intent.request_id[:31],
+            "comment": request_comment,
+            "broker_comment": request_comment,
             "account_fingerprint": self.account_fingerprint()
             if self._status is not None
             else "",
@@ -2301,6 +2530,9 @@ class MT5TradingAdapter:
             "filling": filling_name,
             "order_ticket": 0,
             "decision_id": str(preflight.get("decision_id", "")),
+            "exit_policy": exit_policy,
+            "take_profit": "" if take_profit is None else str(take_profit),
+            "take_profit_points": take_profit_points,
             "protective_stop": {
                 "declared": stop_declared,
                 "requested": "" if stop_price is None else str(stop_price),
@@ -2309,6 +2541,10 @@ class MT5TradingAdapter:
                 "broker_stop_loss": "",
                 "detail": "" if entry else "not_an_entry",
                 "ticket": 0,
+                "exit_policy": exit_policy,
+                "take_profit_requested": "" if take_profit is None else str(take_profit),
+                "take_profit_points": take_profit_points,
+                "take_profit_verified": None if entry else False,
             },
         }
         try:
@@ -2342,7 +2578,9 @@ class MT5TradingAdapter:
                 "volume_filled": str(outcome.volume_filled),
                 "unknown": outcome.unknown,
                 "permits_resend": outcome.permits_resend,
-                "comment": outcome.comment or intent.request_id[:31],
+                "comment": request_comment,
+                "broker_comment": request_comment,
+                "broker_response_comment": outcome.comment,
                 "updated_at": self.clock(),
                 "outcome": outcome.audit_view(),
             }
@@ -2374,6 +2612,9 @@ class MT5TradingAdapter:
                 points=stop_points,
                 declared=stop_declared,
                 point=info.point,
+                expected_target=take_profit,
+                exit_policy=exit_policy,
+                request_comment=request_comment,
                 outcome=outcome,
             )
             try:
@@ -2383,30 +2624,31 @@ class MT5TradingAdapter:
                 # event below; the SUBMITTING/FILLED row still holds the stop
                 # request, so recovery can compare it with the broker.
                 pass
-            if record["protective_stop"].get("verified") is not True:
-                self._audit(
-                    "MT5_ORDER_STOP_UNCONFIRMED",
-                    allowed=False,
-                    request_id=intent.request_id,
-                    state=state,
-                    reason=record["protective_stop"].get("detail", ""),
-                    protective_stop_points=stop_points,
-                    protective_stop=str(record["protective_stop"].get("requested", "")),
-                    live=True,
-                )
-                # A position this build cannot prove is protected must not be
-                # joined by another: disarm, and reconcile before anything else.
-                self.disarm(reason="protective_stop_unconfirmed")
-            else:
-                self._audit(
-                    "MT5_ORDER_STOP_VERIFIED",
-                    allowed=True,
-                    request_id=intent.request_id,
-                    state=state,
-                    protective_stop_points=stop_points,
-                    protective_stop=str(record["protective_stop"].get("requested", "")),
-                    live=True,
-                )
+            if outcome.accepted:
+                if record["protective_stop"].get("verified") is not True:
+                    self._audit(
+                        "MT5_ORDER_STOP_UNCONFIRMED",
+                        allowed=False,
+                        request_id=intent.request_id,
+                        state=state,
+                        reason=record["protective_stop"].get("detail", ""),
+                        protective_stop_points=stop_points,
+                        protective_stop=str(record["protective_stop"].get("requested", "")),
+                        live=True,
+                    )
+                    # A position this build cannot prove is protected must not
+                    # be joined by another: disarm and reconcile first.
+                    self.disarm(reason="protective_stop_unconfirmed")
+                else:
+                    self._audit(
+                        "MT5_ORDER_STOP_VERIFIED",
+                        allowed=True,
+                        request_id=intent.request_id,
+                        state=state,
+                        protective_stop_points=stop_points,
+                        protective_stop=str(record["protective_stop"].get("requested", "")),
+                        live=True,
+                    )
         if outcome.unknown or state in {"UNRESOLVED"}:
             # Fail closed: no further live order until reconciled.
             self.disarm(reason="unknown_order_outcome")
@@ -2428,6 +2670,123 @@ class MT5TradingAdapter:
 
     # -- preflight ------------------------------------------------------
 
+    def _starter_risk_fields_present(self) -> bool:
+        return any(
+            str(getattr(self.settings, name, "") or "").strip()
+            for name in (
+                "order_volume", "max_loss_per_trade", "max_daily_loss",
+                "max_symbol_volume", "max_open_positions",
+            )
+        )
+
+    def _exit_policy(self, intent: LiveOrderIntent | str) -> str:
+        """Return and validate the required starter policy.
+
+        A string strategy id is accepted for protection-mutation routes, which
+        do not carry a complete order intent.  Generic profiles with no starter
+        risk fields remain unaffected by exit-policy settings.
+        """
+
+        strategy_id = (
+            intent
+            if isinstance(intent, str)
+            else str(getattr(intent, "strategy_id", "") or "")
+        )
+        starter = strategy_id == "axiom_m1_trend_starter_v1" or self._starter_risk_fields_present()
+        if not starter:
+            return ""
+        policy = str(getattr(self.settings, "exit_policy", "") or "").strip().upper()
+        if policy not in {"TAKE_PROFIT", "MANUAL_CLOSE"}:
+            raise MT5SubmitRefused("mt5_exit_policy_required")
+        if getattr(self.settings, "exit_policy_reviewed", False) is not True:
+            raise MT5SubmitRefused("mt5_exit_policy_review_required")
+        raw_target = str(getattr(self.settings, "take_profit_points", "") or "").strip()
+        if policy == "MANUAL_CLOSE":
+            if raw_target:
+                raise MT5SubmitRefused("mt5_exit_policy_conflict")
+            return policy
+        try:
+            target_points = Decimal(raw_target)
+        except Exception as exc:
+            raise MT5SubmitRefused("mt5_take_profit_invalid") from exc
+        if (
+            not target_points.is_finite()
+            or target_points <= 0
+            or target_points != target_points.to_integral_value()
+        ):
+            raise MT5SubmitRefused("mt5_take_profit_invalid")
+        return policy
+
+    def _take_profit_points(self, info: Any) -> int:
+        raw = str(getattr(self.settings, "take_profit_points", "") or "").strip()
+        try:
+            value = Decimal(raw)
+        except Exception as exc:
+            raise MT5SubmitRefused("mt5_take_profit_invalid") from exc
+        if not value.is_finite() or value <= 0 or value != value.to_integral_value():
+            raise MT5SubmitRefused("mt5_take_profit_invalid")
+        points = int(value)
+        if int(getattr(info, "stops_level", 0) or 0) and points < int(info.stops_level):
+            raise MT5SubmitRefused("mt5_take_profit_too_close")
+        return points
+
+    def _entry_exit(
+        self, intent: LiveOrderIntent, *, side: str, reference: Decimal, info: Any
+    ) -> tuple[str, Decimal | None, int]:
+        policy = self._exit_policy(intent)
+        if policy != "TAKE_PROFIT":
+            return policy, None, 0
+        points = self._take_profit_points(info)
+        target, problem = take_profit_price(
+            side=side,
+            reference=reference,
+            point=getattr(info, "point", None),
+            digits=int(getattr(info, "digits", 0) or 0),
+            points=points,
+            stops_level=int(getattr(info, "stops_level", 0) or 0),
+        )
+        if target is None:
+            raise MT5SubmitRefused(problem or "mt5_take_profit_unavailable")
+        return policy, target, points
+
+    def _quote_age_limit(self, supplied: Decimal | None) -> Decimal | None:
+        if supplied is not None:
+            try:
+                value = Decimal(str(supplied))
+            except Exception as exc:
+                raise MT5SubmitRefused("mt5_quote_age_invalid") from exc
+            if not value.is_finite() or value < 0:
+                raise MT5SubmitRefused("mt5_quote_age_invalid")
+            return value
+        raw = str(getattr(self.settings, "max_quote_age_seconds", "") or "").strip()
+        if not raw:
+            raise MT5SubmitRefused("mt5_quote_age_required")
+        try:
+            value = Decimal(raw)
+        except Exception as exc:
+            raise MT5SubmitRefused("mt5_quote_age_invalid") from exc
+        if not value.is_finite() or value < 0:
+            raise MT5SubmitRefused("mt5_quote_age_invalid")
+        return value
+
+    def _require_fresh_quote(self, tick: Any, supplied: Decimal | None) -> None:
+        # A numeric epoch is not enough evidence: symbol_info_tick does not
+        # carry the copy_ticks_range UTC guarantee.  Refuse before calculating
+        # age or considering a future/stale classification.
+        if getattr(tick, "time_basis", TIME_BASIS_UNCONFIRMED) != TIME_BASIS_UTC:
+            raise MT5SubmitRefused("mt5_quote_time_basis_unconfirmed")
+        maximum = self._quote_age_limit(supplied)
+        if maximum is None:
+            raise MT5SubmitRefused("mt5_quote_age_required")
+        try:
+            age = quote_age_seconds(self.clock(), tick.time)
+        except (TypeError, ValueError) as exc:
+            raise MT5SubmitRefused("mt5_quote_time_invalid") from exc
+        # No broker offset is inferred.  A future tick is not accepted as a
+        # fresh quote merely because it is close to the local clock.
+        if age < 0 or Decimal(str(age)) > maximum:
+            raise MT5SubmitRefused("mt5_quote_stale", f"age={age:.3f}s")
+
     def _preflight(
         self,
         decision: LiveApprovalDecision,
@@ -2448,6 +2807,9 @@ class MT5TradingAdapter:
             raise MT5SubmitRefused("mt5_intent_differs_from_approved_intent")
         if not str(decision.authority_fingerprint or "").strip():
             raise MT5SubmitRefused("mt5_live_approval_authority_missing")
+        # Validate the starter policy for closes as well as entries.  A close
+        # must not become a way around an incomplete starter configuration.
+        exit_policy = self._exit_policy(intent)
 
         validation = self.settings.validate()
         if not validation.valid:
@@ -2523,7 +2885,27 @@ class MT5TradingAdapter:
                 "mt5_spec_version_mismatch",
                 f"intent={intent.spec_version} catalog={spec.spec_version}",
             )
-        if str(intent.pair).replace("/", "").upper() != str(spec.pair).replace("/", "").upper():
+        intent_identity = str(
+            getattr(intent, "instrument_key", "") or intent.pair or ""
+        )
+        spec_identity = str(
+            getattr(spec, "instrument_key", "") or spec.pair or ""
+        )
+        intent_type = str(getattr(intent, "instrument_type", "FX") or "FX").upper()
+        spec_type = str(getattr(spec, "instrument_type", "FX") or "FX").upper()
+        if intent_type == "CFD" or spec_type == "CFD":
+            # CFD identity is the exact broker symbol, including case.  Do not
+            # let a case-insensitive comparison turn a different symbol into
+            # the reviewed one.
+            identities_match = intent_identity == spec_identity
+        else:
+            identities_match = intent_identity.upper() == spec_identity.upper()
+        if (
+            not intent_identity
+            or not spec_identity
+            or not identities_match
+            or intent_type != spec_type
+        ):
             raise MT5SubmitRefused("mt5_intent_pair_mismatch")
 
         symbol, info = self.symbol_info(spec)
@@ -2567,10 +2949,7 @@ class MT5TradingAdapter:
         drift = abs(market_price - Decimal(str(intent.executable_price)))
         point = spec.price_tick_size_decimal()
         drift_points = drift / point if point > 0 else Decimal("Infinity")
-        if max_quote_age_seconds is not None:
-            age = (self.clock() - tick.time).total_seconds()
-            if age > float(max_quote_age_seconds):
-                raise MT5SubmitRefused("mt5_quote_stale", f"age={age:.1f}s")
+        self._require_fresh_quote(tick, max_quote_age_seconds)
         if drift_points > Decimal(self.settings.max_price_drift_points):
             raise MT5SubmitRefused(
                 "mt5_price_drift_exceeded",
@@ -2599,6 +2978,8 @@ class MT5TradingAdapter:
             "valid": True,
             "reason": "",
         }
+        take_profit: Decimal | None = None
+        take_profit_points = 0
         if intent.close_position_id is None:
             stop = self.stop_requirement(spec, symbol=symbol, info=info)
             if not stop.get("valid"):
@@ -2606,6 +2987,9 @@ class MT5TradingAdapter:
                     stop.get("reason") or "mt5_protective_stop_unavailable",
                     stop.get("detail", ""),
                 )
+            exit_policy, take_profit, take_profit_points = self._entry_exit(
+                intent, side=side, reference=market_price, info=info
+            )
             try:
                 unprotected = self.unprotected_positions()
             except Exception as exc:
@@ -2636,6 +3020,9 @@ class MT5TradingAdapter:
             "close_position_ticket": close_ticket,
             "protective_stop": dict(stop),
             "protective_stop_points": stop.get("distance_points") or 0,
+            "exit_policy": exit_policy,
+            "take_profit": "" if take_profit is None else str(take_profit),
+            "take_profit_points": take_profit_points,
             "checks": [
                 "settings_valid",
                 "trading_enabled",
@@ -2669,6 +3056,9 @@ class MT5TradingAdapter:
         declared: str,
         point: Decimal | None,
         outcome: MT5OrderOutcome,
+        expected_target: Decimal | None = None,
+        exit_policy: str = "",
+        request_comment: str = "",
     ) -> dict[str, Any]:
         """Ask the broker what stop the position actually carries.
 
@@ -2682,6 +3072,10 @@ class MT5TradingAdapter:
             "points": int(points),
             "verified": False,
             "broker_stop_loss": "",
+            "broker_take_profit": "",
+            "exit_policy": exit_policy,
+            "take_profit_requested": "" if expected_target is None else str(expected_target),
+            "take_profit_verified": expected_target is None and exit_policy != "MANUAL_CLOSE",
             "detail": "",
             "ticket": 0,
         }
@@ -2699,17 +3093,41 @@ class MT5TradingAdapter:
             if position.symbol.upper() == str(symbol).upper()
             and position.side == str(side).upper()
             and int(position.magic) == int(self.settings.magic)
+            and (not request_comment or position.comment == request_comment)
         ]
-        position = max(candidates, key=lambda item: item.ticket) if candidates else None
+        if len(candidates) > 1:
+            record["detail"] = "ambiguous_positions_after_send"
+            return record
+        position = candidates[0] if candidates else None
         tolerance = Decimal(point) if point is not None else Decimal(0)
         confirmed, detail = stop_loss_confirmed(position, expected, tolerance=tolerance)
-        record["verified"] = bool(confirmed)
-        record["detail"] = detail
+        target_confirmed = bool(
+            position is not None and expected_target is None and exit_policy != "MANUAL_CLOSE"
+        )
         if position is not None:
             record["ticket"] = int(position.ticket)
             record["broker_stop_loss"] = (
                 "" if position.stop_loss is None else str(position.stop_loss)
             )
+            record["broker_take_profit"] = (
+                "" if position.take_profit is None else str(position.take_profit)
+            )
+            observed_target = position.take_profit
+            if expected_target is not None:
+                target_confirmed = bool(
+                    observed_target is not None
+                    and observed_target > 0
+                    and abs(Decimal(observed_target) - Decimal(expected_target)) <= tolerance
+                )
+                if not target_confirmed:
+                    detail = "take_profit_not_confirmed"
+            elif exit_policy == "MANUAL_CLOSE":
+                target_confirmed = observed_target is None or observed_target <= 0
+                if not target_confirmed:
+                    detail = "unexpected_take_profit_present"
+        record["take_profit_verified"] = bool(target_confirmed)
+        record["verified"] = bool(confirmed and target_confirmed)
+        record["detail"] = detail
         return record
 
     # -- auditing -------------------------------------------------------
@@ -2771,6 +3189,7 @@ def make_mt5_adapter(
     repository: Any,
     audit_log: Any,
     lifecycle_lookup: Callable[[str], Any] | None = None,
+    clock: Callable[[], datetime] | None = None,
     terminal_factory: Callable[[], Any] | None = None,
     terminal_selection_factory: Callable[[], dict[str, Any] | None] | None = None,
 ) -> MT5TradingAdapter:
@@ -2783,6 +3202,7 @@ def make_mt5_adapter(
         repository=repository,
         audit_log=audit_log,
         lifecycle_lookup=lifecycle_lookup,
+        clock=clock,
         terminal_factory=terminal_factory,
         terminal_selection_factory=terminal_selection_factory,
     )

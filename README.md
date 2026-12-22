@@ -35,12 +35,19 @@ Arming does not start execution. LIVE never starts automatically.
   written. If retirement cannot be verified, the profile write is refused.
 - Disconnecting and stopping revoke local LIVE authority; neither action closes
   or changes a broker position.
-- Setup saves a newly confirmed profile as observe-only. A deployment-approved
-  non-secret local profile must explicitly declare trading enabled before arming
-  can become ready; browser forms cannot change that declaration.
-- The stock launcher wires no strategy worker. It can attach and review LIVE
-  readiness, while Start states a blocker until a deployment injects an approved
-  execution session. AXIOM never invents a strategy or sends a test order.
+- Setup saves a newly confirmed profile as observe-only. The single guided
+  Strategy form is the browser route for every remaining operator choice and
+  for explicitly declaring trading capability after account, broker-fact, and
+  cost review. Saving that declaration does not authorize, arm, start, or send.
+- The stock launcher wires one explicit technical starter,
+  **AXIOM M1 Trend Starter**, into the existing workflow. Its exact `XAUUSD`
+  symbol and contract facts are reviewed through read-only MT5 `symbol_info`
+  on an explicit attach; the guided form collects the genuine risk,
+  protective-stop, cost, and safety choices without manual JSON edits. Missing
+  facts or choices block authorization and Start. The starter's performance is
+  UNVALIDATED, and no order is sent on launch, attach, authorization, or arming.
+- See `docs/STARTER_STRATEGY.md` for the rules, assumptions, configuration
+  fields, external inputs, and broker-demo validation steps.
 
 ## Install on the Windows workstation
 
@@ -80,10 +87,12 @@ real terminal, credential store, broker account, or order endpoint.
 python -m pytest -q
 ```
 
-The test suite proves the remaining HTTP routes and actions, selected-terminal
-attach safeguards, identity mismatch handling, explicit LIVE authorization and
-start gating, and that no FakeMT5 order reaches the broker before both explicit
-authorization and execution start.
+The test suite proves the HTTP routes and actions, selected-terminal attach
+safeguards, identity mismatch handling, explicit LIVE authorization and start
+gating, and that no FakeMT5 order reaches the broker before both explicit
+authorization and execution start. The starter tests additionally cover signal
+generation, risk refusals, order request/rejection/fill, broker stop readback,
+account/terminal drift, and emergency stop.
 
 ## Command line
 

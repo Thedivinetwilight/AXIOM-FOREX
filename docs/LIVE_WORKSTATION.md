@@ -15,10 +15,15 @@ selection and has no credential entry surface.
 5. Confirm the masked identity. AXIOM repeats selected-process and exact
    identity checks before it writes a first non-secret local profile or attaches
    a saved matching profile.
-6. Open **LIVE readiness** and resolve named blockers.
-7. Type `ENABLE LIVE TRADING` and the displayed account fingerprint to
+6. Open **Strategy**, review the MT5 account and read-only XAUUSD `symbol_info`
+   facts and cost limitations, then complete the single guided form with every
+   operator-chosen risk, protective-stop, cost, and safety value. Its performance
+   is UNVALIDATED. Save `OBSERVE_ONLY` by default, or explicitly enable trading
+   capability in that form after review.
+7. Open **LIVE readiness** and resolve named blockers.
+8. Type `ENABLE LIVE TRADING` and the displayed account fingerprint to
    authorize LIVE for this process.
-8. Review readiness again, arm broker authority with a distinct confirmation,
+9. Review readiness again, arm broker authority with a distinct confirmation,
    then press **Start execution** separately.
 
 ## Important boundaries
@@ -30,16 +35,22 @@ selection and has no credential entry surface.
   the account inside MT5, then attach again.
 - The LIVE adapter only shares the already-connected observation session for the
   selected PID/path. It never opens a path-only fallback terminal session.
-- A first confirmed profile is observe-only. A deployment-approved local profile
-  must explicitly be trading-enabled before the arm check can pass; the browser
-  cannot change that declaration.
-- Connecting does not authorize, arm, start, or submit an order.
+- A first confirmed profile is observe-only. The guided Strategy form is the
+  only browser route for changing operator choices or explicitly declaring
+  trading capability; saving it does not authorize, arm, start, or send.
+- Connecting does not authorize, arm, start, or submit an order. The attach
+  review reads XAUUSD metadata only; it never selects a Market Watch symbol.
+  Missing facts block readiness while leaving the observation session readable.
 - Authorization does not arm. Arming does not start. Start is never automatic.
 - A worker must report that it is running at dispatch time; a stopped or
   disconnected session revokes in-process authority. AXIOM never closes broker
   positions as a side effect of stopping or disconnecting.
-- Profile replacement is refused if prior profile authority cannot be retired
-  and durably invalidated first.
+- Guided profile replacement disconnects the old observation session and is
+  refused if prior profile authority cannot be retired and durably invalidated
+  first. `replace_source()` itself still refuses a connected-session swap.
+- Starter operator review is an in-memory binding to the current account and
+  broker specification, not a JSON field. A restart or manual profile load is
+  unreviewed until the guided form is completed again.
 
 ## States
 
@@ -53,5 +64,7 @@ selection and has no credential entry surface.
 | Armed | Broker authority is prepared, but execution is stopped. | Press Start explicitly. |
 | Running | The injected approved execution session is active. | Monitor in MT5; Stop revokes local authority without closing positions. |
 
-The stock launcher does not invent a strategy worker. An embedding deployment
-must inject an approved execution session factory before Start can succeed.
+The stock launcher injects the explicit **AXIOM M1 Trend Starter** worker into
+this workflow. It remains stopped until the separate Start action, and incomplete
+risk configuration blocks authorization and Start. See
+`docs/STARTER_STRATEGY.md` for its rules and validation limits.

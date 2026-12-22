@@ -1,8 +1,8 @@
 """Contracts and workflow for the attach-only LIVE workstation.
 
-This package contains no alternate broker venue or automatic strategy. An
-embedding can propose an order only through the explicit approval
-and workflow-owned MT5 dispatch boundaries.
+This package contains no alternate broker venue. The explicitly injected
+starter can propose an order only through the explicit approval and
+workflow-owned MT5 dispatch boundaries.
 """
 
 from .approval import LiveApprovalDecision, LiveApprovalGate, LiveOrderIntent

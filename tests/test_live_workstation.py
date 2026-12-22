@@ -8,10 +8,13 @@ cannot submit a broker request.
 
 from __future__ import annotations
 
+import http.client
 import inspect
 import json
 import sqlite3
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, replace
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from decimal import Decimal
 from http import HTTPStatus
@@ -35,7 +38,7 @@ from axiom_forex.workstation.launch import _build_live_workflow
 from axiom_forex.workstation.probes import probe_environment
 from axiom_forex.workstation.session import locked_session, session_from_settings
 from axiom_forex.workstation.setup import SetupWizard
-from tests.fake_mt5 import FakeMT5
+from tests.fake_mt5 import FakeMT5, make_position
 
 
 TERMINAL_PATH = "C:/Terminal/terminal64.exe"
@@ -116,6 +119,7 @@ def settings(*, account_login: int = ACCOUNT_LOGIN, server: str = SERVER) -> MT5
         mode=MT5ExecutionMode.TRADING_ENABLED,
         symbol_suffix=".pro",
         protective_stops={"EUR/USD": "30 points"},
+        max_quote_age_seconds="5",
         max_price_drift_points=20,
     )
 
@@ -171,19 +175,29 @@ def environment(profile: MT5Settings | None) -> Any:
     )
 
 
-def make_stack(tmp_path: Path, *, fake: FakeMT5 | None = None) -> Stack:
-    fake = fake or FakeMT5(
-        account_login=ACCOUNT_LOGIN,
-        account_server=SERVER,
-        terminal_path=TERMINAL_PATH,
-        terminal_pid=TERMINAL_PID,
-    )
+def make_stack(
+    tmp_path: Path,
+    *,
+    fake: FakeMT5 | None = None,
+    profile: MT5Settings | None = None,
+    repository: ForexRepository | None = None,
+) -> Stack:
+    if fake is None:
+        fake = FakeMT5(
+            account_login=ACCOUNT_LOGIN,
+            account_server=SERVER,
+            terminal_path=TERMINAL_PATH,
+            terminal_pid=TERMINAL_PID,
+        )
+        # Generic adapter tests must not rely on an old fixture timestamp when
+        # the production freshness gate is mandatory.
+        fake.symbols["EURUSD.pro"]["time"] = int(datetime.now(timezone.utc).timestamp())
     processes = [(TERMINAL_PID, TERMINAL_PATH)]
 
     def process_lister() -> tuple[tuple[int, str], ...]:
         return tuple(processes)
 
-    profile = settings()
+    profile = profile or settings()
     observation = session_from_settings(
         profile,
         module=fake,
@@ -200,7 +214,7 @@ def make_stack(tmp_path: Path, *, fake: FakeMT5 | None = None) -> Stack:
         terminal_title_lookup=lambda _pid: "MT5 terminal",
         audit_sink=audit,
     )
-    repository = ForexRepository(":memory:")
+    repository = repository or ForexRepository(":memory:")
     adapter = make_mt5_adapter(
         settings=profile,
         repository=repository,
@@ -297,6 +311,23 @@ def test_cli_forwards_only_the_live_workstation_launch_arguments(monkeypatch: py
     assert "simulate" not in cli.build_parser().format_help().lower()
 
 
+def test_review_hook_failure_keeps_observation_attach_but_blocks_live(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_review() -> None:
+        raise RuntimeError("metadata review failed")
+
+    monkeypatch.setattr(stack.worker, "refresh_broker_review", fail_review, raising=False)
+    stack.workflow.session = stack.worker
+    select_and_attach(stack)
+    view = stack.workflow.view()
+    assert view["connected"] is True
+    assert "execution_session_broker_review_failed" in {
+        item["reason"] for item in view["blockers"]
+    }
+    assert stack.fake.send_requests == []
+
+
 def test_mt5_boundary_has_no_password_or_account_switch_api() -> None:
     assert "password" not in inspect.signature(MT5Terminal.connect).parameters
     assert not hasattr(MT5Terminal, "connect_for_explicit_account_switch")
@@ -336,17 +367,19 @@ def test_workstation_transport_is_loopback_only_and_non_framable(stack: Stack) -
 
 
 def test_only_live_routes_and_actions_remain_and_all_pages_render(stack: Stack) -> None:
-    assert set(GET_ROUTES) == {"/", "/setup", "/live", "/activity"}
+    assert set(GET_ROUTES) == {"/", "/setup", "/live", "/strategy", "/activity"}
     assert set(POST_ACTIONS) == {
         "select-terminal",
         "clear-terminal",
         "connect",
         "disconnect",
+        "save-strategy",
         "authorize-live",
         "revoke-live",
         "arm-live",
         "start-live",
         "stop-live",
+        "emergency-stop",
     }
     for route in GET_ROUTES:
         status, html = stack.app.page(route)
@@ -778,3 +811,528 @@ def test_removed_product_terms_do_not_exist_in_runtime_source() -> None:
     for source in runtime.rglob("*.py"):
         text = source.read_text(encoding="utf-8").lower()
         assert not any(term in text for term in forbidden), source
+
+
+def test_real_and_unconfirmed_accounts_are_refused(tmp_path: Path) -> None:
+    for trade_mode, expected in (
+        (2, "real_account_forbidden"),
+        (99, "account_mode_not_confirmed_demo"),
+        (None, "account_mode_not_confirmed_demo"),
+        (True, "account_mode_not_confirmed_demo"),
+        (False, "account_mode_not_confirmed_demo"),
+        (0.0, "account_mode_not_confirmed_demo"),
+        (0.5, "account_mode_not_confirmed_demo"),
+        ("not-a-mode", "account_mode_not_confirmed_demo"),
+    ):
+        fake = FakeMT5(
+            account_login=ACCOUNT_LOGIN,
+            account_server=SERVER,
+            terminal_path=TERMINAL_PATH,
+            terminal_pid=TERMINAL_PID,
+            trade_mode=trade_mode,
+        )
+        stack = make_stack(tmp_path, fake=fake)
+        try:
+            select_and_attach(stack)
+            terms = stack.adapter.validate_account_terms()
+            assert terms["valid"] is False
+            assert expected in terms["problems"]
+            assert fake.send_requests == []
+        finally:
+            stack.close()
+
+
+def test_integer_string_account_enums_are_explicitly_parsed(tmp_path: Path) -> None:
+    fake = FakeMT5(
+        account_login=ACCOUNT_LOGIN,
+        account_server=SERVER,
+        terminal_path=TERMINAL_PATH,
+        terminal_pid=TERMINAL_PID,
+        trade_mode="0",
+        margin_mode="2",
+    )
+    stack = make_stack(tmp_path, fake=fake)
+    try:
+        select_and_attach(stack)
+        status = stack.adapter._status
+        assert status is not None
+        assert status.trade_mode == 0
+        assert status.account_mode == "DEMO"
+        assert status.account_mode_confirmed is True
+        assert status.margin_mode == 2
+        assert stack.adapter.account_is_demo is True
+        assert fake.send_requests == []
+    finally:
+        stack.close()
+
+
+def test_null_margin_mode_is_not_retail_netting(tmp_path: Path) -> None:
+    fake = FakeMT5(
+        account_login=ACCOUNT_LOGIN,
+        account_server=SERVER,
+        terminal_path=TERMINAL_PATH,
+        terminal_pid=TERMINAL_PID,
+        margin_mode=None,
+    )
+    stack = make_stack(tmp_path, fake=fake)
+    try:
+        select_and_attach(stack)
+        status = stack.adapter._status
+        assert status is not None
+        assert status.margin_mode == -1
+        assert status.margin_mode_name == "UNKNOWN_-1"
+        assert fake.send_requests == []
+    finally:
+        stack.close()
+
+
+def test_missing_account_trade_mode_is_unconfirmed_and_blocks_demo_gate(tmp_path: Path) -> None:
+    fake = FakeMT5(
+        account_login=ACCOUNT_LOGIN,
+        account_server=SERVER,
+        terminal_path=TERMINAL_PATH,
+        terminal_pid=TERMINAL_PID,
+    )
+    original = fake.account_info
+
+    def without_trade_mode() -> SimpleNamespace:
+        values = dict(vars(original()))
+        values.pop("trade_mode")
+        return SimpleNamespace(**values)
+
+    fake.account_info = without_trade_mode
+    stack = make_stack(tmp_path, fake=fake)
+    try:
+        select_and_attach(stack)
+        status = stack.adapter._status
+        assert status is not None
+        assert status.trade_mode == -1
+        assert status.account_mode == "UNCONFIRMED"
+        assert status.account_mode_confirmed is False
+        assert stack.adapter.account_is_demo is False
+        terms = stack.adapter.validate_account_terms()
+        assert terms["valid"] is False
+        assert "account_mode_not_confirmed_demo" in terms["problems"]
+        assert "demo_account_required" in {item.reason for item in stack.workflow.readiness()}
+        assert fake.send_requests == []
+    finally:
+        stack.close()
+
+
+def test_workstation_rejects_non_loopback_host_before_routing(stack: Stack) -> None:
+    httpd = make_server(stack.app, host="127.0.0.1", port=0)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        connection = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=2)
+        connection.request("GET", "/", headers={"Host": "attacker.invalid"})
+        response = connection.getresponse()
+        body = response.read().decode()
+        assert response.status == 403
+        assert "Host" in body
+        connection.close()
+
+        connection = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=2)
+        connection.request("GET", "/", headers={"Host": f"127.0.0.1:{httpd.server_port}"})
+        response = connection.getresponse()
+        response.read()
+        assert response.status == 200
+        connection.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=2)
+
+
+def test_guarded_protection_and_close_routes_use_start_gate(stack: Stack) -> None:
+    select_and_attach(stack)
+    authorize_and_arm(stack)
+    start(stack)
+    position = make_position(
+        ticket=7001,
+        symbol="EURUSD.pro",
+        side="BUY",
+        volume=0.01,
+        price_open=1.1,
+        price_current=1.1,
+        magic=settings().magic,
+        sl=1.09,
+        tp=None,
+    )
+    stack.fake.positions = [position]
+    result = stack.workflow.amend_protection(
+        request_id="test-protection-1",
+        ticket=7001,
+        symbol="EURUSD.pro",
+        spec=approved_spec(),
+        strategy_id="approved-injected-strategy",
+        stop_price=Decimal("1.095"),
+        target_price=Decimal("1.11"),
+        expected_position={
+            "ticket": "7001",
+            "symbol": "EURUSD.pro",
+            "side": "BUY",
+            "volume": "0.01",
+            "entry_price": "1.10",
+            "stop_price": "1.09",
+            "target_price": "",
+            "magic": str(settings().magic),
+        },
+    )
+    assert result["state"] == "CONFIRMED", result
+    assert result["verified"] is True
+    assert stack.fake.positions[0]["sl"] == pytest.approx(1.095)
+    assert stack.fake.positions[0]["tp"] == pytest.approx(1.11)
+    intent = LiveOrderIntent(
+        request_id="test-close-1",
+        pair="EUR/USD",
+        side="SELL",
+        quantity=Decimal("0.01"),
+        executable_price=Decimal("1.10000"),
+        account_currency="USD",
+        evaluated_at=datetime.now(timezone.utc),
+        strategy_id="approved-injected-strategy",
+        spec_version="reviewed-v1",
+        close_position_id="7001",
+    )
+    decision = stack.workflow.approve_intent(intent)
+    assert decision.allowed is True, decision
+    receipt = stack.workflow.submit_approved(decision, intent, spec=approved_spec())
+    assert receipt.state == "FILLED"
+    assert stack.fake.send_requests[-1]["position"] == 7001
+
+
+def test_quote_age_blank_is_refused_on_generic_order_route(stack: Stack) -> None:
+    profile = replace(stack.adapter.settings, max_quote_age_seconds="")
+    stack.adapter.settings = profile
+    select_and_attach(stack)
+    authorize_and_arm(stack)
+    start(stack)
+    intent = LiveOrderIntent(
+        request_id="test-stale-quote-1",
+        pair="EUR/USD",
+        side="BUY",
+        quantity=Decimal("0.01"),
+        executable_price=Decimal("1.10000"),
+        account_currency="USD",
+        evaluated_at=datetime.now(timezone.utc),
+        strategy_id="approved-injected-strategy",
+        spec_version="reviewed-v1",
+    )
+    decision = stack.workflow.approve_intent(intent)
+    with pytest.raises(MT5SubmitRefused) as refused:
+        stack.workflow.submit_approved(decision, intent, spec=approved_spec())
+    assert refused.value.reason == "mt5_quote_age_required"
+    assert stack.fake.send_requests == []
+
+
+@pytest.mark.parametrize("limit", [Decimal("NaN"), Decimal("Infinity"), Decimal("-1")])
+def test_non_finite_or_negative_caller_quote_age_is_refused(stack: Stack, limit: Decimal) -> None:
+    select_and_attach(stack)
+    authorize_and_arm(stack)
+    start(stack)
+    intent = order_intent("test-invalid-quote-age")
+    decision = stack.workflow.approve_intent(intent)
+    with pytest.raises(MT5SubmitRefused) as refused:
+        stack.adapter.submit(
+            decision,
+            intent,
+            spec=approved_spec(),
+            route=stack.workflow.router,
+            max_quote_age_seconds=limit,
+        )
+    assert refused.value.reason == "mt5_quote_age_invalid"
+    assert stack.fake.send_requests == []
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    ["has whitespace", "C:/terminal/request", "https://example.invalid/request", "55500123", "line\nbreak"],
+)
+def test_unsafe_request_ids_are_rejected_before_approval(stack: Stack, bad_id: str) -> None:
+    intent = order_intent(bad_id)
+    validation = intent.validate()
+    assert validation.valid is False
+    assert "invalid_request_id" in validation.errors
+    decision = stack.workflow.approve_intent(intent)
+    assert decision.allowed is False
+    assert decision.reason == "live_intent_invalid"
+    assert stack.fake.send_requests == []
+
+
+def test_starter_close_cannot_bypass_missing_exit_policy(stack: Stack) -> None:
+    select_and_attach(stack)
+    authorize_and_arm(stack)
+    start(stack)
+    stack.fake.positions = [
+        make_position(
+            ticket=7001,
+            symbol="EURUSD.pro",
+            side="BUY",
+            volume=0.01,
+            price_open=1.1,
+            price_current=1.1,
+            magic=settings().magic,
+            sl=1.09,
+        )
+    ]
+    intent = replace(
+        order_intent("starter-close-missing-policy"),
+        strategy_id="axiom_m1_trend_starter_v1",
+        close_position_id="7001",
+    )
+    decision = stack.workflow.approve_intent(intent)
+    assert decision.allowed is True
+    with pytest.raises(MT5SubmitRefused) as refused:
+        stack.workflow.submit_approved(decision, intent, spec=approved_spec())
+    assert refused.value.reason == "mt5_exit_policy_required"
+    assert stack.fake.send_requests == []
+
+
+def test_incomplete_starter_profile_cannot_open_start_gate(tmp_path: Path) -> None:
+    profile = replace(
+        settings(), order_volume="0.01", exit_policy="", exit_policy_reviewed=False
+    )
+    stack = make_stack(tmp_path, profile=profile)
+    try:
+        select_and_attach(stack)
+        authorize_and_arm(stack)
+        status, _path, _message = stack.app.act("start-live", form(stack.app))
+        assert status == 409
+        assert stack.worker.running is False
+        assert stack.adapter.execution_active is False
+        assert stack.fake.send_requests == []
+    finally:
+        stack.close()
+
+
+def test_manual_close_policy_rejects_target_on_protection_route(tmp_path: Path) -> None:
+    profile = replace(
+        settings(),
+        exit_policy="MANUAL_CLOSE",
+        take_profit_points="",
+        exit_policy_reviewed=True,
+    )
+    stack = make_stack(tmp_path, profile=profile)
+    try:
+        select_and_attach(stack)
+        authorize_and_arm(stack)
+        start(stack)
+        stack.fake.positions = [
+            make_position(
+                ticket=7001,
+                symbol="EURUSD.pro",
+                side="BUY",
+                volume=0.01,
+                price_open=1.1,
+                price_current=1.1,
+                magic=profile.magic,
+                sl=1.09,
+            )
+        ]
+        result = stack.workflow.amend_protection(
+            request_id="manual-close-target-attempt",
+            ticket=7001,
+            symbol="EURUSD.pro",
+            spec=approved_spec(),
+            strategy_id="axiom_m1_trend_starter_v1",
+            stop_price=Decimal("1.095"),
+            target_price=Decimal("1.11"),
+            expected_position={
+                "ticket": "7001",
+                "symbol": "EURUSD.pro",
+                "side": "BUY",
+                "volume": "0.01",
+                "entry_price": "1.10",
+                "stop_price": "1.09",
+                "target_price": "",
+                "magic": str(profile.magic),
+            },
+        )
+        assert result["state"] == "REFUSED"
+        assert result["reason"] == "mt5_exit_policy_conflict"
+        assert stack.fake.send_requests == []
+    finally:
+        stack.close()
+
+
+def test_exact_starter_identity_with_blank_risk_fields_cannot_open_start(tmp_path: Path) -> None:
+    profile = replace(
+        settings(),
+        order_volume="",
+        max_loss_per_trade="",
+        max_daily_loss="",
+        max_symbol_volume="",
+        max_open_positions="",
+        exit_policy="",
+        exit_policy_reviewed=False,
+        take_profit_points="",
+    )
+    stack = make_stack(tmp_path, profile=profile)
+    try:
+        stack.worker.strategy_id = "axiom_m1_trend_starter_v1"
+        select_and_attach(stack)
+        authorize_and_arm(stack)
+        status, _path, _message = stack.app.act("start-live", form(stack.app))
+        assert status == 409
+        assert stack.worker.running is False
+        assert stack.adapter.execution_active is False
+        assert stack.fake.send_requests == []
+    finally:
+        stack.close()
+
+
+def test_protection_modification_journal_survives_restart(tmp_path: Path) -> None:
+    database = tmp_path / "protection-recovery.db"
+    fake = FakeMT5(
+        account_login=ACCOUNT_LOGIN,
+        account_server=SERVER,
+        terminal_path=TERMINAL_PATH,
+        terminal_pid=TERMINAL_PID,
+    )
+    fake.symbols["EURUSD.pro"]["time"] = int(datetime.now(timezone.utc).timestamp())
+    first = make_stack(tmp_path, fake=fake, repository=ForexRepository(str(database)))
+    second_repository: ForexRepository | None = None
+    try:
+        select_and_attach(first)
+        authorize_and_arm(first)
+        start(first)
+        first.fake.positions = [
+            make_position(
+                ticket=7001,
+                symbol="EURUSD.pro",
+                side="BUY",
+                volume=0.01,
+                price_open=1.1,
+                price_current=1.1,
+                magic=settings().magic,
+                sl=1.09,
+                tp=None,
+            )
+        ]
+        # An unknown transport result with no exact readback must remain pending.
+        first.fake.protection_script = [None]
+        result = first.workflow.amend_protection(
+            request_id="protection-restart-1",
+            ticket=7001,
+            symbol="EURUSD.pro",
+            spec=approved_spec(),
+            strategy_id="approved-injected-strategy",
+            stop_price=Decimal("1.095"),
+            target_price=Decimal("1.11"),
+            expected_position={
+                "ticket": "7001",
+                "symbol": "EURUSD.pro",
+                "side": "BUY",
+                "volume": "0.01",
+                "entry_price": "1.10",
+                "stop_price": "1.09",
+                "target_price": "",
+                "magic": str(settings().magic),
+            },
+        )
+        assert result["state"] == "UNRESOLVED"
+        assert first.adapter.unresolved_protection_modification_ids() == ["protection-restart-1"]
+        snapshots = first.repository.list_snapshots(kind="mt5_protection_modification")
+        assert len(snapshots) == 1
+        assert snapshots[0]["identity"]["expected_position"]["magic"] == settings().magic
+
+        first.repository.close()
+        terminal = first.app.wizard.session.market_data_source()
+        second_repository = ForexRepository(str(database))
+        second = make_mt5_adapter(
+            settings=settings(),
+            repository=second_repository,
+            audit_log=InMemoryAuditLog(),
+            lifecycle_lookup=lambda _strategy_id: ApprovedLifecycle(),
+            terminal_factory=lambda: terminal,
+            terminal_selection_factory=lambda: first.app.wizard.session.source.selection_binding(),
+        )
+        assert second.unresolved_protection_modification_ids() == ["protection-restart-1"]
+        second.connect()
+        assert second.unresolved_protection_modification_ids() == ["protection-restart-1"]
+
+        # Only the exact requested SL/TP pair can clear the durable blocker.
+        fake.positions[0]["sl"] = 1.095
+        fake.positions[0]["tp"] = 1.11
+        reconciled = second.reconcile_protection_modifications()
+        assert reconciled["resolved"] == ["protection-restart-1"]
+        assert second.unresolved_protection_modification_ids() == []
+    finally:
+        if second_repository is not None:
+            second_repository.close()
+        first.repository.close()
+
+
+def test_protection_journal_write_failure_refuses_before_send(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    select_and_attach(stack)
+    authorize_and_arm(stack)
+    start(stack)
+    stack.fake.positions = [
+        make_position(
+            ticket=7001,
+            symbol="EURUSD.pro",
+            side="BUY",
+            volume=0.01,
+            price_open=1.1,
+            price_current=1.1,
+            magic=settings().magic,
+            sl=1.09,
+            tp=None,
+        )
+    ]
+
+    def fail_journal(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("journal unavailable")
+
+    monkeypatch.setattr(stack.repository, "save_snapshot", fail_journal)
+    result = stack.workflow.amend_protection(
+        request_id="protection-journal-failure",
+        ticket=7001,
+        symbol="EURUSD.pro",
+        spec=approved_spec(),
+        strategy_id="approved-injected-strategy",
+        stop_price=Decimal("1.095"),
+        target_price=Decimal("1.11"),
+        expected_position={
+            "ticket": "7001",
+            "symbol": "EURUSD.pro",
+            "side": "BUY",
+            "volume": "0.01",
+            "entry_price": "1.10",
+            "stop_price": "1.09",
+            "target_price": "",
+            "magic": str(settings().magic),
+        },
+    )
+    assert result["state"] == "REFUSED"
+    assert result["reason"] == "mt5_protection_journal_unavailable"
+    assert stack.fake.send_requests == []
+    assert stack.adapter.unresolved_protection_modification_ids() == [
+        "__protection_journal_unavailable__"
+    ]
+
+
+def test_unknown_durable_order_state_blocks_instead_of_being_ignored(stack: Stack) -> None:
+    select_and_attach(stack)
+    fingerprint = stack.workflow.account_fingerprint()
+    stack.repository.save_orders(
+        [
+            {
+                "broker_id": "mt5_terminal",
+                "request_id": "unknown-state-1",
+                "state": "NOT_A_KNOWN_STATE",
+                "account_fingerprint": fingerprint,
+                "provider_symbol": "EURUSD.pro",
+                "magic": settings().magic,
+                "sent_at": datetime.now(timezone.utc),
+            }
+        ]
+    )
+    assert stack.adapter.unresolved_request_ids() == ["unknown-state-1"]
+    stack.adapter.recover()
+    assert stack.adapter.unresolved_request_ids() == ["unknown-state-1"]
+    assert stack.repository.get_order("unknown-state-1")["state"] == "NOT_A_KNOWN_STATE"
+    assert stack.fake.send_requests == []

@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from .contracts import OrderSide
-from .validation import ValidationResult, as_utc, canonical_pair, is_multiple_of_step, parse_decimal
+from .validation import ValidationResult, as_utc, instrument_identity, is_multiple_of_step, parse_decimal
 
 NumericLike = Decimal | int | float | str | None
 
@@ -28,13 +28,32 @@ class ForexQuote:
     bid_size: NumericLike = None
     ask_size: NumericLike = None
     metadata: Mapping[str, str] = field(default_factory=dict)
+    instrument_type: str = "FX"
+    instrument_id: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
 
     @property
+    def is_cfd(self) -> bool:
+        return str(self.instrument_type or "").strip().upper() == "CFD"
+
+    @property
     def canonical_pair(self) -> str | None:
-        return canonical_pair(self.pair)[0]
+        if self.is_cfd:
+            return None
+        identity, error = instrument_identity(
+            self.pair,
+            instrument_type=self.instrument_type,
+            instrument_id=self.instrument_id,
+        )
+        return identity if not error and str(self.instrument_type or "FX").strip().upper() == "FX" else None
+
+    @property
+    def instrument_key(self) -> str:
+        if self.is_cfd:
+            return self.instrument_id or str(self.pair or "")
+        return self.canonical_pair or str(self.pair or "")
 
     @property
     def is_complete(self) -> bool:
@@ -63,7 +82,10 @@ class ForexQuote:
         pip_size = getattr(spec, "pip_size_decimal", None)
         if not callable(pip_size):
             raise ValueError("spec_pip_size_unavailable")
-        return self.spread / pip_size()
+        value = pip_size()
+        if value is None:
+            raise ValueError("spec_pip_size_unavailable")
+        return self.spread / value
 
     def executable_price(self, side: OrderSide | str) -> Decimal:
         bid, ask = self.prices()
@@ -76,11 +98,21 @@ class ForexQuote:
 
     def validate(self, spec: Any | None = None) -> ValidationResult:
         errors: list[str] = []
-        pair, pair_error = canonical_pair(self.pair)
-        if pair_error or pair is None:
-            errors.append(pair_error or "invalid_pair")
-        if spec is not None and pair != getattr(spec, "canonical_pair", None):
-            errors.append("pair_mismatch")
+        identity, identity_error = instrument_identity(
+            self.pair,
+            instrument_type=self.instrument_type,
+            instrument_id=self.instrument_id,
+        )
+        if identity_error:
+            errors.append(identity_error)
+        if spec is not None:
+            spec_identity, spec_error = instrument_identity(
+                getattr(spec, "pair", ""),
+                instrument_type=getattr(spec, "instrument_type", "FX"),
+                instrument_id=getattr(spec, "instrument_id", ""),
+            )
+            if spec_error or identity != spec_identity or self.is_cfd != bool(getattr(spec, "is_cfd", False)):
+                errors.append("instrument_mismatch" if self.is_cfd or getattr(spec, "is_cfd", False) else "pair_mismatch")
         _, timestamp_error = as_utc(self.timestamp, "quote_timestamp")
         if timestamp_error:
             errors.append(timestamp_error)
@@ -124,7 +156,7 @@ class ForexQuote:
         return ValidationResult.fail(*errors) if errors else ValidationResult.ok()
 
     def audit_view(self) -> dict[str, Any]:
-        return {
+        payload = {
             "pair": self.canonical_pair,
             "timestamp": self.timestamp,
             "bid": self.bid,
@@ -135,6 +167,15 @@ class ForexQuote:
             "bid_size": self.bid_size,
             "ask_size": self.ask_size,
         }
+        if self.is_cfd:
+            payload.update(
+                {
+                    "instrument_type": "CFD",
+                    "instrument_id": self.instrument_id,
+                    "instrument_key": self.instrument_key,
+                }
+            )
+        return payload
 
 
 @dataclass(frozen=True)
@@ -181,10 +222,29 @@ class ForexQuoteBar:
     complete: bool
     volume: NumericLike = None
     volume_kind: str | None = None
+    instrument_type: str = "FX"
+    instrument_id: str = ""
+
+    @property
+    def is_cfd(self) -> bool:
+        return str(self.instrument_type or "").strip().upper() == "CFD"
 
     @property
     def canonical_pair(self) -> str | None:
-        return canonical_pair(self.pair)[0]
+        if self.is_cfd:
+            return None
+        identity, error = instrument_identity(
+            self.pair,
+            instrument_type=self.instrument_type,
+            instrument_id=self.instrument_id,
+        )
+        return identity if not error and str(self.instrument_type or "FX").strip().upper() == "FX" else None
+
+    @property
+    def instrument_key(self) -> str:
+        if self.is_cfd:
+            return self.instrument_id or str(self.pair or "")
+        return self.canonical_pair or str(self.pair or "")
 
     @property
     def end_at(self) -> datetime:
@@ -215,11 +275,21 @@ class ForexQuoteBar:
 
     def validate(self, spec: Any | None = None) -> ValidationResult:
         errors: list[str] = []
-        pair, pair_error = canonical_pair(self.pair)
-        if pair_error or pair is None:
-            errors.append(pair_error or "invalid_pair")
-        if spec is not None and pair != getattr(spec, "canonical_pair", None):
-            errors.append("pair_mismatch")
+        identity, identity_error = instrument_identity(
+            self.pair,
+            instrument_type=self.instrument_type,
+            instrument_id=self.instrument_id,
+        )
+        if identity_error:
+            errors.append(identity_error)
+        if spec is not None:
+            spec_identity, spec_error = instrument_identity(
+                getattr(spec, "pair", ""),
+                instrument_type=getattr(spec, "instrument_type", "FX"),
+                instrument_id=getattr(spec, "instrument_id", ""),
+            )
+            if spec_error or identity != spec_identity or self.is_cfd != bool(getattr(spec, "is_cfd", False)):
+                errors.append("instrument_mismatch" if self.is_cfd or getattr(spec, "is_cfd", False) else "pair_mismatch")
         timestamp, time_error = as_utc(self.timestamp, "bar_timestamp")
         last_quote_at, final_error = as_utc(self.last_quote_at, "last_quote_at")
         if time_error or timestamp is None:

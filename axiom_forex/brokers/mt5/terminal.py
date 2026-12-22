@@ -16,10 +16,11 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from os import name as _os_name
+from types import MappingProxyType
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ...live.instruments import CurrencyPairSpec
@@ -178,14 +179,37 @@ ACCOUNT_MODE_NAMES = {
 }
 ACCOUNT_MODE_UNCONFIRMED = "UNCONFIRMED"
 
+# Timestamp domains are evidence, not a formatting preference.  In particular,
+# the Python ``symbol_info_tick`` and ``history_deals_get`` pages do not state
+# the UTC guarantee given by the copy-tick/copy-rate pages.  A raw result must
+# carry an explicit UTC basis before it can be used for freshness or a UTC day
+# window.  The official module has no such field, so its basis stays unknown.
+TIME_BASIS_UTC = "UTC"
+TIME_BASIS_UNCONFIRMED = "UNCONFIRMED"
 
-def account_mode_name(trade_mode: int) -> str:
+
+def _integer_enum(value: Any) -> int | None:
+    """Parse an actual integer enum without bool/float/null coercion."""
+
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value.strip()):
+        try:
+            return int(value.strip(), 10)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return None
+
+
+def account_mode_name(trade_mode: Any) -> str:
     """Map the broker's ``trade_mode`` to a name, or say it is unconfirmed."""
 
-    try:
-        return ACCOUNT_MODE_NAMES.get(int(trade_mode), ACCOUNT_MODE_UNCONFIRMED)
-    except (TypeError, ValueError):
+    parsed = _integer_enum(trade_mode)
+    if parsed is None:
         return ACCOUNT_MODE_UNCONFIRMED
+    return ACCOUNT_MODE_NAMES.get(parsed, ACCOUNT_MODE_UNCONFIRMED)
 
 ACCOUNT_MARGIN_MODE_RETAIL_NETTING = 0
 ACCOUNT_MARGIN_MODE_EXCHANGE = 1
@@ -196,6 +220,61 @@ SYMBOL_TRADE_MODE_LONGONLY = 1
 SYMBOL_TRADE_MODE_SHORTONLY = 2
 SYMBOL_TRADE_MODE_CLOSEONLY = 3
 SYMBOL_TRADE_MODE_FULL = 4
+
+# Numeric ENUM_SYMBOL_CALC_MODE compatibility values, checked against the
+# official MetaTrader5 Python package constants.  Textual enum names are
+# preferred where available; unknown numeric modes fail closed rather than
+# becoming a CFD or an inferred currency pair/sector.
+SYMBOL_CALC_MODE_FOREX = 0
+SYMBOL_CALC_MODE_FUTURES = 1
+SYMBOL_CALC_MODE_CFD = 2
+SYMBOL_CALC_MODE_CFDINDEX = 3
+SYMBOL_CALC_MODE_CFDLEVERAGE = 4
+SYMBOL_CALC_MODE_FOREX_NO_LEVERAGE = 5
+SYMBOL_CALC_MODE_EXCH_STOCKS = 32
+SYMBOL_CALC_MODE_EXCH_FUTURES = 33
+SYMBOL_CALC_MODE_EXCH_OPTIONS = 34
+SYMBOL_CALC_MODE_EXCH_OPTIONS_MARGIN = 36
+SYMBOL_CALC_MODE_EXCH_BONDS = 37
+SYMBOL_CALC_MODE_EXCH_STOCKS_MOEX = 38
+SYMBOL_CALC_MODE_EXCH_BONDS_MOEX = 39
+SYMBOL_CALC_MODE_SERV_COLLATERAL = 64
+SYMBOL_CALC_MODE_NAMES = {
+    SYMBOL_CALC_MODE_FOREX: "FOREX",
+    SYMBOL_CALC_MODE_FUTURES: "FUTURES",
+    SYMBOL_CALC_MODE_CFD: "CFD",
+    SYMBOL_CALC_MODE_CFDINDEX: "CFD_INDEX",
+    SYMBOL_CALC_MODE_CFDLEVERAGE: "CFD_LEVERAGE",
+    SYMBOL_CALC_MODE_FOREX_NO_LEVERAGE: "FOREX_NO_LEVERAGE",
+    SYMBOL_CALC_MODE_EXCH_STOCKS: "EXCH_STOCKS",
+    SYMBOL_CALC_MODE_EXCH_FUTURES: "EXCH_FUTURES",
+    SYMBOL_CALC_MODE_EXCH_OPTIONS: "EXCH_OPTIONS",
+    SYMBOL_CALC_MODE_EXCH_OPTIONS_MARGIN: "EXCH_OPTIONS_MARGIN",
+    SYMBOL_CALC_MODE_EXCH_BONDS: "EXCH_BONDS",
+    SYMBOL_CALC_MODE_EXCH_STOCKS_MOEX: "EXCH_STOCKS_MOEX",
+    SYMBOL_CALC_MODE_EXCH_BONDS_MOEX: "EXCH_BONDS_MOEX",
+    SYMBOL_CALC_MODE_SERV_COLLATERAL: "SERV_COLLATERAL",
+}
+SYMBOL_TRADE_EXECUTION_NAMES = {
+    0: "Request",
+    1: "Instant",
+    2: "Market",
+    3: "Exchange",
+}
+# Keep the old public name for callers while using the complete enum map for
+# explicit non-CFD classifications as well.
+CFD_CALC_MODE_NAMES = SYMBOL_CALC_MODE_NAMES
+
+
+def _calculation_text(value: Any) -> str:
+    text = str(value).strip().upper().replace("-", "_").replace(" ", "_")
+    if text.startswith("SYMBOL_CALC_MODE_"):
+        text = text.removeprefix("SYMBOL_CALC_MODE_")
+    return {
+        "CONTRACT_FOR_DIFFERENCE": "CFD",
+        "CFDINDEX": "CFD_INDEX",
+        "CFDLEVERAGE": "CFD_LEVERAGE",
+    }.get(text, text)
 
 COPY_TICKS_ALL = 0
 
@@ -259,6 +338,22 @@ def import_mt5() -> Any:
     return mt5
 
 
+def _reported_field_names(value: Any) -> tuple[str, ...]:
+    """Names actually supplied by an MT5 result, for fail-closed binding reads."""
+
+    if value is None:
+        return ()
+    if isinstance(value, Mapping):
+        return tuple(str(item) for item in value)
+    fields = getattr(value, "_fields", None)
+    if fields is not None:
+        return tuple(str(item) for item in fields)
+    try:
+        return tuple(str(item) for item in vars(value))
+    except TypeError:
+        return ()
+
+
 def _field(value: Any, name: str, default: Any = None) -> Any:
     """Read a named field from a namedtuple, dict, or attribute object."""
 
@@ -274,6 +369,72 @@ def _field(value: Any, name: str, default: Any = None) -> Any:
         return default
 
 
+def _timestamp_basis(value: Any) -> str:
+    """Return a bounded, explicit timestamp-domain label.
+
+    Missing, null, non-string, and arbitrary values are all unconfirmed.  Do
+    not infer UTC from an epoch number or from another MT5 API's documentation.
+    """
+
+    if not isinstance(value, str):
+        return TIME_BASIS_UNCONFIRMED
+    label = value.strip().upper()
+    return label if label in {TIME_BASIS_UTC, "SERVER_LOCAL", "LOCAL"} else TIME_BASIS_UNCONFIRMED
+
+
+_MISSING = object()
+
+
+def _module_timestamp_basis(module: Any) -> str:
+    """Read explicit timestamp evidence supplied by an injected module.
+
+    The official MetaTrader5 module does not define this attribute.  Test
+    doubles may declare it to describe their own fixture records; absence is
+    never promoted to UTC for the raw tick/history APIs.
+    """
+
+    try:
+        value = getattr(module, "timestamp_basis", None)
+    except Exception:
+        return TIME_BASIS_UNCONFIRMED
+    return _timestamp_basis(value)
+
+
+def _resolve_timestamp_basis(module: Any, record: Any, *, documented_utc: bool = False) -> str:
+    """Resolve raw response evidence without inventing a broker offset.
+
+    ``documented_utc`` is used only for copy_ticks_range/copy_rates_range,
+    whose official pages explicitly describe their returned data as UTC.
+    For other APIs, a missing declaration remains unconfirmed.  An explicit
+    per-record basis can supply evidence when the module has none, but two
+    different known bases (or a malformed explicit basis) are refused.
+    """
+
+    metadata_error = False
+    try:
+        raw_module_basis = getattr(module, "timestamp_basis", _MISSING)
+    except Exception:
+        # A broken metadata property is not permission to use the copy-API
+        # default or to promote a raw response to UTC.
+        raw_module_basis = None
+        metadata_error = True
+    if metadata_error:
+        return TIME_BASIS_UNCONFIRMED
+    if raw_module_basis is _MISSING:
+        response_basis = TIME_BASIS_UTC if documented_utc else TIME_BASIS_UNCONFIRMED
+    else:
+        response_basis = _timestamp_basis(raw_module_basis)
+    raw_record_basis = _field(record, "time_basis", _MISSING)
+    if raw_record_basis is _MISSING:
+        return response_basis
+    record_basis = _timestamp_basis(raw_record_basis)
+    if record_basis == TIME_BASIS_UNCONFIRMED:
+        return TIME_BASIS_UNCONFIRMED
+    if response_basis != TIME_BASIS_UNCONFIRMED and response_basis != record_basis:
+        return TIME_BASIS_UNCONFIRMED
+    return record_basis
+
+
 def _sequence(value: Any) -> list[Any]:
     if value is None:
         return []
@@ -285,12 +446,34 @@ def _sequence(value: Any) -> list[Any]:
         return []
 
 
-def _utc(value: Any) -> datetime | None:
-    """MT5 times are epoch seconds in the *server* clock, treated as UTC.
+def quote_age_seconds(now: Any, timestamp: Any) -> float:
+    """Return ``now - timestamp`` for timezone-aware datetime values.
 
-    The terminal reports broker-server time.  AXIOM records what the broker
-    said plus the declared offset, and never silently shifts it: callers get
-    naive-UTC semantics and the offset is carried in the manifest/metadata.
+    This function does not establish a broker timestamp's domain.  Callers must
+    first prove UTC evidence through the relevant MT5 API; naive and numeric
+    inputs are refused instead of being silently labelled UTC here.
+    """
+
+    def aware_utc(value: Any, name: str) -> datetime:
+        if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError(f"{name}_time_basis_unconfirmed")
+        try:
+            return value.astimezone(timezone.utc)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(f"invalid_{name}_timestamp") from exc
+
+    current = aware_utc(now, "now")
+    quoted = aware_utc(timestamp, "quote")
+    return (current - quoted).total_seconds()
+
+
+def _utc(value: Any) -> datetime | None:
+    """Convert a value already labelled UTC, without proving its source domain.
+
+    Numeric values are interpreted as Unix epoch seconds and naive datetimes
+    are labelled UTC only for compatibility with already-normalized records.
+    Broker-facing callers must establish the source basis before calling this
+    helper for a safety decision; no broker offset is inferred or applied.
     """
 
     if isinstance(value, datetime):
@@ -349,6 +532,65 @@ def _mapping_of(value: Any) -> Mapping[str, Any]:
     }
 
 
+def _raw_mapping(value: Any) -> dict[str, Any]:
+    """Retain the fields a fake or broker actually returned.
+
+    ``MT5SymbolInfo`` has a small typed view for the execution path, while the
+    review also needs to know which optional fields were absent.  Keeping the
+    raw mapping (rather than only raw key names) lets those facts be displayed
+    without turning absent values into zero or empty-string defaults.
+    """
+
+    if value is None or isinstance(value, (str, bytes)):
+        return {}
+    if isinstance(value, Mapping):
+        return {str(key): item for key, item in value.items()}
+    as_dict = getattr(value, "_asdict", None)
+    if callable(as_dict):
+        try:
+            mapping = as_dict()
+        except Exception:
+            mapping = None
+        if isinstance(mapping, Mapping):
+            return {str(key): item for key, item in mapping.items()}
+    if hasattr(value, "__dict__"):
+        return {str(key): item for key, item in vars(value).items()}
+    return {}
+
+
+def _first_field(value: Any, names: Iterable[str], default: Any = None) -> Any:
+    for name in names:
+        item = _field(value, name, None)
+        if item is not None:
+            return item
+    return default
+
+
+def _integer_or_text(value: Any) -> Any:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _filling_mask_from_text(value: Any) -> int | None:
+    """Translate only explicit filling labels; never guess an unknown policy."""
+
+    if value is None:
+        return None
+    text = str(value).upper()
+    mask = 0
+    if "FILL OR KILL" in text or re.search(r"\bFOK\b", text):
+        mask |= 1
+    if "IMMEDIATE OR CANCEL" in text or re.search(r"\bIOC\b", text):
+        mask |= 2
+    if "PASSIVE" in text or re.search(r"\bBOC\b", text):
+        mask |= 4
+    return mask or None
+
+
 def _decimal(value: Any, default: Decimal | None = None) -> Decimal | None:
     if value is None:
         return default
@@ -361,7 +603,13 @@ def _decimal(value: Any, default: Decimal | None = None) -> Decimal | None:
 
 @dataclass(frozen=True)
 class MT5SymbolInfo:
-    """The broker's own symbol specification, exactly as reported."""
+    """The broker's own symbol specification, exactly as reported.
+
+    The typed fields cover the existing FX path.  The additional fields retain
+    explicit CFD/classification and contract metadata without treating a
+    missing value as zero.  ``raw_values`` is internal evidence used by review;
+    it is not automatically exposed as a browser payload.
+    """
 
     name: str
     description: str
@@ -388,8 +636,30 @@ class MT5SymbolInfo:
     #: publish them, which is recorded rather than defaulted to zero.
     swap_long: Decimal | None = None
     swap_short: Decimal | None = None
-    swap_mode: int | None = None
-    swap_rollover3days: int | None = None
+    swap_mode: Any = None
+    swap_rollover3days: Any = None
+    calculation: Any = None
+    sector: Any = None
+    tick_size: Decimal | None = None
+    tick_value: Decimal | None = None
+    trade_calc_mode: Any = None
+    trade_tick_size: Decimal | None = None
+    trade_tick_value: Decimal | None = None
+    trade_tick_value_profit: Decimal | None = None
+    trade_tick_value_loss: Decimal | None = None
+    execution: Any = None
+    filling: str | None = None
+    commission: Any = None
+    commission_min: Any = None
+    swap_type: Any = None
+    swap_basis: Any = None
+    friday_multiplier: Any = None
+    raw_values: Mapping[str, Any] = field(default_factory=dict)
+    #: UTC is retained only when the source explicitly supplies that basis.
+    time_basis: str = TIME_BASIS_UNCONFIRMED
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "raw_values", MappingProxyType(dict(self.raw_values)))
 
     @property
     def tradable(self) -> bool:
@@ -417,6 +687,23 @@ class MT5SymbolInfo:
             "swap_short": str(self.swap_short) if self.swap_short is not None else "",
             "swap_mode": self.swap_mode,
             "swap_rollover3days": self.swap_rollover3days,
+            "calculation": self.calculation,
+            "sector": self.sector,
+            "tick_size": self.tick_size,
+            "tick_value": self.tick_value,
+            "trade_calc_mode": self.trade_calc_mode,
+            "trade_tick_size": self.trade_tick_size,
+            "trade_tick_value": self.trade_tick_value,
+            "trade_tick_value_profit": self.trade_tick_value_profit,
+            "trade_tick_value_loss": self.trade_tick_value_loss,
+            "execution": self.execution,
+            "filling": self.filling,
+            "commission": self.commission,
+            "commission_min": self.commission_min,
+            "swap_type": self.swap_type,
+            "swap_basis": self.swap_basis,
+            "friday_multiplier": self.friday_multiplier,
+            "time_basis": self.time_basis,
             "source": "mt5_symbol_info",
         }
 
@@ -431,6 +718,62 @@ def symbol_trade_mode_name(mode: int) -> str:
     }.get(int(mode), f"UNKNOWN_{mode}")
 
 
+def _calculation_parts(value: Any) -> tuple[str, bool, bool]:
+    """Return ``(name, is_numeric, is_generic_text)`` for one raw value."""
+
+    try:
+        numeric = int(value)
+    except (TypeError, ValueError):
+        numeric = None
+    if numeric is not None and str(value).strip() == str(numeric):
+        return SYMBOL_CALC_MODE_NAMES.get(numeric, f"UNKNOWN_{numeric}"), True, False
+    text = _calculation_text(value)
+    original = str(value).strip().upper().replace("-", "_").replace(" ", "_")
+    return text, False, original in {"CFD", "CONTRACT_FOR_DIFFERENCE"} and text == "CFD"
+
+
+def cfd_calculation_name(info: MT5SymbolInfo) -> str:
+    """Return an explicitly reported CFD calculation name, or an empty/conflict marker.
+
+    Numeric MT5 modes and textual aliases are accepted only when they agree.
+    A generic operator label ``CFD`` may accompany one specific numeric CFD
+    mode.  Two different specific modes, or a specific numeric mode and a
+    conflicting textual label, remain an ambiguous refusal.
+    """
+
+    entries: list[tuple[str, bool, bool]] = []
+    for value in (getattr(info, "trade_calc_mode", None), getattr(info, "calculation", None)):
+        if value is not None and str(value).strip():
+            entries.append(_calculation_parts(value))
+    if not entries:
+        return ""
+    distinct = {entry[0] for entry in entries}
+    if len(distinct) == 1:
+        return entries[0][0]
+    if len(entries) == 2:
+        generic_text = [entry for entry in entries if entry[2]]
+        specific_numeric = [
+            entry
+            for entry in entries
+            if entry[1] and entry[0] in {"CFD_INDEX", "CFD_LEVERAGE"}
+        ]
+        if (
+            len(generic_text) == 1
+            and len(specific_numeric) == 1
+            and generic_text[0][0] == "CFD"
+            and specific_numeric[0][0] != generic_text[0][0]
+        ):
+            return "CFD"
+    return "CONFLICT"
+
+
+def cfd_sector_name(info: MT5SymbolInfo) -> str:
+    """Return the explicitly reported sector/category text, never a name guess."""
+
+    value = getattr(info, "sector", None)
+    return "" if value is None else str(value).strip()
+
+
 @dataclass(frozen=True)
 class MT5Tick:
     symbol: str
@@ -439,6 +782,7 @@ class MT5Tick:
     ask: Decimal
     last: Decimal | None
     volume: Decimal | None
+    time_basis: str = TIME_BASIS_UNCONFIRMED
 
 
 @dataclass(frozen=True)
@@ -482,6 +826,10 @@ class MT5TerminalStatus:
     #: operator selected; neither value is a secret and neither is an account.
     terminal_pid: int = 0
     path: str = ""
+    #: Raw result field names are retained only to distinguish an absent value
+    #: from a reported zero/false.  They are not rendered or persisted.
+    account_reported_fields: tuple[str, ...] = field(default_factory=tuple)
+    terminal_reported_fields: tuple[str, ...] = field(default_factory=tuple)
 
     def audit_view(self) -> dict[str, Any]:
         return {
@@ -762,8 +1110,14 @@ class MT5Terminal:
             raise MT5Error("mt5_status_unavailable", type(exc).__name__) from exc
         if terminal is None:
             code, text = self._last_error()
-        trade_mode = int(_field(account, "trade_mode", -1) or 0)
-        margin_mode = int(_field(account, "margin_mode", -1) or 0)
+        # ``None`` is not zero/DEMO.  Missing, null, boolean, and malformed
+        # account modes are all UNCONFIRMED; only an actual reported integer
+        # (or integer string) can be classified.
+        raw_trade_mode = _field(account, "trade_mode", None)
+        parsed_trade_mode = _integer_enum(raw_trade_mode)
+        trade_mode = -1 if parsed_trade_mode is None else parsed_trade_mode
+        parsed_margin_mode = _integer_enum(_field(account, "margin_mode", None))
+        margin_mode = -1 if parsed_margin_mode is None else parsed_margin_mode
         return MT5TerminalStatus(
             connected=terminal is not None and account is not None,
             terminal_connected=bool(_field(terminal, "connected", False)),
@@ -808,6 +1162,8 @@ class MT5Terminal:
             module_version=str(getattr(self.module, "__version__", "") or ""),
             terminal_pid=int(_field(terminal, "process_id", 0) or 0),
             path=str(_field(terminal, "path", "") or ""),
+            account_reported_fields=_reported_field_names(account),
+            terminal_reported_fields=_reported_field_names(terminal),
         )
 
     # -- symbols --------------------------------------------------------
@@ -884,17 +1240,51 @@ class MT5Terminal:
         # Market Watch every time the symbol page was opened.  Reading is now
         # read-only: nothing in this method changes the terminal or the account.
         point = _decimal(_field(info, "point"))
-        contract = _decimal(_field(info, "trade_contract_size"))
-        volume_min = _decimal(_field(info, "volume_min"))
-        volume_max = _decimal(_field(info, "volume_max"))
-        volume_step = _decimal(_field(info, "volume_step"))
-        if None in (point, contract, volume_min, volume_max, volume_step):
-            raise MT5DataRefused("mt5_symbol_spec_incomplete", symbol)
-        raw_keys = ()
-        if hasattr(info, "_fields"):
-            raw_keys = tuple(str(name) for name in info._fields)
-        elif isinstance(info, Mapping):
-            raw_keys = tuple(sorted(str(key) for key in info))
+        contract = _decimal(
+            _first_field(info, ("trade_contract_size", "contract_size"), None)
+        )
+        volume_min = _decimal(
+            _first_field(info, ("volume_min", "volume_min_lots"), None)
+        )
+        volume_max = _decimal(
+            _first_field(info, ("volume_max", "volume_max_lots"), None)
+        )
+        volume_step = _decimal(
+            _first_field(info, ("volume_step", "volume_step_lots"), None)
+        )
+        missing_numeric = [
+            name
+            for name, value in (
+                ("point", point),
+                ("trade_contract_size", contract),
+                ("volume_min", volume_min),
+                ("volume_max", volume_max),
+                ("volume_step", volume_step),
+            )
+            if value is None
+        ]
+        if missing_numeric:
+            raise MT5DataRefused("mt5_symbol_spec_incomplete", ",".join(missing_numeric))
+        raw = _raw_mapping(info)
+        raw_keys = tuple(raw) if raw else ()
+        time_basis = _resolve_timestamp_basis(self.module, info)
+        quote_time = _utc(_field(info, "time")) if time_basis == TIME_BASIS_UTC else None
+        calculation = _first_field(info, ("calculation", "trade_calc_mode"), None)
+        sector = _first_field(
+            info,
+            ("sector_name", "sector", "category", "category_name"),
+            None,
+        )
+        tick_size = _decimal(
+            _first_field(info, ("trade_tick_size", "tick_size"), None)
+        )
+        tick_value = _decimal(
+            _first_field(info, ("trade_tick_value", "tick_value"), None)
+        )
+        filling_text = _first_field(info, ("filling", "filling_mode_name"), None)
+        filling_mask_raw = _first_field(info, ("filling_mode", "filling_mask"), None)
+        if filling_mask_raw is None:
+            filling_mask_raw = _filling_mask_from_text(filling_text)
         return MT5SymbolInfo(
             name=str(_field(info, "name", symbol) or symbol),
             description=str(_field(info, "description", "") or ""),
@@ -905,37 +1295,65 @@ class MT5Terminal:
             volume_max=volume_max,
             volume_step=volume_step,
             currency_base=str(_field(info, "currency_base", "") or ""),
-            currency_profit=str(_field(info, "currency_profit", "") or ""),
+            currency_profit=str(
+                _first_field(info, ("currency_profit", "profit_currency"), "") or ""
+            ),
             currency_margin=(
-                str(_field(info, "currency_margin")) if _field(info, "currency_margin") else None
+                str(_first_field(info, ("currency_margin", "margin_currency"), None))
+                if _first_field(info, ("currency_margin", "margin_currency"), None)
+                else None
             ),
             trade_mode=int(_field(info, "trade_mode", 0) or 0),
-            filling_mask=int(_field(info, "filling_mode", 0) or 0),
-            spread=int(_field(info, "spread", 0) or 0),
-            stops_level=int(_field(info, "trade_stops_level", 0) or 0),
-            freeze_level=int(_field(info, "trade_freeze_level", 0) or 0),
+            filling_mask=int(filling_mask_raw or 0),
+            spread=int(_first_field(info, ("spread", "spread_points"), 0) or 0),
+            stops_level=int(
+                _first_field(info, ("trade_stops_level", "stops_level"), 0) or 0
+            ),
+            freeze_level=int(
+                _first_field(info, ("trade_freeze_level", "freeze_level"), 0) or 0
+            ),
             bid=_decimal(_field(info, "bid")),
             ask=_decimal(_field(info, "ask")),
-            time=_utc(_field(info, "time")),
+            time=quote_time,
             raw_keys=raw_keys,
+            raw_values=raw,
+            time_basis=time_basis,
             swap_long=_decimal(_field(info, "swap_long")),
             swap_short=_decimal(_field(info, "swap_short")),
-            swap_mode=(
-                None if _field(info, "swap_mode") is None else int(_field(info, "swap_mode"))
+            swap_mode=_integer_or_text(_field(info, "swap_mode", None)),
+            swap_rollover3days=_integer_or_text(_field(info, "swap_rollover3days", None)),
+            calculation=calculation,
+            sector=sector,
+            tick_size=tick_size,
+            tick_value=tick_value,
+            trade_calc_mode=_field(info, "trade_calc_mode", None),
+            trade_tick_size=_decimal(_field(info, "trade_tick_size", None)),
+            trade_tick_value=_decimal(_field(info, "trade_tick_value", None)),
+            trade_tick_value_profit=_decimal(_field(info, "trade_tick_value_profit", None)),
+            trade_tick_value_loss=_decimal(_field(info, "trade_tick_value_loss", None)),
+            execution=_first_field(info, ("execution", "trade_exemode"), None),
+            filling=(
+                str(_first_field(info, ("filling", "filling_mode_name"), "") or "")
+                or None
             ),
-            swap_rollover3days=(
-                None
-                if _field(info, "swap_rollover3days") is None
-                else int(_field(info, "swap_rollover3days"))
+            commission=_first_field(info, ("commission", "commission_per_lot"), None),
+            commission_min=_first_field(
+                info, ("commission_min", "commission_minimum", "min_commission"), None
             ),
+            swap_type=_first_field(info, ("swap_type", "swap_mode_name"), None),
+            swap_basis=_first_field(info, ("swap_basis", "swap_calculation_basis"), None),
+            # Do not equate a UI's Friday multiplier with MT5's day-of-week
+            # swap_rollover3days field; they are different pieces of metadata.
+            friday_multiplier=_field(info, "friday_multiplier", None),
         )
 
     def resolve_symbol(self, spec: CurrencyPairSpec) -> str:
-        """Canonical pair -> this broker's symbol, or fail closed.
+        """Resolve only an explicitly reviewed instrument identity.
 
-        Resolution order: the catalog's explicit MT5 alias; the canonical pair
-        if the broker lists it; the canonical pair plus the configured suffix.
-        A missing symbol is never guessed (no fuzzy matching, no suffix search).
+        FX keeps the catalog alias/canonical-pair/suffix behavior.  A CFD has
+        no canonical pair: its exact broker symbol (and an exactly equal
+        explicit alias) is the only permitted candidate.  No suffix or fuzzy
+        fallback is allowed for either path when the identity is ambiguous.
         """
 
         alias = None
@@ -944,6 +1362,18 @@ class MT5Terminal:
             if key in aliases:
                 alias = str(aliases[key]).strip()
                 break
+        is_cfd = bool(getattr(spec, "is_cfd", False))
+        instrument_id = str(getattr(spec, "instrument_id", "") or "").strip()
+        if is_cfd:
+            if not instrument_id or (alias is not None and alias != instrument_id):
+                raise MT5DataRefused("mt5_symbol_unresolved", "CFD exact symbol required")
+            names = set(self.symbol_names())
+            if instrument_id in names:
+                return instrument_id
+            raise MT5DataRefused(
+                "mt5_symbol_unresolved", f"instrument={instrument_id}"
+            )
+
         names = set(self.symbol_names())
         candidates: list[str] = []
         if alias:
@@ -974,6 +1404,12 @@ class MT5Terminal:
             raise MT5DataRefused("mt5_tick_unavailable", symbol)
         bid = _decimal(_field(raw, "bid"))
         ask = _decimal(_field(raw, "ask"))
+        time_basis = _resolve_timestamp_basis(self.module, raw)
+        if time_basis != TIME_BASIS_UTC:
+            # The symbol_info_tick documentation does not provide the UTC
+            # guarantee documented for copy_ticks_range.  Never relabel an
+            # unknown server-local value as a fresh UTC quote.
+            raise MT5DataRefused("mt5_tick_time_basis_unconfirmed", symbol)
         when = _utc(_field(raw, "time"))
         if bid is None or ask is None or bid <= 0 or ask <= 0 or ask < bid:
             raise MT5DataRefused("mt5_tick_invalid", symbol)
@@ -986,6 +1422,7 @@ class MT5Terminal:
             ask=ask,
             last=_decimal(_field(raw, "last")),
             volume=_decimal(_field(raw, "volume_real")) or _decimal(_field(raw, "volume")),
+            time_basis=time_basis,
         )
 
     def quote(self, spec: CurrencyPairSpec, symbol: str) -> ForexQuote:
@@ -1003,9 +1440,12 @@ class MT5Terminal:
             metadata={
                 "provider_symbol": symbol,
                 "price_basis": "BID_ASK",
-                "time_basis": "broker_server_utc_label",
+                "time_basis": tick.time_basis,
+                "timestamp_source": "symbol_info_tick",
                 "data_class": "LIVE_BROKER_TICK",
             },
+            instrument_type=getattr(spec, "instrument_type", "FX"),
+            instrument_id=getattr(spec, "instrument_id", ""),
         )
 
     def ticks(
@@ -1022,6 +1462,12 @@ class MT5Terminal:
         for entry in _sequence(raw):
             bid = _decimal(_field(entry, "bid"))
             ask = _decimal(_field(entry, "ask"))
+            # copy_ticks_range has its own official UTC statement; this is not
+            # inherited by symbol_info_tick or history_deals_get.  An explicit
+            # local declaration still overrides the documented default.
+            time_basis = _resolve_timestamp_basis(self.module, entry, documented_utc=True)
+            if time_basis != TIME_BASIS_UTC:
+                raise MT5DataRefused("mt5_tick_history_time_basis_unconfirmed", symbol)
             when = _utc(_field(entry, "time"))
             if bid is None or ask is None or when is None:
                 continue
@@ -1036,6 +1482,7 @@ class MT5Terminal:
                     last=_decimal(_field(entry, "last")),
                     volume=_decimal(_field(entry, "volume_real"))
                     or _decimal(_field(entry, "volume")),
+                    time_basis=time_basis,
                 )
             )
         ticks.sort(key=lambda item: item.time)
@@ -1070,6 +1517,10 @@ class MT5Terminal:
             raise MT5DataRefused("mt5_rates_failed", type(exc).__name__) from exc
         rows: list[dict[str, Any]] = []
         for entry in _sequence(raw):
+            # copy_rates_range has its own official UTC documentation.
+            time_basis = _resolve_timestamp_basis(self.module, entry, documented_utc=True)
+            if time_basis != TIME_BASIS_UTC:
+                raise MT5DataRefused("mt5_rates_time_basis_unconfirmed", symbol)
             when = _utc(_field(entry, "time"))
             if when is None:
                 continue
@@ -1078,6 +1529,7 @@ class MT5Terminal:
                     "symbol": symbol,
                     "timeframe": timeframe,
                     "timestamp": when,
+                    "time_basis": time_basis,
                     "duration_seconds": TIMEFRAMES[timeframe][1],
                     "open": _decimal(_field(entry, "open")),
                     "high": _decimal(_field(entry, "high")),
@@ -1173,6 +1625,8 @@ def aggregate_ticks_to_bars(
                     Decimal(0),
                 ),
                 volume_kind="tick_volume",
+                instrument_type=getattr(spec, "instrument_type", "FX"),
+                instrument_id=getattr(spec, "instrument_id", ""),
             )
         )
     return bars

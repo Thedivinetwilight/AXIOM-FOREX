@@ -14,9 +14,10 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Mapping
 
+from ..request_id import is_safe_request_id
 from .audit import make_decision_id, sanitize_audit_value
 from .contracts import LIVE_MODE, OrderSide
-from .validation import ValidationResult, as_utc, canonical_pair, parse_decimal, validate_currency_code
+from .validation import ValidationResult, as_utc, instrument_identity, parse_decimal, validate_currency_code
 
 
 @dataclass(frozen=True)
@@ -33,14 +34,33 @@ class LiveOrderIntent:
     strategy_id: str
     spec_version: str
     close_position_id: str | None = None
+    instrument_type: str = "FX"
+    instrument_id: str = ""
 
     @property
     def side_value(self) -> str:
         return self.side.value if isinstance(self.side, OrderSide) else str(self.side).upper()
 
     @property
+    def is_cfd(self) -> bool:
+        return str(self.instrument_type or "").strip().upper() == "CFD"
+
+    @property
     def canonical_pair(self) -> str | None:
-        return canonical_pair(self.pair)[0]
+        if self.is_cfd:
+            return None
+        identity, error = instrument_identity(
+            self.pair,
+            instrument_type=self.instrument_type,
+            instrument_id=self.instrument_id,
+        )
+        return identity if not error and str(self.instrument_type or "FX").strip().upper() == "FX" else None
+
+    @property
+    def instrument_key(self) -> str:
+        if self.is_cfd:
+            return self.instrument_id or str(self.pair or "")
+        return self.canonical_pair or str(self.pair or "")
 
     def quantity_decimal(self) -> Decimal:
         value, error = parse_decimal(self.quantity, "quantity")
@@ -56,10 +76,15 @@ class LiveOrderIntent:
 
     def validate(self) -> ValidationResult:
         errors: list[str] = []
-        if not isinstance(self.request_id, str) or not self.request_id.strip() or len(self.request_id) > 128:
+        if not is_safe_request_id(self.request_id):
             errors.append("invalid_request_id")
-        if self.canonical_pair is None:
-            errors.append("invalid_pair")
+        _identity, identity_error = instrument_identity(
+            self.pair,
+            instrument_type=self.instrument_type,
+            instrument_id=self.instrument_id,
+        )
+        if identity_error:
+            errors.append(identity_error)
         try:
             OrderSide(self.side_value)
         except ValueError:
@@ -85,7 +110,7 @@ class LiveOrderIntent:
         return ValidationResult.fail(*errors) if errors else ValidationResult.ok()
 
     def audit_view(self) -> dict[str, Any]:
-        return {
+        payload = {
             "request_id": self.request_id,
             "pair": self.canonical_pair,
             "side": self.side_value,
@@ -97,6 +122,15 @@ class LiveOrderIntent:
             "spec_version": self.spec_version,
             "close_position_id": self.close_position_id,
         }
+        if self.is_cfd:
+            payload.update(
+                {
+                    "instrument_type": "CFD",
+                    "instrument_id": self.instrument_id,
+                    "instrument_key": self.instrument_key,
+                }
+            )
+        return payload
 
 
 @dataclass(frozen=True)

@@ -13,13 +13,30 @@ state *observed at the instant* ``order_send`` was called.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Sequence
 
 
 def _ns(**fields: Any) -> SimpleNamespace:
     return SimpleNamespace(**fields)
+
+
+def _epoch(value: Any) -> float | None:
+    """Fake MT5's UTC epoch conversion, including aware shifted timestamps."""
+
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            value = value.replace(tzinfo=timezone.utc)
+        else:
+            value = value.astimezone(timezone.utc)
+        return value.timestamp()
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 DEFAULT_SYMBOL = {
@@ -92,6 +109,10 @@ class FakeMT5:
         #: answer can be compared with the choice.
         terminal_path: str = "C:/Terminal/terminal64.exe",
         terminal_pid: int = 4200,
+        #: Explicit fixture evidence only.  The official MT5 module does not
+        #: provide this field; tests can set it to None to prove fail-closed
+        #: handling of an ambiguous timestamp domain.
+        timestamp_basis: str | None = "UTC",
     ):
         self.account_login = account_login
         self.account_server = account_server
@@ -110,7 +131,24 @@ class FakeMT5:
         if default_symbol:
             self.symbols["EURUSD.pro"] = dict(DEFAULT_SYMBOL)
         for name, override in (symbols or {}).items():
-            base = dict(DEFAULT_SYMBOL)
+            # ``default_symbol=False`` means a completely explicit symbol
+            # record.  An explicitly CFD/precious-metals override is standalone
+            # too: inheriting EUR/USD legs would be a false FX specification.
+            calculation = str(
+                override.get("trade_calc_mode", override.get("calculation", ""))
+            ).strip().upper()
+            sector = str(
+                override.get(
+                    "sector_name",
+                    override.get("sector", override.get("category", "")),
+                )
+            ).strip().upper()
+            cfd_override = calculation in {
+                "2", "3", "4", "CFD", "CFDINDEX", "CFD_INDEX",
+                "CFDLEVERAGE", "CFD_LEVERAGE", "SYMBOL_CALC_MODE_CFD",
+                "SYMBOL_CALC_MODE_CFDINDEX", "SYMBOL_CALC_MODE_CFDLEVERAGE",
+            } or sector == "PRECIOUS METALS"
+            base = dict(DEFAULT_SYMBOL) if default_symbol and not cfd_override else {}
             base.update(override)
             base["name"] = name
             self.symbols[name] = base
@@ -124,6 +162,7 @@ class FakeMT5:
         self.history_deals = [dict(item) for item in (history_deals or [])]
         self.terminal_path = str(terminal_path)
         self.terminal_pid = int(terminal_pid)
+        self.timestamp_basis = timestamp_basis
 
         # -- scripted behaviour -----------------------------------------
         self.initialize_result = True
@@ -183,6 +222,8 @@ class FakeMT5:
         self.symbol_select_calls: list[tuple[str, bool]] = []
         self.fail_ticks = False
         self.fail_history = False
+        self.history_orders_calls: list[tuple[Any, ...]] = []
+        self.history_deals_calls: list[tuple[Any, ...]] = []
         #: Called with the request inside ``order_send`` before answering.
         self.on_send: Callable[[Mapping[str, Any]], None] | None = None
         #: When true (the default), an accepted entry deal is mirrored into
@@ -281,7 +322,9 @@ class FakeMT5:
         if entry is None:
             self.last_error_value = (4301, "unknown symbol")
             return None
-        return _ns(**entry)
+        values = dict(entry)
+        values.setdefault("time_basis", self.timestamp_basis)
+        return _ns(**values)
 
     def symbol_info_tick(self, symbol: str):
         entry = self.symbols.get(symbol)
@@ -293,9 +336,10 @@ class FakeMT5:
             ask=entry["ask"],
             last=entry["bid"],
             volume=1,
-            time_msc=entry["time"] * 1000,
+            time_msc=int((_epoch(entry["time"]) or 0) * 1000),
             flags=6,
             volume_real=1.0,
+            time_basis=entry.get("time_basis", self.timestamp_basis),
         )
 
     def copy_ticks_range(self, symbol: str, start, end, flags):
@@ -305,11 +349,8 @@ class FakeMT5:
         rows = []
         for item in self.ticks:
             when = item["time"]
-            if isinstance(when, datetime):
-                seconds = int(when.timestamp())
-            else:
-                seconds = int(when)
-            if int(start.timestamp()) <= seconds < int(end.timestamp()):
+            seconds = _epoch(when)
+            if seconds is not None and int(start.timestamp()) <= seconds < int(end.timestamp()):
                 rows.append(_ns(**item))
         return rows
 
@@ -453,23 +494,27 @@ class FakeMT5:
         if position is not None:
             return int(item.get("position_id", 0)) == int(position)
         if len(args) >= 2:
-            start, end = args[0], args[1]
+            start, end = _epoch(args[0]), _epoch(args[1])
+            if start is None or end is None:
+                raise ValueError("invalid_fake_history_window")
             when = item.get(
                 "time", item.get("time_setup", item.get("time_done", 0))
             )
-            if isinstance(when, datetime):
-                seconds = when.timestamp()
-            else:
-                seconds = float(when)
-            return float(start.timestamp()) <= seconds <= float(end.timestamp())
+            seconds = _epoch(when)
+            # Keep malformed rows visible to the strict recovery parser; a
+            # fake must not accidentally turn them into evidence of absence.
+            if seconds is None:
+                return True
+            return start <= seconds <= end
         return True
 
     def history_orders_get(self, *args: Any, **kwargs: Any):
+        self.history_orders_calls.append(tuple(args))
         if self.fail_history:
             self.last_error_value = (4401, "no history")
             return None
         rows = [
-            _ns(**item)
+            _ns(**dict(item, time_basis=item.get("time_basis", self.timestamp_basis)))
             for item in self.history_orders
             if self._in_window(item, args, kwargs)
         ]
@@ -478,11 +523,12 @@ class FakeMT5:
         return tuple(rows)
 
     def history_deals_get(self, *args: Any, **kwargs: Any):
+        self.history_deals_calls.append(tuple(args))
         if self.fail_history:
             self.last_error_value = (4401, "no history")
             return None
         rows = [
-            _ns(**item)
+            _ns(**dict(item, time_basis=item.get("time_basis", self.timestamp_basis)))
             for item in self.history_deals
             if self._in_window(item, args, kwargs)
         ]

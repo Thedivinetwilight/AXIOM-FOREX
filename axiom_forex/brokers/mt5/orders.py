@@ -18,11 +18,13 @@ The rules encoded here are the ones that keep a live integration honest:
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Sequence
 
+from ...request_id import is_safe_request_id
 from .retcodes import RetcodeClass, classify, is_definitive_rejection, label
 from .terminal import (
     MT5Error,
@@ -49,6 +51,20 @@ SYMBOL_FILLING_IOC = 2
 SYMBOL_FILLING_BOC = 4
 POSITION_TYPE_BUY = 0
 POSITION_TYPE_SELL = 1
+
+#: MQL5 trade-request comments are limited to 31 characters.  Use ASCII only so
+#: the character and byte limits are identical.  A deterministic digest keeps
+#: restart recovery able to reconstruct the exact comment from the durable
+#: request id without truncating two different requests to the same prefix.
+MT5_COMMENT_LIMIT = 31
+
+
+def broker_comment(request_id: str) -> str:
+    """Return the exact, bounded MT5 comment for one opaque request id."""
+
+    if not is_safe_request_id(request_id):
+        raise ValueError("invalid_mt5_request_id")
+    return "AX" + hashlib.sha256(request_id.encode("utf-8")).hexdigest()[: MT5_COMMENT_LIMIT - 2]
 
 
 class MT5OrderRefused(MT5Error):
@@ -101,7 +117,9 @@ class MT5Position:
         }
 
 
-def parse_positions(raw: Any, symbols: Sequence[str] | None = None) -> list[MT5Position]:
+def parse_positions(
+    raw: Any, symbols: Sequence[str] | None = None, *, strict: bool = False
+) -> list[MT5Position]:
     wanted = {symbol.upper() for symbol in symbols} if symbols else None
     positions: list[MT5Position] = []
     for entry in _sequence(raw):
@@ -111,15 +129,34 @@ def parse_positions(raw: Any, symbols: Sequence[str] | None = None) -> list[MT5P
         type_value = _field(entry, "type", POSITION_TYPE_BUY)
         volume = _decimal(_field(entry, "volume"))
         price_open = _decimal(_field(entry, "price_open"))
+        try:
+            ticket = int(_field(entry, "ticket", 0) or 0)
+            type_number = int(type_value)
+            magic = int(_field(entry, "magic", 0) or 0)
+            identifier = int(_field(entry, "identifier", 0) or 0)
+        except (TypeError, ValueError, OverflowError) as exc:
+            if strict:
+                raise MT5Error("mt5_position_invalid") from exc
+            raise
         if volume is None or price_open is None or not symbol:
+            if strict:
+                raise MT5Error("mt5_position_invalid")
             # An unreadable position cannot be reconciled; surfacing it as a
             # gap is better than dropping it silently.
             continue
+        if strict and (
+            ticket <= 0
+            or type_number not in {POSITION_TYPE_BUY, 1}
+            or volume <= 0
+            or price_open <= 0
+            or _field(entry, "magic", None) is None
+        ):
+            raise MT5Error("mt5_position_invalid")
         positions.append(
             MT5Position(
-                ticket=int(_field(entry, "ticket", 0) or 0),
+                ticket=ticket,
                 symbol=symbol,
-                side="BUY" if int(type_value) == POSITION_TYPE_BUY else "SELL",
+                side="BUY" if type_number == POSITION_TYPE_BUY else "SELL",
                 volume=volume,
                 price_open=price_open,
                 price_current=_decimal(_field(entry, "price_current"), Decimal(0))
@@ -128,9 +165,9 @@ def parse_positions(raw: Any, symbols: Sequence[str] | None = None) -> list[MT5P
                 take_profit=_decimal(_field(entry, "tp")),
                 swap=_decimal(_field(entry, "swap")),
                 profit=_decimal(_field(entry, "profit")),
-                magic=int(_field(entry, "magic", 0) or 0),
+                magic=magic,
                 comment=str(_field(entry, "comment", "") or ""),
-                identifier=int(_field(entry, "identifier", 0) or 0),
+                identifier=identifier,
                 time=_utc(_field(entry, "time")),
             )
         )
@@ -138,7 +175,7 @@ def parse_positions(raw: Any, symbols: Sequence[str] | None = None) -> list[MT5P
 
 
 def open_positions(
-    terminal: MT5Terminal, *, symbol: str | None = None
+    terminal: MT5Terminal, *, symbol: str | None = None, strict: bool = False
 ) -> list[MT5Position]:
     try:
         raw = terminal.module.positions_get(symbol=symbol) if symbol else terminal.module.positions_get()
@@ -147,7 +184,7 @@ def open_positions(
     if raw is None:
         code, text = terminal._last_error()
         raise MT5Error("mt5_positions_unavailable", f"{code}:{text}")
-    return parse_positions(raw)
+    return parse_positions(raw, strict=strict)
 
 
 def filling_for(info: MT5SymbolInfo) -> tuple[int, str]:
@@ -310,6 +347,7 @@ def build_market_request(
     filling: int,
     position_ticket: int | None = None,
     stop_loss: Decimal | None = None,
+    take_profit: Decimal | None = None,
 ) -> dict[str, Any]:
     """Build one ``order_send`` request.
 
@@ -319,6 +357,9 @@ def build_market_request(
     decides the price, and the caller must verify the broker's echo afterwards.
     """
 
+    comment_text = str(comment or "")
+    if len(comment_text.encode("utf-8")) > MT5_COMMENT_LIMIT:
+        raise ValueError("mt5_comment_exceeds_31_bytes")
     request: dict[str, Any] = {
         "action": TRADE_ACTION_DEAL,
         "symbol": symbol,
@@ -326,7 +367,7 @@ def build_market_request(
         "type": _order_type(side),
         "deviation": int(deviation),
         "magic": int(magic),
-        "comment": comment[:31],
+        "comment": comment_text,
         "type_time": ORDER_TIME_GTC,
         "type_filling": int(filling),
     }
@@ -336,6 +377,8 @@ def build_market_request(
         request["position"] = int(position_ticket)
     if stop_loss is not None:
         request["sl"] = float(stop_loss)
+    if take_profit is not None:
+        request["tp"] = float(take_profit)
     return request
 
 
@@ -399,14 +442,67 @@ def protective_stop_price(
     if stops_level and points < int(stops_level):
         return None, "mt5_protective_stop_too_close"
     distance = Decimal(point) * Decimal(int(points))
-    if str(side).upper() == "BUY":
-        price = Decimal(reference) - distance
+    reference_price = Decimal(reference)
+    direction = str(side).upper()
+    if direction not in {"BUY", "SELL"}:
+        return None, "mt5_protective_stop_side_invalid"
+    if direction == "BUY":
+        price = reference_price - distance
     else:
-        price = Decimal(reference) + distance
-    if price <= 0:
+        price = reference_price + distance
+    if not price.is_finite() or price <= 0:
         return None, "mt5_protective_stop_invalid_price"
     exponent = -max(int(digits), 0)
-    return price.quantize(Decimal(1).scaleb(exponent), rounding=ROUND_HALF_UP), ""
+    quantized = price.quantize(Decimal(1).scaleb(exponent), rounding=ROUND_HALF_UP)
+    if (direction == "BUY" and quantized >= reference_price) or (
+        direction != "BUY" and quantized <= reference_price
+    ):
+        return None, "mt5_protective_stop_invalid_price"
+    actual_distance = abs(quantized - reference_price)
+    if actual_distance < distance:
+        return None, "mt5_protective_stop_too_close"
+    if actual_distance != distance:
+        return None, "mt5_protective_stop_not_on_point_grid"
+    return quantized, ""
+
+
+def take_profit_price(
+    *,
+    side: str,
+    reference: Decimal,
+    point: Decimal | None,
+    digits: int,
+    points: int,
+    stops_level: int = 0,
+) -> tuple[Decimal | None, str]:
+    """Return the broker-side target for an entry, or a stable refusal."""
+
+    if not isinstance(points, int) or isinstance(points, bool) or points <= 0:
+        return None, "mt5_take_profit_not_configured"
+    if point is None or Decimal(point) <= 0:
+        return None, "mt5_symbol_point_unavailable"
+    if stops_level and points < int(stops_level):
+        return None, "mt5_take_profit_too_close"
+    direction = str(side).upper()
+    if direction not in {"BUY", "SELL"}:
+        return None, "mt5_take_profit_side_invalid"
+    distance = Decimal(point) * Decimal(points)
+    reference_price = Decimal(reference)
+    price = reference_price + distance if direction == "BUY" else reference_price - distance
+    if not price.is_finite() or price <= 0:
+        return None, "mt5_take_profit_invalid_price"
+    exponent = -max(int(digits), 0)
+    quantized = price.quantize(Decimal(1).scaleb(exponent), rounding=ROUND_HALF_UP)
+    if (direction == "BUY" and quantized <= reference_price) or (
+        direction == "SELL" and quantized >= reference_price
+    ):
+        return None, "mt5_take_profit_too_close"
+    actual_distance = abs(quantized - reference_price)
+    if actual_distance < distance:
+        return None, "mt5_take_profit_too_close"
+    if actual_distance != distance:
+        return None, "mt5_take_profit_not_on_point_grid"
+    return quantized, ""
 
 
 def stop_loss_confirmed(
