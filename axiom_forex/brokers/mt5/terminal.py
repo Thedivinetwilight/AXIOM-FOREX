@@ -277,6 +277,7 @@ def _calculation_text(value: Any) -> str:
     }.get(text, text)
 
 COPY_TICKS_ALL = 0
+COPY_TICKS_INFO = 1
 
 #: AXIOM timeframe label -> MT5 ``TIMEFRAME_*`` value and its duration.
 TIMEFRAMES: dict[str, tuple[int, int]] = {
@@ -1481,39 +1482,66 @@ class MT5Terminal:
     # -- market data ----------------------------------------------------
 
     def tick(self, symbol: str) -> MT5Tick:
+        """Read a fresh quote from MetaQuotes' documented-UTC copy-tick API.
+
+        ``symbol_info_tick`` has no documented UTC timestamp basis, so it is
+        deliberately not a fallback. Query a bounded recent window, require
+        chronological records, and select the newest valid record. Adapter
+        preflight applies its stricter configured age limit before any order.
+        """
         self._require_connection()
+        now_value = self.clock() if callable(self.clock) else datetime.now(timezone.utc)
+        if not isinstance(now_value, datetime) or now_value.tzinfo is None or now_value.utcoffset() is None:
+            raise MT5DataRefused("mt5_clock_time_invalid")
+        now = now_value.astimezone(timezone.utc)
+        start = now - timedelta(minutes=5)
         try:
-            raw = self.module.symbol_info_tick(symbol)
+            method = getattr(self.module, "copy_ticks_from", None)
         except Exception as exc:
-            raise MT5DataRefused("mt5_tick_failed", type(exc).__name__) from exc
-        if raw is None:
-            raise MT5DataRefused("mt5_tick_unavailable", symbol)
-        bid = _decimal(_field(raw, "bid"))
-        ask = _decimal(_field(raw, "ask"))
-        time_basis = _resolve_timestamp_basis(self.module, raw)
-        if time_basis != TIME_BASIS_UTC:
-            # The symbol_info_tick documentation does not provide the UTC
-            # guarantee documented for copy_ticks_range.  Never relabel an
-            # unknown server-local value as a fresh UTC quote.
-            raise MT5DataRefused(
-                "mt5_tick_time_basis_unconfirmed",
-                f"{symbol}: live tick has no verified UTC basis or independent UTC cross-check; "
-                "quote-dependent execution is disabled",
-            )
-        when = _utc(_field(raw, "time"))
-        if bid is None or ask is None or bid <= 0 or ask <= 0 or ask < bid:
-            raise MT5DataRefused("mt5_tick_invalid", symbol)
-        if when is None:
-            raise MT5DataRefused("mt5_tick_missing_time", symbol)
-        return MT5Tick(
-            symbol=symbol,
-            time=when,
-            bid=bid,
-            ask=ask,
-            last=_decimal(_field(raw, "last")),
-            volume=_decimal(_field(raw, "volume_real")) or _decimal(_field(raw, "volume")),
-            time_basis=time_basis,
-        )
+            raise MT5DataRefused("mt5_tick_copy_api_unavailable", type(exc).__name__) from exc
+        if not callable(method):
+            raise MT5DataRefused("mt5_tick_copy_api_unavailable", symbol)
+        try:
+            raw_rows = method(symbol, start, 1000, COPY_TICKS_INFO)
+        except Exception as exc:
+            raise MT5DataRefused("mt5_tick_copy_failed", type(exc).__name__) from exc
+        if raw_rows is None or isinstance(raw_rows, (str, bytes)):
+            raise MT5DataRefused("mt5_tick_copy_unavailable", symbol)
+        try:
+            entries = list(raw_rows)
+        except Exception as exc:
+            raise MT5DataRefused("mt5_tick_copy_invalid", type(exc).__name__) from exc
+        if not entries:
+            raise MT5DataRefused("mt5_tick_copy_empty", symbol)
+        parsed: list[MT5Tick] = []
+        previous: datetime | None = None
+        for row in entries:
+            basis = _resolve_timestamp_basis(self.module, row, documented_utc=True)
+            if basis != TIME_BASIS_UTC:
+                raise MT5DataRefused("mt5_tick_copy_time_basis_conflict", symbol)
+            when = _utc(_field(row, "time"))
+            bid, ask = _decimal(_field(row, "bid")), _decimal(_field(row, "ask"))
+            if when is None or bid is None or ask is None or bid <= 0 or ask < bid:
+                raise MT5DataRefused("mt5_tick_copy_invalid", symbol)
+            if previous is not None and when < previous:
+                raise MT5DataRefused("mt5_tick_copy_order_invalid", symbol)
+            if when > now + timedelta(seconds=1):
+                raise MT5DataRefused("mt5_tick_future", symbol)
+            parsed.append(MT5Tick(
+                symbol=symbol,
+                time=when,
+                bid=bid,
+                ask=ask,
+                last=_decimal(_field(row, "last")),
+                volume=_decimal(_field(row, "volume_real")) or _decimal(_field(row, "volume")),
+                time_basis=TIME_BASIS_UTC,
+            ))
+            previous = when
+        result = parsed[-1]
+        age = (now - result.time).total_seconds()
+        if age < 0 or age > 300:
+            raise MT5DataRefused("mt5_tick_copy_stale", f"age_seconds={age:.3f}")
+        return result
 
     def quote(self, spec: CurrencyPairSpec, symbol: str) -> ForexQuote:
         tick = self.tick(symbol)
@@ -1531,7 +1559,7 @@ class MT5Terminal:
                 "provider_symbol": symbol,
                 "price_basis": "BID_ASK",
                 "time_basis": tick.time_basis,
-                "timestamp_source": "symbol_info_tick",
+                "timestamp_source": "copy_ticks_from",
                 "data_class": "LIVE_BROKER_TICK",
             },
             instrument_type=getattr(spec, "instrument_type", "FX"),

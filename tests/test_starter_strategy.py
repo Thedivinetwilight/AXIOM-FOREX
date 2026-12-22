@@ -26,6 +26,7 @@ from axiom_forex.strategies.m1_trend import (
     load_starter_config,
     signal_from_closes,
 )
+from axiom_forex.database.repository import ForexRepository
 from tests.fake_mt5 import FakeMT5, make_history_deal, make_position
 from tests.test_live_workstation import (
     ACCOUNT_LOGIN,
@@ -190,10 +191,10 @@ def guided_stack(tmp_path: Path):
 def starter_factory(tmp_path: Path):
     created = []
 
-    def make(*, profile=None, fake=None):
+    def make(*, profile=None, fake=None, repository=None):
         profile = profile or starter_profile()
         fake = fake or fake_with_rising_bars()
-        stack = make_stack(tmp_path, fake=fake, profile=profile)
+        stack = make_stack(tmp_path, fake=fake, profile=profile, repository=repository)
         worker = StarterStrategyWorker(
             workflow=stack.workflow,
             settings=profile,
@@ -241,6 +242,8 @@ def test_full_signal_order_fill_and_broker_stop_path(starter_factory) -> None:
     result = worker.run_once()
     assert result["state"] == "FILLED", result
     assert len(stack.fake.send_requests) == 1
+    assert stack.fake.copy_ticks_from_calls
+    assert stack.fake.symbol_info_tick_calls == []
     request = stack.fake.send_requests[0]
     assert request["symbol"] == "XAUUSD"
     assert request["volume"] == pytest.approx(0.01)
@@ -356,6 +359,7 @@ def test_daily_loss_latches_emergency_stop(starter_factory) -> None:
     deal.update({"profit": -600.0, "swap": 0.0, "commission": 0.0})
     fake = fake_with_rising_bars(history_deals=[deal])
     stack, worker = starter_factory(profile=profile, fake=fake)
+    _persist_daily_fixture(stack, profile, deal, NOW)
     result = worker.run_once()
     assert result["state"] == "EMERGENCY_STOPPED"
     assert result["reason"] == "maximum_daily_loss_reached"
@@ -948,6 +952,7 @@ def test_guided_trading_setup_to_fake_order_requires_separate_live_actions(guide
     worker.auto_poll = False
     workflow.clock = CLOCK
     workflow.adapter.clock = CLOCK
+    workflow.adapter.terminal.clock = CLOCK
     assert workflow.authorized is False
     assert workflow.armed is False
     assert workflow.view()["running"] is False
@@ -972,21 +977,22 @@ def test_guided_trading_setup_to_fake_order_requires_separate_live_actions(guide
     assert worker.view()["performance_status"] == "UNVALIDATED"
 
 
-@pytest.mark.parametrize("delta", [timedelta(hours=2), timedelta(minutes=10)])
+@pytest.mark.parametrize("delta", [timedelta(hours=2), -timedelta(minutes=10)])
 def test_shifted_or_stale_tick_is_refused_before_order_send(starter_factory, delta: timedelta) -> None:
     fake = fake_with_rising_bars()
     fake.symbols[TEST_BROKER_SYMBOL]["time"] = int((NOW + delta).timestamp())
     stack, worker = starter_factory(fake=fake)
     result = worker.run_once()
     assert result["state"] == "REFUSED", result
-    assert result["reason"] == "strategy_quote_stale"
+    expected = "mt5_tick_future" if delta >= timedelta(hours=1) else "mt5_tick_copy_stale"
+    assert result["reason"] == expected
     assert stack.fake.send_requests == []
 
 
-def test_symbol_info_tick_quote_age_uses_explicit_utc_path(starter_factory) -> None:
+def test_copy_ticks_from_quote_age_uses_documented_utc_path(starter_factory) -> None:
     stack, worker = starter_factory()
     quote, side, _bar_timestamp, _closes = worker._signal()
-    assert quote.metadata["timestamp_source"] == "symbol_info_tick"
+    assert quote.metadata["timestamp_source"] == "copy_ticks_from"
     assert quote.metadata["time_basis"] == "UTC"
     assert quote.timestamp == NOW
     assert quote_age_seconds(CLOCK(), quote.timestamp) == 0
@@ -995,30 +1001,32 @@ def test_symbol_info_tick_quote_age_uses_explicit_utc_path(starter_factory) -> N
 
 
 @pytest.mark.parametrize("basis", [None, "SERVER_LOCAL"])
-def test_symbol_info_tick_rejects_missing_or_non_utc_basis(starter_factory, basis) -> None:
+def test_copy_tick_basis_conflict_is_refused(starter_factory, basis) -> None:
     fake = fake_with_rising_bars()
     fake.max_daily_loss = "0"
     stack, worker = starter_factory(fake=fake)
-    original = fake.symbol_info_tick
-
-    def ambiguous_tick(symbol: str):
-        values = dict(vars(original(symbol)))
-        if basis is None:
-            values.pop("time_basis", None)
-        else:
-            values["time_basis"] = basis
-        return SimpleNamespace(**values)
-
-    fake.symbol_info_tick = ambiguous_tick
-    if basis is None:
-        # Model the official module: no response-level declaration is
-        # injected, so an individual namedtuple must provide the evidence.
-        fake.timestamp_basis = None
+    fake.timestamp_basis = basis
     from axiom_forex.brokers.mt5.terminal import MT5DataRefused
     with pytest.raises(MT5DataRefused) as refused:
         stack.adapter.terminal.tick(TEST_BROKER_SYMBOL)
-    assert refused.value.reason == "mt5_tick_time_basis_unconfirmed"
+    assert refused.value.reason == "mt5_tick_copy_time_basis_conflict"
     assert fake.send_requests == []
+
+
+def _persist_daily_fixture(stack, profile, deal: dict[str, Any], sent_at: datetime) -> None:
+    stack.adapter.repository.save_orders([{
+        "broker_id": "mt5_terminal",
+        "request_id": f"daily-fixture:{deal['ticket']}",
+        "state": "FILLED",
+        "provider_symbol": TEST_BROKER_SYMBOL,
+        "magic": profile.magic,
+        "account_fingerprint": stack.adapter.account_fingerprint(),
+        "sent_at": sent_at,
+        "order_ticket": deal["order"],
+        "deal_ticket": deal["ticket"],
+        "volume_filled": str(deal["volume"]),
+        "broker_comment": deal["comment"],
+    }])
 
 
 def test_daily_loss_window_is_half_open_utc_day(starter_factory) -> None:
@@ -1048,21 +1056,18 @@ def test_daily_loss_window_is_half_open_utc_day(starter_factory) -> None:
     stack, worker = starter_factory(
         profile=profile, fake=fake_with_rising_bars(history_deals=deals)
     )
+    for deal in deals:
+        _persist_daily_fixture(stack, profile, deal, deal["time"])
     daily = worker._daily_risk(TEST_BROKER_SYMBOL)
     assert daily["day_utc"] == "2026-03-01"
     assert daily["closed_deals"] == 1
     assert daily["daily_loss"] == "0"
     assert not daily.get("emergency_stop")
-    request = stack.fake.history_deals_calls[-1]
-    assert len(request) == 2
-    assert request == (
-        midnight.timestamp(),
-        (midnight + timedelta(days=1)).timestamp(),
-    )
+    assert stack.fake.history_deals_ticket_calls == [9102]
     assert stack.fake.send_requests == []
 
 
-def test_daily_loss_rejects_unconfirmed_deal_time_basis(starter_factory) -> None:
+def test_daily_loss_uses_exact_durable_deal_identity_without_broker_time(starter_factory) -> None:
     profile = starter_profile(max_daily_loss="500")
     deal = make_history_deal(
         ticket=9201,
@@ -1077,12 +1082,14 @@ def test_daily_loss_rejects_unconfirmed_deal_time_basis(starter_factory) -> None
         comment="ambiguous-time-basis",
         time=NOW,
     )
-    deal["time_basis"] = None
+    deal.update({"time_basis": None, "profit": -600.0, "swap": 0.0, "commission": 0.0})
     fake = fake_with_rising_bars(history_deals=[deal])
     stack, worker = starter_factory(profile=profile, fake=fake)
+    _persist_daily_fixture(stack, profile, deal, NOW)
     result = worker.run_once()
-    assert result["state"] == "REFUSED"
-    assert result["reason"] == "mt5_deal_time_basis_unconfirmed"
+    assert result["state"] == "EMERGENCY_STOPPED"
+    assert worker.last_risk["daily_loss"] == "600.0"
+    assert fake.history_deals_ticket_calls == [9201]
     assert fake.send_requests == []
 
 
@@ -1193,7 +1200,7 @@ def test_unchanged_stale_tick_stays_blocked_across_worker_polls(starter_factory)
     first = worker.run_once()
     second = worker.run_once()
     assert first["state"] == second["state"] == "REFUSED"
-    assert first["reason"] == second["reason"] == "strategy_quote_stale"
+    assert first["reason"] == second["reason"] == "mt5_tick_copy_stale"
     assert stack.fake.send_requests == []
 
 
@@ -1224,17 +1231,13 @@ def test_shifted_unverified_daily_history_blocks_risk_and_entries(
     )
     stack, worker = starter_factory(profile=profile, fake=fake)
     worker.clock = lambda: utc_trade
+    _persist_daily_fixture(stack, profile, deal, utc_trade)
     result = worker.run_once()
-    assert result["state"] == "REFUSED"
-    assert result["reason"] == "mt5_deal_time_basis_unconfirmed"
-    # Empty/unmatched history was not converted into a zero-loss success, and
-    # the order path was never reached.
-    assert "daily_loss" not in result
-    assert fake.history_deals_calls
-    assert fake.history_deals_calls[-1] == (
-        datetime(2026, 3, 1, tzinfo=timezone.utc).timestamp(),
-        datetime(2026, 3, 2, tzinfo=timezone.utc).timestamp(),
-    )
+    assert result["state"] == "EMERGENCY_STOPPED"
+    assert worker.last_risk["day_utc"] == "2026-03-01"
+    assert worker.last_risk["daily_loss"] == "600.0"
+    assert fake.history_deals_ticket_calls == [9301]
+    assert fake.history_deals_calls == [()]
     assert fake.send_requests == []
 
 
@@ -1243,5 +1246,154 @@ def test_fake_marked_stale_tick_is_rejected_by_worker_quote_gate(starter_factory
     stack, worker = starter_factory(fake=fake)
     result = worker.run_once()
     assert result["state"] == "REFUSED"
-    assert result["reason"] == "strategy_quote_stale"
+    assert result["reason"] == "mt5_tick_copy_stale"
     assert stack.fake.send_requests == []
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        ("missing", "mt5_tick_copy_api_unavailable"),
+        ("unavailable", "mt5_tick_copy_unavailable"),
+        ("raises", "mt5_tick_copy_failed"),
+        ("reversed", "mt5_tick_copy_order_invalid"),
+    ],
+)
+def test_copy_tick_failures_block_worker_before_order_send(starter_factory, failure, expected) -> None:
+    fake = fake_with_rising_bars()
+    if failure == "missing":
+        fake.copy_ticks_from = None
+    elif failure == "unavailable":
+        fake.fail_ticks_from = True
+    elif failure == "raises":
+        fake.copy_ticks_from = lambda *_args: (_ for _ in ()).throw(RuntimeError("read failed"))
+    else:
+        stamp = int(NOW.timestamp())
+        fake.copy_ticks_from = lambda *_args: (
+            {"time": stamp, "bid": 2000.2, "ask": 2000.4},
+            {"time": stamp - 1, "bid": 2000.1, "ask": 2000.3},
+        )
+    stack, worker = starter_factory(fake=fake)
+    result = worker.run_once()
+    assert result["state"] == "REFUSED"
+    assert result["reason"] == expected
+    assert fake.send_requests == []
+
+
+def test_durable_filled_record_without_exact_broker_deal_blocks_entries(starter_factory) -> None:
+    profile = starter_profile()
+    fake = fake_with_rising_bars()
+    stack, worker = starter_factory(profile=profile, fake=fake)
+    orphan = {
+        "ticket": 9401,
+        "order": 8401,
+        "symbol": TEST_BROKER_SYMBOL,
+        "comment": "missing-exact-fill",
+        "volume": 0.01,
+    }
+    _persist_daily_fixture(stack, profile, orphan, NOW)
+    result = worker.run_once()
+    assert result["state"] == "REFUSED"
+    assert result["reason"] == "strategy_order_deal_unavailable"
+    assert fake.send_requests == []
+
+
+def test_durable_daily_sent_at_keeps_microseconds_across_repository_restart(tmp_path: Path) -> None:
+    stamped = NOW.replace(microsecond=123456)
+    path = tmp_path / "daily-risk.sqlite3"
+    first = ForexRepository(str(path))
+    first.save_orders([{
+        "broker_id": "mt5_terminal",
+        "request_id": "daily-restart-test",
+        "state": "FILLED",
+        "provider_symbol": TEST_BROKER_SYMBOL,
+        "magic": 26081001,
+        "account_fingerprint": "opaque-account-fingerprint",
+        "sent_at": stamped,
+        "deal_ticket": 9501,
+    }])
+    first.close()
+    reopened = ForexRepository(str(path))
+    try:
+        record = reopened.get_order("daily-restart-test")
+        assert record is not None
+        persisted = record["sent_at"]
+        if not isinstance(persisted, datetime):
+            persisted = datetime.fromisoformat(persisted)
+        assert persisted == stamped
+    finally:
+        reopened.close()
+
+
+def test_durable_deal_identity_conflict_blocks_daily_risk(starter_factory) -> None:
+    profile = starter_profile()
+    deal = make_history_deal(
+        ticket=9601,
+        order=8601,
+        position_id=8601,
+        symbol=TEST_BROKER_SYMBOL,
+        side="BUY",
+        entry=1,
+        volume=0.01,
+        price=2000.0,
+        magic=profile.magic,
+        comment="broker-comment-does-not-match",
+        time=NOW,
+    )
+    deal.update({"profit": -50.0, "swap": 0.0, "commission": 0.0})
+    fake = fake_with_rising_bars(history_deals=[deal])
+    stack, worker = starter_factory(profile=profile, fake=fake)
+    ledger_copy = dict(deal, comment="expected-comment")
+    _persist_daily_fixture(stack, profile, ledger_copy, NOW)
+    result = worker.run_once()
+    assert result["state"] == "REFUSED"
+    assert result["reason"] == "strategy_order_deal_identity_conflict"
+    assert fake.send_requests == []
+
+
+def test_daily_loss_uses_durable_utc_order_record_after_process_restart(
+    starter_factory, tmp_path: Path
+) -> None:
+    profile = starter_profile(max_daily_loss="500")
+    when = datetime(2026, 3, 1, 22, 30, tzinfo=timezone.utc)
+    deal = make_history_deal(
+        ticket=9701,
+        order=8701,
+        position_id=8701,
+        symbol=TEST_BROKER_SYMBOL,
+        side="BUY",
+        entry=1,
+        volume=0.01,
+        price=2000,
+        magic=profile.magic,
+        comment="restart-match",
+        time=when,
+    )
+    deal.update({"profit": -600.0, "swap": 0.0, "commission": 0.0})
+    database = tmp_path / "restart-daily.sqlite3"
+    first_repository = ForexRepository(str(database))
+    first_fake = fake_with_rising_bars(history_deals=[deal])
+    first_stack, _first_worker = starter_factory(
+        profile=profile, fake=first_fake, repository=first_repository
+    )
+    _persist_daily_fixture(first_stack, profile, deal, when)
+
+    # New repository connection, adapter, terminal wrapper and worker emulate
+    # an application restart. The broker deal's timestamp has been shifted +3h;
+    # only the persisted AXIOM sent_at determines the UTC accounting day.
+    second_repository = ForexRepository(str(database))
+    shifted_fake = fake_with_rising_bars(
+        timestamp_basis=None,
+        broker_offset_seconds=10800,
+        history_deals=[deal],
+    )
+    _second_stack, second_worker = starter_factory(
+        profile=profile, fake=shifted_fake, repository=second_repository
+    )
+    second_worker.clock = lambda: when
+    result = second_worker.run_once()
+    assert result["state"] == "EMERGENCY_STOPPED"
+    assert second_worker.last_risk["day_utc"] == "2026-03-01"
+    assert second_worker.last_risk["daily_loss"] == "600.0"
+    assert shifted_fake.history_deals_ticket_calls == [9701]
+    assert shifted_fake.send_requests == []

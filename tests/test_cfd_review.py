@@ -79,11 +79,14 @@ def cfd_fake(record: dict[str, Any] | None = None) -> FakeMT5:
 
 
 def fake_terminal(fake: FakeMT5) -> MT5Terminal:
+    symbol = next(iter(fake.symbols))
+    fake.symbols[symbol]["time"] = int(NOW.timestamp())
     terminal = MT5Terminal(
         MT5AttachTarget(terminal_path=TERMINAL_PATH), module=fake
     )
     # This is the same injected terminal boundary used by the review tests; no
     # initialize/login or real terminal is involved.
+    terminal.clock = lambda: NOW
     terminal._connected = True
     return terminal
 

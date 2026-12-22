@@ -22,42 +22,27 @@ SYMBOL = "EURUSD.pro"
 
 
 def terminal_for(fake: FakeMT5) -> MT5Terminal:
+    fake.symbols[SYMBOL]["time"] = int(NOW.timestamp())
     settings = MT5Settings(
         terminal_path="C:/Terminal/terminal64.exe",
         server="Broker-Demo",
         account_login=1,
     )
-    terminal = MT5Terminal(settings, module=fake)
+    terminal = MT5Terminal(settings, module=fake, clock=lambda: NOW)
     # These are read-only wrapper tests; lifecycle connection is not the
     # behavior under test and no real terminal is involved.
     terminal._connected = True
     return terminal
 
 
-def without_basis(record: Any) -> SimpleNamespace:
-    values = dict(vars(record))
-    values.pop("time_basis", None)
-    return SimpleNamespace(**values)
-
-
-def test_raw_tick_refuses_unlabelled_time_but_accepts_explicit_record_utc() -> None:
+def test_fresh_live_quote_uses_documented_utc_copy_ticks_from() -> None:
     fake = FakeMT5(timestamp_basis=None)
-    original = fake.symbol_info_tick
-    fake.symbol_info_tick = lambda symbol: without_basis(original(symbol))
     terminal = terminal_for(fake)
-    with pytest.raises(MT5DataRefused) as refused:
-        terminal.tick(SYMBOL)
-    assert refused.value.reason == "mt5_tick_time_basis_unconfirmed"
-
-    def explicit_utc(symbol: str) -> SimpleNamespace:
-        values = dict(vars(original(symbol)))
-        values["time_basis"] = "UTC"
-        return SimpleNamespace(**values)
-
-    fake.symbol_info_tick = explicit_utc
     tick = terminal.tick(SYMBOL)
     assert tick.time_basis == "UTC"
-    assert tick.time.tzinfo is timezone.utc
+    assert tick.time == NOW
+    assert fake.copy_ticks_from_calls
+    assert fake.copy_ticks_from_calls[-1][1].tzinfo is timezone.utc
 
 
 def test_copy_rates_retain_documented_utc_without_module_declaration() -> None:
@@ -85,19 +70,11 @@ def test_copy_rates_retain_documented_utc_without_module_declaration() -> None:
     assert rows[0]["timestamp"] == NOW
 
 
-def test_conflicting_module_and_record_basis_are_refused() -> None:
+def test_conflicting_basis_on_documented_utc_copy_response_is_refused() -> None:
     fake = FakeMT5(timestamp_basis="SERVER_LOCAL")
-    original = fake.symbol_info_tick
-
-    def conflicting(symbol: str) -> SimpleNamespace:
-        values = dict(vars(original(symbol)))
-        values["time_basis"] = "UTC"
-        return SimpleNamespace(**values)
-
-    fake.symbol_info_tick = conflicting
     with pytest.raises(MT5DataRefused) as refused:
         terminal_for(fake).tick(SYMBOL)
-    assert refused.value.reason == "mt5_tick_time_basis_unconfirmed"
+    assert refused.value.reason == "mt5_tick_copy_time_basis_conflict"
 
 
 def test_broken_module_basis_metadata_fails_closed() -> None:
@@ -117,7 +94,7 @@ def test_broken_module_basis_metadata_fails_closed() -> None:
     terminal.module = BrokenBasisModule(fake)
     with pytest.raises(MT5DataRefused) as refused:
         terminal.tick(SYMBOL)
-    assert refused.value.reason == "mt5_tick_time_basis_unconfirmed"
+    assert refused.value.reason == "mt5_tick_copy_time_basis_conflict"
 
 
 def test_strict_history_accepts_explicit_record_utc() -> None:
@@ -195,34 +172,27 @@ def test_strict_history_rejects_naive_window_before_calling_broker() -> None:
 
 
 @pytest.mark.parametrize("offset_seconds", [0, 7200, 10800])
-def test_official_style_live_tick_without_basis_never_becomes_utc(offset_seconds: int) -> None:
-    """UTC and server-local stamps are all blocked without independent evidence."""
+def test_documented_utc_copy_ticks_are_independent_of_server_offset(offset_seconds: int) -> None:
     fake = FakeMT5(timestamp_basis=None, broker_offset_seconds=offset_seconds)
-    terminal = terminal_for(fake)
-    raw = fake.symbol_info_tick(SYMBOL)
-    base = _epoch_for_test(fake.symbols[SYMBOL]["time"])
-    assert raw.time == int(base + offset_seconds)
-    assert not hasattr(raw, "time_basis")
-    with pytest.raises(MT5DataRefused) as refused:
-        terminal.tick(SYMBOL)
-    assert refused.value.reason == "mt5_tick_time_basis_unconfirmed"
-    assert "independent UTC cross-check" in refused.value.detail
+    tick = terminal_for(fake).tick(SYMBOL)
+    assert tick.time == NOW
+    assert tick.time_basis == "UTC"
 
 
-def _epoch_for_test(value: Any) -> float:
-    return float(value.timestamp()) if isinstance(value, datetime) else float(value)
-
-
-def test_fake_offset_change_and_stale_tick_remain_unverified() -> None:
+def test_fake_offset_change_affects_undocumented_live_api_not_copy_utc() -> None:
     fake = FakeMT5(timestamp_basis=None, broker_offset_seconds=7200)
-    first = fake.symbol_info_tick(SYMBOL).time
+    fake.symbols[SYMBOL]["time"] = int(NOW.timestamp())
+    first_server_stamp = fake.symbol_info_tick(SYMBOL).time
+    first_copy_quote = terminal_for(fake).tick(SYMBOL)
     fake.broker_offset_seconds = 10800
-    second = fake.symbol_info_tick(SYMBOL).time
-    assert second - first == 3600
+    second_server_stamp = fake.symbol_info_tick(SYMBOL).time
+    second_copy_quote = terminal_for(fake).tick(SYMBOL)
+    assert second_server_stamp - first_server_stamp == 3600
+    assert first_copy_quote.time == second_copy_quote.time == NOW
 
-    fake.stale_ticks = True
-    stale = fake.symbol_info_tick(SYMBOL).time
-    assert stale == second - 600
+
+def test_stale_copy_tick_is_refused_by_terminal_wrapper() -> None:
+    fake = FakeMT5(timestamp_basis=None, stale_ticks=True)
     with pytest.raises(MT5DataRefused) as refused:
         terminal_for(fake).tick(SYMBOL)
-    assert refused.value.reason == "mt5_tick_time_basis_unconfirmed"
+    assert refused.value.reason == "mt5_tick_copy_stale"

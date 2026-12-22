@@ -69,6 +69,7 @@ class FakeMT5:
     TIMEFRAME_M1 = 1
     TIMEFRAME_H1 = 16385
     COPY_TICKS_ALL = 0
+    COPY_TICKS_INFO = 1
     ORDER_TYPE_BUY = 0
     ORDER_TYPE_SELL = 1
     TRADE_ACTION_DEAL = 1
@@ -159,6 +160,7 @@ class FakeMT5:
         #: Read-only history calls are recorded so importer tests can prove the
         #: exact symbol/window and that no lifecycle or order route was used.
         self.tick_history_calls: list[tuple[Any, ...]] = []
+        self.symbol_info_tick_calls: list[str] = []
         self.rate_history_calls: list[tuple[Any, ...]] = []
         self.positions = [dict(item) for item in (positions or [])]
         #: Pending broker orders, distinct from order/deal history. Tests use
@@ -166,6 +168,7 @@ class FakeMT5:
         self.orders = [dict(item) for item in (orders or [])]
         self.history_orders = [dict(item) for item in (history_orders or [])]
         self.history_deals = [dict(item) for item in (history_deals or [])]
+        self.history_deals_ticket_calls: list[int] = []
         self.terminal_path = str(terminal_path)
         self.terminal_pid = int(terminal_pid)
         # No implicit timestamp declaration: the official module does not
@@ -232,6 +235,8 @@ class FakeMT5:
         #: never writes to the operator's Market Watch.
         self.symbol_select_calls: list[tuple[str, bool]] = []
         self.fail_ticks = False
+        self.fail_ticks_from = False
+        self.copy_ticks_from_calls: list[tuple[Any, ...]] = []
         self.fail_history = False
         self.history_orders_calls: list[tuple[Any, ...]] = []
         self.history_deals_calls: list[tuple[Any, ...]] = []
@@ -339,6 +344,7 @@ class FakeMT5:
         return _ns(**values)
 
     def symbol_info_tick(self, symbol: str):
+        self.symbol_info_tick_calls.append(symbol)
         entry = self.symbols.get(symbol)
         if entry is None:
             return None
@@ -363,6 +369,39 @@ class FakeMT5:
         elif hasattr(self, "timestamp_basis"):
             values["time_basis"] = self.timestamp_basis
         return _ns(**values)
+
+    def copy_ticks_from(self, symbol: str, date_from, count: int, flags):
+        """Official-style copy API: fixture timestamps are returned in UTC."""
+        self.copy_ticks_from_calls.append((symbol, date_from, count, flags))
+        if self.fail_ticks_from:
+            self.last_error_value = (4401, "tick copy unavailable")
+            return None
+        rows = [
+            dict(item)
+            for item in self.ticks
+            if str(item.get("symbol", symbol)) == symbol
+            and (_epoch(item.get("time")) or 0) >= date_from.timestamp()
+        ]
+        if not rows:
+            info = self.symbols.get(symbol)
+            if info is None:
+                return ()
+            stamp = _epoch(info.get("time"))
+            if stamp is None:
+                return ()
+            rows = [{
+                "time": int(stamp - (600 if self.stale_ticks else 0)),
+                "bid": info.get("bid"),
+                "ask": info.get("ask"),
+                "last": info.get("bid"),
+                "volume": 1,
+                "volume_real": 1.0,
+            }]
+        rows.sort(key=lambda item: _epoch(item.get("time")) or 0)
+        if hasattr(self, "timestamp_basis"):
+            for row in rows:
+                row.setdefault("time_basis", self.timestamp_basis)
+        return tuple(_ns(**row) for row in rows[:max(0, int(count))])
 
     def copy_ticks_range(self, symbol: str, start, end, flags):
         self.tick_history_calls.append((symbol, start, end, flags))
@@ -450,6 +489,24 @@ class FakeMT5:
                 self._mirror_protection(copied)
         elif self.mirror_sent_orders and result.get("retcode") in (10008, 10009, 10010):
             self._mirror_entry(request, result)
+            deal_ticket = int(result.get("deal") or 0)
+            if deal_ticket and not any(int(row.get("ticket", 0) or 0) == deal_ticket for row in self.history_deals):
+                stamp = self.symbols.get(str(request.get("symbol", "")), {}).get("time")
+                deal = make_history_deal(
+                    ticket=deal_ticket,
+                    order=int(result.get("order") or 0),
+                    position_id=int(result.get("position") or result.get("order") or 0),
+                    symbol=str(request.get("symbol", "")),
+                    side="BUY" if int(request.get("type", 0)) == self.ORDER_TYPE_BUY else "SELL",
+                    entry=0,
+                    volume=float(result.get("volume") or request.get("volume") or 0),
+                    price=float(result.get("price") or request.get("price") or 0),
+                    magic=int(request.get("magic") or 0),
+                    comment=str(request.get("comment", "")),
+                    time=stamp,
+                )
+                deal.update({"profit": 0.0, "swap": 0.0, "commission": 0.0})
+                self.history_deals.append(deal)
         return _ns(**result)
 
     def _mirror_protection(self, request: Mapping[str, Any]) -> None:
@@ -571,6 +628,8 @@ class FakeMT5:
 
     def history_deals_get(self, *args: Any, **kwargs: Any):
         self.history_deals_calls.append(tuple(args))
+        if kwargs.get("ticket") is not None:
+            self.history_deals_ticket_calls.append(int(kwargs["ticket"]))
         if self.fail_history:
             self.last_error_value = (4401, "no history")
             return None

@@ -40,18 +40,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     # conventional ``workstation -- --no-browser`` spelling and the shorter
     # ``workstation --no-browser`` spelling equally.
     if values and values[0] == "check-clock":
-        # MT5's symbol_info_tick exposes no timestamp-basis metadata.  A moving
-        # tick is not independent proof that its epoch is UTC, and MT5 supplies
-        # no second UTC clock to cross-check it.  Do not make an attractive but
-        # unsafe offset guess here: keep all quote-dependent actions disabled
-        # until the API supplies verifiable evidence.
+        # This diagnostic intentionally does not attach to a terminal. It
+        # reports the supported timestamp model and makes clear that no actual
+        # broker compatibility check has been performed.
         parser = build_parser()
         parser.parse_args(values)
         print(
-            "BLOCKED: live symbol_info_tick time basis is unverified; "
-            "no independent UTC cross-check is available. Quote-dependent "
-            "execution remains disabled. Documented copy_ticks_range and "
-            "copy_rates_range UTC history calls remain available for read-only use."
+            "NOT CHECKED: no terminal was attached. Live quote freshness uses "
+            "MetaQuotes-documented UTC copy_ticks_from data; daily loss uses "
+            "durable AXIOM UTC order records matched to exact broker deal IDs. "
+            "Unmatched or ambiguous fills block entries. Run the read-only "
+            "workstation check on the target broker before enabling LIVE; "
+            "Tradeify compatibility is unverified."
         )
         return 2
     if values and values[0] == "workstation":

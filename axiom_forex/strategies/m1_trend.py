@@ -23,14 +23,12 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping
 
 from ..brokers.mt5.account import profit_for_order
 from ..brokers.mt5.orders import protective_stop_price
-from ..brokers.mt5.reconcile import history_deals
 from ..brokers.mt5.terminal import (
-    TIME_BASIS_UNCONFIRMED,
     TIME_BASIS_UTC,
     quote_age_seconds,
 )
@@ -798,27 +796,93 @@ class StarterStrategyWorker:
             for item in self.adapter.positions(symbol=symbol)
             if int(item.magic) == int(self.settings.magic)
         ]
-        deals = []
-        for item in history_deals(self.adapter.terminal, start=start, end=end, strict=True):
-            if getattr(item, "time_basis", TIME_BASIS_UNCONFIRMED) != TIME_BASIS_UTC:
-                raise StrategyRefused("strategy_deal_time_basis_unconfirmed")
-            if int(item.magic) == int(self.settings.magic) and item.symbol.upper() == symbol.upper():
-                deals.append(item)
+        # Use the durable AXIOM write-ahead ledger to choose today's executions.
+        # Its sent_at is UTC and survives restarts; broker deal timestamps are
+        # not used for day membership because history_deals_get does not promise
+        # a UTC basis. Each filled AXIOM order must then reconcile to exactly one
+        # broker deal by its persisted deal ticket and full identity.
+        try:
+            records = self.adapter.repository.list_orders()
+        except Exception as exc:
+            raise StrategyRefused("strategy_order_ledger_unavailable", type(exc).__name__) from exc
+        fingerprint = self.adapter.account_fingerprint()
         closed_net = Decimal(0)
         included_deals = []
-        for deal in deals:
-            if deal.time is None:
-                raise StrategyRefused("strategy_deal_time_unavailable")
-            # MT5 history date ranges can be inclusive at the upper bound;
-            # AXIOM's daily accounting window is explicitly half-open.
-            if not (start <= deal.time < end):
+        for record in records:
+            if str(record.get("broker_id", "")).lower() != "mt5_terminal":
                 continue
-            included_deals.append(deal)
-            # Missing P&L fields are not evidence of zero loss.  Refuse the
-            # risk check instead of silently understating daily loss.
-            if deal.profit is None or deal.swap is None or deal.commission is None:
+            if str(record.get("account_fingerprint", "")) != fingerprint:
+                continue
+            if int(record.get("magic") or 0) != int(self.settings.magic):
+                continue
+            if str(record.get("provider_symbol") or "").upper() != symbol.upper():
+                continue
+            raw_sent_at = record.get("sent_at")
+            try:
+                sent_at = raw_sent_at if isinstance(raw_sent_at, datetime) else datetime.fromisoformat(str(raw_sent_at))
+            except (TypeError, ValueError) as exc:
+                raise StrategyRefused("strategy_order_time_unavailable") from exc
+            if sent_at.tzinfo is None or sent_at.utcoffset() is None:
+                raise StrategyRefused("strategy_order_time_unavailable")
+            sent_at = sent_at.astimezone(timezone.utc)
+            if not start <= sent_at < end:
+                continue
+            state = str(record.get("state", "")).upper()
+            if state == "REJECTED":
+                if record.get("deal_ticket"):
+                    raise StrategyRefused("strategy_rejected_order_has_fill")
+                continue
+            if state != "FILLED":
+                raise StrategyRefused("strategy_order_outcome_unresolved")
+            try:
+                deal_ticket = int(record.get("deal_ticket") or 0)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise StrategyRefused("strategy_order_identity_invalid") from exc
+            if deal_ticket <= 0:
+                raise StrategyRefused("strategy_order_deal_unmatched")
+            try:
+                raw_deals = self.adapter.terminal.module.history_deals_get(ticket=deal_ticket)
+            except Exception as exc:
+                raise StrategyRefused("strategy_order_deal_unavailable", type(exc).__name__) from exc
+            if raw_deals is None:
+                raise StrategyRefused("strategy_order_deal_unavailable")
+            try:
+                matches = list(raw_deals)
+            except Exception as exc:
+                raise StrategyRefused("strategy_order_deal_invalid", type(exc).__name__) from exc
+            if len(matches) != 1:
+                raise StrategyRefused("strategy_order_deal_unmatched")
+            deal = matches[0]
+            def field(name: str, default: Any = None) -> Any:
+                return deal.get(name, default) if isinstance(deal, Mapping) else getattr(deal, name, default)
+            try:
+                observed_ticket = int(field("ticket", 0) or 0)
+                observed_magic = int(field("magic", 0) or 0)
+                observed_order = int(field("order", 0) or 0)
+                observed_position = int(field("position_id", 0) or 0)
+                expected_order = int(record.get("order_ticket") or 0)
+                expected_position = int(record.get("close_position_id") or record.get("position_id") or 0)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise StrategyRefused("strategy_order_deal_identity_invalid") from exc
+            if (
+                observed_ticket != deal_ticket
+                or observed_magic != int(self.settings.magic)
+                or str(field("symbol", "")).upper() != symbol.upper()
+                or (expected_order and observed_order != expected_order)
+                or (expected_position and observed_position != expected_position)
+                or (record.get("broker_comment") and str(field("comment", "")) != str(record["broker_comment"]))
+            ):
+                raise StrategyRefused("strategy_order_deal_identity_conflict")
+            try:
+                profit, swap, commission = (
+                    Decimal(str(field(name))) for name in ("profit", "swap", "commission")
+                )
+            except (InvalidOperation, TypeError, ValueError) as exc:
+                raise StrategyRefused("strategy_deal_pnl_unavailable") from exc
+            if not all(value.is_finite() for value in (profit, swap, commission)):
                 raise StrategyRefused("strategy_deal_pnl_unavailable")
-            closed_net += deal.profit + deal.swap + deal.commission
+            closed_net += profit + swap + commission
+            included_deals.append(deal_ticket)
         open_net = Decimal(0)
         for position in positions:
             if position.profit is None or position.swap is None:
@@ -837,7 +901,7 @@ class StarterStrategyWorker:
             "daily_loss": str(loss),
             "maximum_daily_loss": str(self.config.max_daily_loss) if self.config else "",
             "time_basis": TIME_BASIS_UTC,
-            "source": "mt5_history_deals_get_and_positions_get",
+            "source": "axiom_utc_order_ledger_exact_deals_and_positions",
         }
         self._record_risk(result)
         if self.config is not None and loss >= self.config.max_daily_loss:

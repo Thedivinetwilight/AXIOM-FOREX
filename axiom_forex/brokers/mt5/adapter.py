@@ -575,6 +575,9 @@ class MT5TradingAdapter:
 
     def _finish_connect(self, terminal: Any, status: MT5TerminalStatus) -> MT5TerminalStatus:
         self._terminal = terminal
+        # Keep terminal quote freshness on the same UTC clock as adapter gates;
+        # tests can inject deterministic clocks and production uses real UTC.
+        terminal.clock = self.clock
         self._status = status
         self._terms = account_terms(status)
         self._account_identity = (

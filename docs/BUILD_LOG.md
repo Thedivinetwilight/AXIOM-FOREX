@@ -16,22 +16,28 @@ COVERAGE_FILE=/tmp/cov_baseline /home/user/venv/bin/coverage report       -> TOT
 ## WP1 current verification
 
 ```
-/home/user/venv/bin/python -m pytest -q -> 215 passed
+/home/user/venv/bin/python -m pytest -q -> 224 passed
 /home/user/venv/bin/python -m compileall -q axiom_forex tests -> passed
 git diff --check -> passed
 ```
 
-The FakeMT5 default now has no timestamp-basis attribute. Tests explicitly opt
-into synthetic UTC evidence when that is what the fixture represents; they also
-model server offsets of UTC+2 and UTC+3, stale ticks, and offset changes. The
-actual wrapper rejects unlabelled live ticks. Daily risk refuses unverified or
-unmatched deal history rather than treating it as zero loss; recovery remains
-UNRESOLVED rather than claiming no fill. The importer uses the documented UTC
-`copy_rates_range` and `copy_ticks_range` behavior and does not shift those UTC
-requests or returned timestamps by a fake broker server offset. CLI `check-clock`
-prints the production limitation without attaching to MT5. This is a fail-closed
-design, not a measured production offset; live quote-dependent execution remains
-blocked until the production timestamp basis is established safely.
+The FakeMT5 default has no timestamp-basis attribute. Tests explicitly opt into
+synthetic UTC evidence where appropriate and model UTC+2/+3 server timestamps,
+stale ticks and offset changes. `MT5Terminal.tick()` now uses
+MetaQuotes-documented `copy_ticks_from` (INFO ticks), validates API availability,
+UTC basis, timestamp order, future dates and five-minute age; adapter preflight
+applies its configured stricter age limit. It never falls back to
+`symbol_info_tick`.
+
+Daily P&L day membership now uses persisted AXIOM `sent_at` UTC records. Each
+filled ledger record is reconciled to exactly one history deal by persisted deal
+ticket, order, magic, symbol and comment; unknown outcomes, unavailable or
+ambiguous matches and missing P&L block entries. Deal timestamps are not used
+for daily boundaries. This depends on write-ahead ledger coverage of all AXIOM
+orders and does not assert compatibility with an untested broker. The history
+importer continues to use MetaQuotes-documented UTC copy APIs without offsetting
+their request bounds or results. `check-clock` does not attach; it explicitly
+says the target broker was not checked. No Tradeify compatibility claim is made.
 
 ## Baseline findings
 
