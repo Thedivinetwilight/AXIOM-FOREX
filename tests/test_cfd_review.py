@@ -72,6 +72,7 @@ def cfd_fake(record: dict[str, Any] | None = None) -> FakeMT5:
         account_server=SERVER,
         terminal_path=TERMINAL_PATH,
         terminal_pid=TERMINAL_PID,
+        timestamp_basis="UTC",  # explicit synthetic evidence for quote-path tests
         default_symbol=False,
         symbols={"XAUUSD": record or cfd_record()},
     )

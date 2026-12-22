@@ -112,7 +112,9 @@ class FakeMT5:
         #: Explicit fixture evidence only.  The official MT5 module does not
         #: provide this field; tests can set it to None to prove fail-closed
         #: handling of an ambiguous timestamp domain.
-        timestamp_basis: str | None = "UTC",
+        timestamp_basis: str | None = None,
+        broker_offset_seconds: int = 0,
+        stale_ticks: bool = False,
     ):
         self.account_login = account_login
         self.account_server = account_server
@@ -166,7 +168,12 @@ class FakeMT5:
         self.history_deals = [dict(item) for item in (history_deals or [])]
         self.terminal_path = str(terminal_path)
         self.terminal_pid = int(terminal_pid)
-        self.timestamp_basis = timestamp_basis
+        # No implicit timestamp declaration: the official module does not
+        # provide one. Tests requiring explicit UTC evidence must opt in.
+        if timestamp_basis is not None:
+            self.timestamp_basis = timestamp_basis
+        self.broker_offset_seconds = int(broker_offset_seconds)
+        self.stale_ticks = bool(stale_ticks)
 
         # -- scripted behaviour -----------------------------------------
         self.initialize_result = True
@@ -327,24 +334,35 @@ class FakeMT5:
             self.last_error_value = (4301, "unknown symbol")
             return None
         values = dict(entry)
-        values.setdefault("time_basis", self.timestamp_basis)
+        if "time_basis" not in values and hasattr(self, "timestamp_basis"):
+            values["time_basis"] = self.timestamp_basis
         return _ns(**values)
 
     def symbol_info_tick(self, symbol: str):
         entry = self.symbols.get(symbol)
         if entry is None:
             return None
-        return _ns(
-            time=entry["time"],
-            bid=entry["bid"],
-            ask=entry["ask"],
-            last=entry["bid"],
-            volume=1,
-            time_msc=int((_epoch(entry["time"]) or 0) * 1000),
-            flags=6,
-            volume_real=1.0,
-            time_basis=entry.get("time_basis", self.timestamp_basis),
+        source_time = _epoch(entry["time"])
+        shifted_time = (
+            entry["time"]
+            if source_time is None
+            else int(source_time + self.broker_offset_seconds - (600 if self.stale_ticks else 0))
         )
+        values = {
+            "time": shifted_time,
+            "bid": entry["bid"],
+            "ask": entry["ask"],
+            "last": entry["bid"],
+            "volume": 1,
+            "time_msc": int((source_time + self.broker_offset_seconds - (600 if self.stale_ticks else 0) if source_time is not None else 0) * 1000),
+            "flags": 6,
+            "volume_real": 1.0,
+        }
+        if "time_basis" in entry:
+            values["time_basis"] = entry["time_basis"]
+        elif hasattr(self, "timestamp_basis"):
+            values["time_basis"] = self.timestamp_basis
+        return _ns(**values)
 
     def copy_ticks_range(self, symbol: str, start, end, flags):
         self.tick_history_calls.append((symbol, start, end, flags))
@@ -524,16 +542,29 @@ class FakeMT5:
             return start <= seconds <= end
         return True
 
+    def _server_history_row(self, item: Mapping[str, Any]) -> dict[str, Any]:
+        """Expose fixture UTC instants in the configured undocumented server frame."""
+        row = dict(item)
+        for field in ("time", "time_setup", "time_done"):
+            if field not in row:
+                continue
+            seconds = _epoch(row[field])
+            if seconds is not None:
+                row[field] = int(seconds + self.broker_offset_seconds)
+        if "time_basis" not in row and hasattr(self, "timestamp_basis"):
+            row["time_basis"] = self.timestamp_basis
+        return row
+
     def history_orders_get(self, *args: Any, **kwargs: Any):
         self.history_orders_calls.append(tuple(args))
         if self.fail_history:
             self.last_error_value = (4401, "no history")
             return None
-        rows = [
-            _ns(**dict(item, time_basis=item.get("time_basis", self.timestamp_basis)))
-            for item in self.history_orders
-            if self._in_window(item, args, kwargs)
-        ]
+        rows = []
+        for item in self.history_orders:
+            shifted = self._server_history_row(item)
+            if self._in_window(shifted, args, kwargs):
+                rows.append(_ns(**shifted))
         if not rows and kwargs.get("ticket"):
             return None
         return tuple(rows)
@@ -543,11 +574,11 @@ class FakeMT5:
         if self.fail_history:
             self.last_error_value = (4401, "no history")
             return None
-        rows = [
-            _ns(**dict(item, time_basis=item.get("time_basis", self.timestamp_basis)))
-            for item in self.history_deals
-            if self._in_window(item, args, kwargs)
-        ]
+        rows = []
+        for item in self.history_deals:
+            shifted = self._server_history_row(item)
+            if self._in_window(shifted, args, kwargs):
+                rows.append(_ns(**shifted))
         if not rows and kwargs.get("ticket"):
             return None
         return tuple(rows)

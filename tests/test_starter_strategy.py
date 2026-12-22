@@ -116,6 +116,7 @@ def fake_with_rising_bars(**kwargs: Any) -> FakeMT5:
             rate(NOW.replace(hour=12, minute=2, second=0), 1999.00),
         ],
     }
+    values.setdefault("timestamp_basis", "UTC")  # explicit synthetic test evidence
     values.update(kwargs)
     return FakeMT5(**values)
 
@@ -1182,3 +1183,65 @@ def test_old_protective_stop_only_profile_is_not_live_ready(tmp_path: Path) -> N
     reasons = {item["reason"] for item in blockers}
     assert "strategy_exit_policy_required" in reasons
     assert "strategy_exit_policy_review_required" in reasons
+
+
+def test_unchanged_stale_tick_stays_blocked_across_worker_polls(starter_factory) -> None:
+    """Repeated reads of the same old broker stamp never become fresh."""
+    fake = fake_with_rising_bars()
+    fake.symbols[TEST_BROKER_SYMBOL]["time"] = int((NOW - timedelta(minutes=10)).timestamp())
+    stack, worker = starter_factory(fake=fake)
+    first = worker.run_once()
+    second = worker.run_once()
+    assert first["state"] == second["state"] == "REFUSED"
+    assert first["reason"] == second["reason"] == "strategy_quote_stale"
+    assert stack.fake.send_requests == []
+
+
+@pytest.mark.parametrize("offset_seconds", [7200, 10800])
+def test_shifted_unverified_daily_history_blocks_risk_and_entries(
+    starter_factory, offset_seconds: int
+) -> None:
+    profile = starter_profile(max_daily_loss="500")
+    utc_trade = datetime(2026, 3, 1, 22, 30, tzinfo=timezone.utc)
+    deal = make_history_deal(
+        ticket=9301,
+        order=9301,
+        position_id=9301,
+        symbol=TEST_BROKER_SYMBOL,
+        side="BUY",
+        entry=1,
+        volume=0.01,
+        price=2000.0,
+        magic=profile.magic,
+        comment="boundary-loss",
+        time=utc_trade,
+    )
+    deal.update({"profit": -600.0, "swap": 0.0, "commission": 0.0})
+    fake = fake_with_rising_bars(
+        timestamp_basis=None,
+        broker_offset_seconds=offset_seconds,
+        history_deals=[deal],
+    )
+    stack, worker = starter_factory(profile=profile, fake=fake)
+    worker.clock = lambda: utc_trade
+    result = worker.run_once()
+    assert result["state"] == "REFUSED"
+    assert result["reason"] == "mt5_deal_time_basis_unconfirmed"
+    # Empty/unmatched history was not converted into a zero-loss success, and
+    # the order path was never reached.
+    assert "daily_loss" not in result
+    assert fake.history_deals_calls
+    assert fake.history_deals_calls[-1] == (
+        datetime(2026, 3, 1, tzinfo=timezone.utc).timestamp(),
+        datetime(2026, 3, 2, tzinfo=timezone.utc).timestamp(),
+    )
+    assert fake.send_requests == []
+
+
+def test_fake_marked_stale_tick_is_rejected_by_worker_quote_gate(starter_factory) -> None:
+    fake = fake_with_rising_bars(stale_ticks=True)
+    stack, worker = starter_factory(fake=fake)
+    result = worker.run_once()
+    assert result["state"] == "REFUSED"
+    assert result["reason"] == "strategy_quote_stale"
+    assert stack.fake.send_requests == []

@@ -71,7 +71,9 @@ def _stack(
     bars: list[dict[str, Any]] | None = None,
     ticks: list[dict[str, Any]] | None = None,
     symbols: dict[str, dict[str, Any]] | None = None,
-    basis: str | None = "UTC",
+    basis: str | None = None,
+    broker_offset_seconds: int = 0,
+    stale_ticks: bool = False,
 ) -> tuple[FakeMT5, MT5Terminal, Any]:
     fake = FakeMT5(
         default_symbol=False,
@@ -79,6 +81,8 @@ def _stack(
         rates=bars or [],
         ticks=ticks or [],
         timestamp_basis=basis,
+        broker_offset_seconds=broker_offset_seconds,
+        stale_ticks=stale_ticks,
         account_login=LOGIN,
     )
     terminal = MT5Terminal(
@@ -323,3 +327,20 @@ def test_chunked_reads_cover_half_open_range_without_duplicate_bars(tmp_path: Pa
     assert len(fake.rate_history_calls) == 2
     assert len(fake.tick_history_calls) == 5
     assert all(call[0] == "XAUUSD" for call in fake.rate_history_calls + fake.tick_history_calls)
+
+
+def test_documented_utc_copy_import_is_not_shifted_by_server_local_offset(tmp_path: Path) -> None:
+    fake, _terminal, session = _stack(
+        bars=[_bar(0), _bar(1)],
+        ticks=[_tick(0), _tick(1)],
+        broker_offset_seconds=3 * 3600,
+    )
+    result = _import(session, tmp_path / "history")
+    manifest = json.loads(
+        Path(result["output_directory"], "manifest.json").read_text(encoding="utf-8")
+    )
+    assert result["status"] == "COMPLETE"
+    assert fake.rate_history_calls[0][2:] == (START, START + timedelta(minutes=2))
+    assert fake.tick_history_calls[0][1:3] == (START, START + timedelta(minutes=2))
+    assert manifest["requested_range"]["start"] == "2026-03-01T12:00:00Z"
+    assert manifest["requested_range"]["end"] == "2026-03-01T12:02:00Z"

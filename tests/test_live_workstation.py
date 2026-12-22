@@ -188,6 +188,7 @@ def make_stack(
             account_server=SERVER,
             terminal_path=TERMINAL_PATH,
             terminal_pid=TERMINAL_PID,
+            timestamp_basis="UTC",  # explicit synthetic evidence for this test stack
         )
         # Generic adapter tests must not rely on an old fixture timestamp when
         # the production freshness gate is mandatory.
@@ -1190,6 +1191,7 @@ def test_protection_modification_journal_survives_restart(tmp_path: Path) -> Non
         account_server=SERVER,
         terminal_path=TERMINAL_PATH,
         terminal_pid=TERMINAL_PID,
+        timestamp_basis="UTC",  # explicit synthetic evidence
     )
     fake.symbols["EURUSD.pro"]["time"] = int(datetime.now(timezone.utc).timestamp())
     first = make_stack(tmp_path, fake=fake, repository=ForexRepository(str(database)))

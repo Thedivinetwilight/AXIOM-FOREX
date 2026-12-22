@@ -1495,7 +1495,11 @@ class MT5Terminal:
             # The symbol_info_tick documentation does not provide the UTC
             # guarantee documented for copy_ticks_range.  Never relabel an
             # unknown server-local value as a fresh UTC quote.
-            raise MT5DataRefused("mt5_tick_time_basis_unconfirmed", symbol)
+            raise MT5DataRefused(
+                "mt5_tick_time_basis_unconfirmed",
+                f"{symbol}: live tick has no verified UTC basis or independent UTC cross-check; "
+                "quote-dependent execution is disabled",
+            )
         when = _utc(_field(raw, "time"))
         if bid is None or ask is None or bid <= 0 or ask <= 0 or ask < bid:
             raise MT5DataRefused("mt5_tick_invalid", symbol)

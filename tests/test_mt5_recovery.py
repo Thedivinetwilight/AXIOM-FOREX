@@ -54,6 +54,11 @@ def recovery_record(request_id: str = REQUEST_ID) -> dict[str, Any]:
 
 
 def terminal_for(fake: FakeMT5) -> MT5Terminal:
+    # These recovery fixtures describe broker stamps explicitly as UTC unless a
+    # test overrides one record to prove the fail-closed path. FakeMT5 itself
+    # has no implicit UTC default.
+    if not hasattr(fake, "timestamp_basis"):
+        fake.timestamp_basis = "UTC"
     terminal = MT5Terminal(settings(), module=fake)
     # The reconciliation functions are read-only and deliberately do not require
     # a lifecycle transition; this is the same connected wrapper used by the adapter.
@@ -140,6 +145,7 @@ def test_timeout_record_recovers_through_a_fresh_adapter_and_database(tmp_path: 
         account_server=SERVER,
         terminal_path=TERMINAL_PATH,
         terminal_pid=TERMINAL_PID,
+        timestamp_basis="UTC",  # explicit synthetic evidence
     )
     fake.symbols[SYMBOL]["time"] = int(datetime.now(timezone.utc).timestamp())
     first = make_stack(
@@ -345,3 +351,40 @@ def test_malformed_numeric_history_field_is_a_typed_unresolved_result() -> None:
     assert result.evidence == "history_unavailable"
     assert result.detail == "mt5_history_invalid"
     assert result.resend_allowed is False
+
+
+def test_recovery_conflicting_deal_time_basis_stays_unresolved() -> None:
+    deal = deal_for(broker_comment(REQUEST_ID))
+    deal["time_basis"] = "SERVER_LOCAL"
+    fake = FakeMT5(timestamp_basis="UTC", history_deals=[deal])
+    result = reconcile_record(
+        terminal_for(fake), recovery_record(), now=NOW + timedelta(seconds=5)
+    )
+    assert result.state == "UNRESOLVED"
+    assert result.resolved is False
+    assert result.resend_allowed is False
+    assert result.evidence == "history_unavailable"
+    assert result.detail == "mt5_deal_time_basis_unconfirmed"
+
+
+@pytest.mark.parametrize("offset_seconds", [7200, 10800])
+def test_unverified_shifted_history_cannot_resolve_restart_recovery(offset_seconds: int) -> None:
+    deal = deal_for(broker_comment(REQUEST_ID))
+    fake = FakeMT5(
+        timestamp_basis=None,
+        broker_offset_seconds=offset_seconds,
+        history_deals=[deal],
+    )
+    # Do not promote the fake's missing response label to evidence here.
+    terminal = MT5Terminal(settings(), module=fake)
+    terminal._connected = True
+    result = reconcile_record(
+        terminal, recovery_record(), now=NOW + timedelta(seconds=5)
+    )
+    assert result.state == "UNRESOLVED"
+    assert result.resolved is False
+    assert result.resend_allowed is False
+    assert result.detail in {
+        "mt5_order_time_basis_unconfirmed",
+        "mt5_deal_time_basis_unconfirmed",
+    }
