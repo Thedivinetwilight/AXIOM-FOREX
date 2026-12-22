@@ -367,13 +367,14 @@ def test_workstation_transport_is_loopback_only_and_non_framable(stack: Stack) -
 
 
 def test_only_live_routes_and_actions_remain_and_all_pages_render(stack: Stack) -> None:
-    assert set(GET_ROUTES) == {"/", "/setup", "/live", "/strategy", "/activity"}
+    assert set(GET_ROUTES) == {"/", "/setup", "/live", "/strategy", "/history", "/activity"}
     assert set(POST_ACTIONS) == {
         "select-terminal",
         "clear-terminal",
         "connect",
         "disconnect",
         "save-strategy",
+        "import-history",
         "authorize-live",
         "revoke-live",
         "arm-live",

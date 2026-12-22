@@ -46,6 +46,11 @@ Arming does not start execution. LIVE never starts automatically.
   protective-stop, cost, and safety choices without manual JSON edits. Missing
   facts or choices block authorization and Start. The starter's performance is
   UNVALIDATED, and no order is sent on launch, attach, authorization, or arming.
+- The optional **History import** page exports exact `XAUUSD` M1 bars and
+  bid/ask ticks only from an already-connected terminal, with UTC coverage,
+  broker/symbol provenance, partial-gap reporting, and local SHA-256 digests.
+  It never connects, logs in, changes settings, or sends orders. See
+  `docs/HISTORY_IMPORT.md` for the format and manual-export fallback.
 - See `docs/STARTER_STRATEGY.md` for the rules, assumptions, configuration
   fields, external inputs, and broker-demo validation steps.
 

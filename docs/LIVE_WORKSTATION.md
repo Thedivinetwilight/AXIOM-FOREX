@@ -26,6 +26,16 @@ selection and has no credential entry surface.
 9. Review readiness again, arm broker authority with a distinct confirmation,
    then press **Start execution** separately.
 
+## Optional read-only history import
+
+After the existing terminal is attached, **History import** can export exact
+`XAUUSD` M1 bars and bid/ask ticks for a whole-minute, half-open UTC range. It
+uses the same observation session and does not connect, log in, switch accounts,
+change settings, or send orders. Partial data is marked with exact gaps and a
+manual-export fallback; every export has coverage, provenance, and local
+SHA-256 digests. See `docs/HISTORY_IMPORT.md`. This is separate from LIVE
+authorization, arming, and Start.
+
 ## Important boundaries
 
 - No browser action carries a password, full account number, server target,

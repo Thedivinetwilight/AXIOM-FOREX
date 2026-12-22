@@ -154,6 +154,10 @@ class FakeMT5:
             self.symbols[name] = base
         self.ticks = [dict(item) for item in (ticks or [])]
         self.rates = [dict(item) for item in (rates or [])]
+        #: Read-only history calls are recorded so importer tests can prove the
+        #: exact symbol/window and that no lifecycle or order route was used.
+        self.tick_history_calls: list[tuple[Any, ...]] = []
+        self.rate_history_calls: list[tuple[Any, ...]] = []
         self.positions = [dict(item) for item in (positions or [])]
         #: Pending broker orders, distinct from order/deal history. Tests use
         #: these to prove AXIOM refuses unsafe actions rather than cancelling them.
@@ -343,19 +347,31 @@ class FakeMT5:
         )
 
     def copy_ticks_range(self, symbol: str, start, end, flags):
+        self.tick_history_calls.append((symbol, start, end, flags))
         if self.fail_ticks:
             self.last_error_value = (4401, "history unavailable")
             return None
         rows = []
         for item in self.ticks:
-            when = item["time"]
-            seconds = _epoch(when)
-            if seconds is not None and int(start.timestamp()) <= seconds < int(end.timestamp()):
+            if str(item.get("symbol", symbol)) != symbol:
+                continue
+            seconds = _epoch(item.get("time"))
+            if seconds is None or int(start.timestamp()) <= seconds < int(end.timestamp()):
                 rows.append(_ns(**item))
         return rows
 
     def copy_rates_range(self, symbol: str, timeframe, start, end):
-        return [_ns(**item) for item in self.rates]
+        self.rate_history_calls.append((symbol, timeframe, start, end))
+        rows = []
+        for item in self.rates:
+            if str(item.get("symbol", symbol)) != symbol:
+                continue
+            if str(item.get("timeframe", timeframe)) not in {str(timeframe), "1m"}:
+                continue
+            seconds = _epoch(item.get("time"))
+            if seconds is None or int(start.timestamp()) <= seconds < int(end.timestamp()):
+                rows.append(_ns(**item))
+        return rows
 
     # -- orders ---------------------------------------------------------
 

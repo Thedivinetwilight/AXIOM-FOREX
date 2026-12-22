@@ -492,6 +492,87 @@ def _utc(value: Any) -> datetime | None:
         return None
 
 
+def _strict_history_window(start: datetime, end: datetime, reason: str) -> tuple[datetime, datetime]:
+    if (
+        not isinstance(start, datetime)
+        or not isinstance(end, datetime)
+        or start.tzinfo is None
+        or end.tzinfo is None
+        or start.utcoffset() != timedelta(0)
+        or end.utcoffset() != timedelta(0)
+        or start >= end
+    ):
+        raise MT5DataRefused(reason)
+    return start, end
+
+
+def _strict_history_sequence(value: Any, reason: str) -> list[Any]:
+    """Materialize a history response without confusing failure with empty data."""
+
+    if value is None or isinstance(value, (str, bytes)):
+        raise MT5DataRefused(reason)
+    try:
+        return list(value)
+    except Exception as exc:
+        raise MT5DataRefused(reason) from exc
+
+
+def _strict_time_msc(value: Any, reason: str) -> int | None:
+    """Read an optional integral MT5 millisecond timestamp without truncation."""
+
+    if value is None:
+        return None
+    number = _decimal(value)
+    if number is None or number != number.to_integral_value():
+        raise MT5DataRefused(reason)
+    result = int(number)
+    if result <= 0:
+        raise MT5DataRefused(reason)
+    return result
+
+
+def _strict_history_timestamp(
+    entry: Any,
+    *,
+    start: datetime,
+    end: datetime,
+    reason: str,
+    boundary_grace_seconds: int = 0,
+) -> tuple[datetime, int | None]:
+    """Return a UTC timestamp and optional milliseconds for a strict row."""
+
+    when = _utc(_field(entry, "time"))
+    if when is None:
+        raise MT5DataRefused(reason)
+    milliseconds = _strict_time_msc(_field(entry, "time_msc"), reason)
+    if milliseconds is not None:
+        # MqlTick/MqlRates time is seconds; time_msc is epoch milliseconds.
+        # A disagreement is not permission to choose one silently.
+        if int(when.timestamp()) != milliseconds // 1000:
+            raise MT5DataRefused(reason)
+        try:
+            when = datetime.fromtimestamp(milliseconds / 1000, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError) as exc:
+            raise MT5DataRefused(reason) from exc
+    # MT5 copy_*_range accepts an inclusive date_to.  Tick responses can also
+    # carry milliseconds within that final second; the exporter filters the
+    # whole boundary afterward.  Rates use no grace because their open time is
+    # a whole-minute timestamp.
+    boundary = end + timedelta(seconds=boundary_grace_seconds)
+    if when < start or when > boundary:
+        raise MT5DataRefused(reason)
+    return when, milliseconds
+
+
+def _strict_history_flags(value: Any, reason: str) -> int | None:
+    if value is None:
+        return None
+    number = _decimal(value)
+    if number is None or number != number.to_integral_value():
+        raise MT5DataRefused(reason)
+    return int(number)
+
+
 #: The specification fields the symbol catalogue needs.  ``symbols_get`` returns
 #: all of them in one call, so nothing has to be read one symbol at a time.
 #: ``workstation/symbols.py`` keeps its own copy of the subset it renders; the two
@@ -783,6 +864,11 @@ class MT5Tick:
     last: Decimal | None
     volume: Decimal | None
     time_basis: str = TIME_BASIS_UNCONFIRMED
+    #: Optional MT5 precision/sequence evidence.  These fields are populated by
+    #: the strict historical reader; ordinary live quote aggregation remains
+    #: second-based and does not invent a millisecond timestamp.
+    time_msc: int | None = None
+    flags: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1449,17 +1535,26 @@ class MT5Terminal:
         )
 
     def ticks(
-        self, symbol: str, start: datetime, end: datetime
+        self, symbol: str, start: datetime, end: datetime, *, strict: bool = False
     ) -> list[MT5Tick]:
         self._require_connection()
+        if strict:
+            start, end = _strict_history_window(
+                start, end, "mt5_tick_history_window_invalid"
+            )
         try:
             raw = self.module.copy_ticks_range(
                 symbol, start, end, COPY_TICKS_ALL
             )
         except Exception as exc:
             raise MT5DataRefused("mt5_tick_history_failed", type(exc).__name__) from exc
+        entries = (
+            _strict_history_sequence(raw, "mt5_tick_history_invalid")
+            if strict
+            else _sequence(raw)
+        )
         ticks: list[MT5Tick] = []
-        for entry in _sequence(raw):
+        for entry in entries:
             bid = _decimal(_field(entry, "bid"))
             ask = _decimal(_field(entry, "ask"))
             # copy_ticks_range has its own official UTC statement; this is not
@@ -1468,10 +1563,40 @@ class MT5Terminal:
             time_basis = _resolve_timestamp_basis(self.module, entry, documented_utc=True)
             if time_basis != TIME_BASIS_UTC:
                 raise MT5DataRefused("mt5_tick_history_time_basis_unconfirmed", symbol)
-            when = _utc(_field(entry, "time"))
+            if strict:
+                when, time_msc = _strict_history_timestamp(
+                    entry,
+                    start=start,
+                    end=end,
+                    reason="mt5_tick_history_invalid",
+                    boundary_grace_seconds=1,
+                )
+                flags = _strict_history_flags(
+                    _field(entry, "flags"), "mt5_tick_history_invalid"
+                )
+            else:
+                when = _utc(_field(entry, "time"))
+                time_msc = None
+                flags = None
+            last = _decimal(_field(entry, "last"))
+            volume_real = _decimal(_field(entry, "volume_real"))
+            volume = _decimal(_field(entry, "volume"))
+            if strict and (
+                (_field(entry, "last") is not None and last is None)
+                or (_field(entry, "volume_real") is not None and volume_real is None)
+                or (_field(entry, "volume") is not None and volume is None)
+                or (last is not None and last < 0)
+                or (volume_real is not None and volume_real < 0)
+                or (volume is not None and volume < 0)
+            ):
+                raise MT5DataRefused("mt5_tick_history_invalid")
             if bid is None or ask is None or when is None:
+                if strict:
+                    raise MT5DataRefused("mt5_tick_history_invalid")
                 continue
             if bid <= 0 or ask <= 0 or ask < bid:
+                if strict:
+                    raise MT5DataRefused("mt5_tick_history_invalid")
                 continue
             ticks.append(
                 MT5Tick(
@@ -1479,10 +1604,15 @@ class MT5Terminal:
                     time=when,
                     bid=bid,
                     ask=ask,
-                    last=_decimal(_field(entry, "last")),
-                    volume=_decimal(_field(entry, "volume_real"))
-                    or _decimal(_field(entry, "volume")),
+                    last=last,
+                    volume=(
+                        (volume_real if volume_real is not None else volume)
+                        if strict
+                        else (volume_real or volume)
+                    ),
                     time_basis=time_basis,
+                    time_msc=time_msc,
+                    flags=flags,
                 )
             )
         ticks.sort(key=lambda item: item.time)
@@ -1495,6 +1625,7 @@ class MT5Terminal:
         *,
         start: datetime,
         end: datetime,
+        strict: bool = False,
     ):
         """Broker OHLC rates.  Returned as raw records, deliberately.
 
@@ -1502,12 +1633,17 @@ class MT5Terminal:
         :class:`ForexQuoteBar` requires separate bid and ask OHLC, so these rows
         are never reinterpreted as a two-sided bar.  They are exposed for
         research/diagnostics with an explicit ``price_basis='BID_ONLY'`` label;
-        executable decision data comes from ticks.
+        executable decision data comes from ticks.  ``strict=True`` is reserved
+        for historical export and turns malformed rows into explicit refusals.
         """
 
         self._require_connection()
         if timeframe not in TIMEFRAMES:
             raise MT5DataRefused("unsupported_timeframe", timeframe)
+        if strict:
+            start, end = _strict_history_window(
+                start, end, "mt5_rates_history_window_invalid"
+            )
         mt5_timeframe = TIMEFRAMES[timeframe][0]
         try:
             raw = self.module.copy_rates_range(
@@ -1515,35 +1651,75 @@ class MT5Terminal:
             )
         except Exception as exc:
             raise MT5DataRefused("mt5_rates_failed", type(exc).__name__) from exc
+        entries = (
+            _strict_history_sequence(raw, "mt5_rates_history_invalid")
+            if strict
+            else _sequence(raw)
+        )
         rows: list[dict[str, Any]] = []
-        for entry in _sequence(raw):
+        for entry in entries:
             # copy_rates_range has its own official UTC documentation.
             time_basis = _resolve_timestamp_basis(self.module, entry, documented_utc=True)
             if time_basis != TIME_BASIS_UTC:
                 raise MT5DataRefused("mt5_rates_time_basis_unconfirmed", symbol)
-            when = _utc(_field(entry, "time"))
+            if strict:
+                when, time_msc = _strict_history_timestamp(
+                    entry,
+                    start=start,
+                    end=end,
+                    reason="mt5_rates_history_invalid",
+                )
+            else:
+                when = _utc(_field(entry, "time"))
+                time_msc = None
             if when is None:
+                if strict:
+                    raise MT5DataRefused("mt5_rates_history_invalid")
                 continue
-            rows.append(
-                {
-                    "symbol": symbol,
-                    "timeframe": timeframe,
-                    "timestamp": when,
-                    "time_basis": time_basis,
-                    "duration_seconds": TIMEFRAMES[timeframe][1],
-                    "open": _decimal(_field(entry, "open")),
-                    "high": _decimal(_field(entry, "high")),
-                    "low": _decimal(_field(entry, "low")),
-                    "close": _decimal(_field(entry, "close")),
-                    "tick_volume": _field(entry, "tick_volume"),
-                    "real_volume": _field(entry, "real_volume"),
-                    "spread_points": _field(entry, "spread"),
-                    "price_basis": "BID_ONLY",
-                    "source": "mt5_copy_rates_range",
-                    "complete": _utc(_field(entry, "time")) is not None,
-                }
-            )
+            open_price = _decimal(_field(entry, "open"))
+            high = _decimal(_field(entry, "high"))
+            low = _decimal(_field(entry, "low"))
+            close = _decimal(_field(entry, "close"))
+            if strict and (
+                open_price is None
+                or high is None
+                or low is None
+                or close is None
+                or min(open_price, high, low, close) <= 0
+                or high < max(open_price, close)
+                or low > min(open_price, close)
+                or high < low
+                or any(
+                    _field(entry, name) is not None and _decimal(_field(entry, name)) is None
+                    for name in ("tick_volume", "real_volume", "spread")
+                )
+            ):
+                raise MT5DataRefused("mt5_rates_history_invalid")
+            row = {
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "timestamp": when,
+                "time_basis": time_basis,
+                "duration_seconds": TIMEFRAMES[timeframe][1],
+                "open": open_price,
+                "high": high,
+                "low": low,
+                "close": close,
+                "tick_volume": _field(entry, "tick_volume"),
+                "real_volume": _field(entry, "real_volume"),
+                "spread_points": _field(entry, "spread"),
+                "price_basis": "BID_ONLY",
+                "source": "mt5_copy_rates_range",
+                "complete": when is not None,
+            }
+            if time_msc is not None:
+                row["time_msc"] = time_msc
+            rows.append(row)
         rows.sort(key=lambda item: item["timestamp"])
+        if strict:
+            timestamps = [row["timestamp"] for row in rows]
+            if len(set(timestamps)) != len(timestamps):
+                raise MT5DataRefused("mt5_rates_history_duplicate")
         return rows
 
 

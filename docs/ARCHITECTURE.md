@@ -43,12 +43,13 @@ that it is still running at dispatch time. A stale Start action, stopped worker,
 or missing runtime fact cannot retain a broker mutation path.
 
 The UI is standard-library HTML with no scripts, no external network requests,
-and a restrictive content-security policy. It exposes five routes only:
+and a restrictive content-security policy. It exposes six routes only:
 
 - `/` — guided status and next concrete action
 - `/setup` — selected-process attachment and masked identity confirmation
 - `/live` — readiness, authorization, arm, start, stop, and emergency stop
 - `/strategy` — read-only broker facts, cost limitations, remaining operator choices, blockers, and unvalidated-performance notice
+- `/history` — attached-terminal XAUUSD history export, coverage, provenance, and digests
 - `/activity` — bounded safe lifecycle events
 
 All state-changing controls are named in `POST_ACTIONS`; no generic order,

@@ -105,6 +105,7 @@ GET_ROUTES: dict[str, tuple[str, str]] = {
     "/setup": ("setup", "Attach MetaTrader 5"),
     "/live": ("live", "LIVE readiness and execution"),
     "/strategy": ("strategy", "Starter strategy"),
+    "/history": ("history", "History import"),
     "/activity": ("activity", "Activity"),
 }
 
@@ -117,6 +118,7 @@ POST_ACTIONS: frozenset[str] = frozenset(
         "connect",
         "disconnect",
         "save-strategy",
+        "import-history",
         "authorize-live",
         "revoke-live",
         "arm-live",
@@ -184,7 +186,7 @@ def csp_header() -> str:
 def _feedback_tone(status: int, message: str) -> str:
     if int(status) >= 400:
         return "error"
-    words = ("refused", "blocked", "not ", "could not", "invalid", "unavailable", "mismatch")
+    words = ("refused", "blocked", "not ", "could not", "invalid", "unavailable", "mismatch", "partial")
     return "warn" if any(word in str(message).lower() for word in words) else "ok"
 
 
@@ -255,6 +257,10 @@ class WorkstationApp:
     strategy_draft: dict[str, str] = field(default_factory=dict)
     strategy_draft_blockers: list[dict[str, str]] = field(default_factory=list)
     action_feedback: dict[str, Any] = field(default_factory=dict)
+    #: The last local history report is rendered after the POST/redirect.  It
+    #: contains only the importer's redacted provenance and coverage facts.
+    history_report: dict[str, Any] = field(default_factory=dict)
+    history_draft: dict[str, str] = field(default_factory=dict)
     activity: list[dict[str, str]] = field(default_factory=list)
     _setup_terminal_tokens: dict[str, str] = field(default_factory=dict, init=False, repr=False)
     _setup_terminal_token_by_key: dict[str, str] = field(default_factory=dict, init=False, repr=False)
@@ -1565,6 +1571,57 @@ class WorkstationApp:
             self._log("LIVE quick start refused safely")
             return HTTPStatus.CONFLICT, "/live", "The quick-start review or LIVE transition was refused safely. Nothing was sent."
 
+    def _history_output_root(self) -> Path:
+        """Local export root; never a browser-supplied path."""
+
+        base = Path(self.settings_path).parent if self.settings_path else Path.cwd()
+        return base / "data" / "history"
+
+    def _history_import_action(self, form: Mapping[str, list[str]]) -> tuple[int, str, str]:
+        from ..brokers.mt5.history_import import (
+            HistoryImportRefused,
+            import_xauusd_history,
+        )
+
+        if set(form) - {"nonce", "start", "end"}:
+            return HTTPStatus.BAD_REQUEST, "/history", "History import accepts only UTC start and end. Symbol, account, profile, and output path are server-controlled."
+        start = self._field(form, "start")
+        end = self._field(form, "end")
+        self.history_draft = {"start": start, "end": end}
+        try:
+            report = import_xauusd_history(
+                self.wizard.session,
+                self._history_output_root(),
+                start,
+                end,
+            )
+        except HistoryImportRefused as exc:
+            self.history_report = exc.view()
+            self._log(f"history import refused: {exc.reason}")
+            return (
+                HTTPStatus.CONFLICT,
+                "/history",
+                f"History import refused ({exc.reason}). No account, setting, or order was changed; use the manual-export fallback shown below.",
+            )
+        except Exception:
+            self.history_report = {
+                "ok": False,
+                "status": "REFUSED",
+                "reason": "history_import_failed",
+                "hint": "No dataset was written. Use the manual-export fallback; no account, setting, or order was changed.",
+            }
+            self._log("history import failed safely")
+            return HTTPStatus.CONFLICT, "/history", "History import failed safely. No dataset was written and no order was sent."
+        self.history_report = report
+        status = str(report.get("status") or "PARTIAL")
+        message = (
+            f"{status} XAUUSD history import: {report.get('coverage', {}).get('bars', {}).get('received', 0)} M1 bars and "
+            f"{report.get('coverage', {}).get('ticks', {}).get('received', 0)} bid/ask ticks. "
+            + ("Coverage gaps and manual-export fallback are shown below." if status != "COMPLETE" else "Local digests are shown below.")
+        )
+        self._log(f"history import: {status}")
+        return HTTPStatus.SEE_OTHER, "/history", message
+
     def _field(self, form: Mapping[str, list[str]], name: str) -> str:
         raw = form.get(name) or [""]
         return str(raw[0] if raw else "").strip()
@@ -1678,6 +1735,8 @@ class WorkstationApp:
             return self._disconnect_action()
         if action == "save-strategy":
             return self._save_guided_strategy_action(form)
+        if action == "import-history":
+            return self._history_import_action(form)
         return self._workflow_action(action, form)
 
     def _record_feedback(self, action: str, result: tuple[int, str, str]) -> None:
@@ -2123,6 +2182,88 @@ def _render_strategy(app: WorkstationApp, view: Mapping[str, Any]) -> str:
     )
 
 
+def _render_history(app: WorkstationApp) -> str:
+    draft = dict(app.history_draft or {})
+    form = _form(
+        app,
+        "import-history",
+        '<label>UTC start (ISO-8601, whole minute)<input name="start" required autocomplete="off" spellcheck="false" placeholder="2026-03-01T12:00:00Z" value="' + _e(draft.get("start") or "") + '"></label>'
+        '<label>UTC end (exclusive, whole minute)<input name="end" required autocomplete="off" spellcheck="false" placeholder="2026-03-01T13:00:00Z" value="' + _e(draft.get("end") or "") + '"></label>'
+        + _button("Import available XAUUSD history"),
+    )
+    report = _safe_result(app.history_report)
+    if not report:
+        report_html = (
+            '<section class="panel"><p class="eyebrow">READ-ONLY EXPORT</p><h2>Attached terminal only</h2>'
+            '<p>Choose a half-open UTC range. AXIOM reads exact XAUUSD M1 bars and bid/ask ticks from the already-connected terminal; it does not connect, log in, switch accounts, change settings, or send orders.</p>'
+            '<p class="muted">A partial export preserves returned rows and reports exact gaps. A refused read writes no dataset. Strategy performance remains UNVALIDATED.</p></section>'
+        )
+        return '<section class="page-head"><p class="eyebrow">LOCAL HISTORY · READ ONLY</p><h1>Import XAUUSD history</h1><p>Exact symbol, explicit UTC evidence, coverage, provenance, and local SHA-256 digests.</p></section><section class="panel">' + form + '</section>' + report_html
+
+    status = str(report.get("status") or "REFUSED")
+    if not bool(report.get("ok", False)):
+        report_html = (
+            '<section class="panel"><p class="eyebrow">IMPORT REFUSED</p><h2>' + _e(status) + '</h2>'
+            '<p><strong>' + _e(report.get("reason") or "history_import_refused") + '</strong></p>'
+            '<p>' + _e(report.get("detail") or "The read-only import could not be completed.") + '</p>'
+            '<p>' + _e(report.get("hint") or report.get("manual_export") or "Use the manual-export fallback.") + '</p>'
+            '<p class="muted">No account, setting, or order was changed. No dataset was written for a refused read.</p></section>'
+        )
+        return '<section class="page-head"><p class="eyebrow">LOCAL HISTORY · READ ONLY</p><h1>Import XAUUSD history</h1></section><section class="panel">' + form + '</section>' + report_html
+
+    coverage = _safe_result(report.get("coverage"))
+    bars = _safe_result(coverage.get("bars"))
+    ticks = _safe_result(coverage.get("ticks"))
+    source = _safe_result(report.get("source"))
+    broker = _safe_result(source.get("broker"))
+    symbol = _safe_result(source.get("symbol"))
+    files = _safe_result(report.get("files"))
+    digest = _safe_result(report.get("digest"))
+
+    def gap_list(items: Any) -> str:
+        rows = []
+        for item in list(items or [])[:20]:
+            row = _safe_result(item)
+            rows.append(
+                '<li><strong>' + _e(row.get("kind") or "GAP") + '</strong> '
+                + _e(row.get("start") or "") + ' → ' + _e(row.get("end") or "")
+                + ' · ' + _e(row.get("minutes") or 0) + ' minute(s)</li>'
+            )
+        if len(list(items or [])) > 20:
+            rows.append('<li class="muted">Additional gaps are retained in manifest.json.</li>')
+        return '<ul class="rules">' + ''.join(rows) + '</ul>' if rows else '<p class="muted">No missing intervals reported.</p>'
+
+    file_rows = ''.join(
+        '<div><dt>' + _e(name) + '</dt><dd>' + _e(item.get("path") or "") + ' · '
+        + _e(item.get("rows") or 0) + ' rows · SHA-256 ' + _e(item.get("sha256") or "") + '</dd></div>'
+        for name, item in files.items()
+        if isinstance(item, Mapping)
+    )
+    report_html = (
+        '<section class="panel"><p class="eyebrow">IMPORT ' + _e(status) + '</p><h2>'
+        + _e("Complete requested coverage" if status == "COMPLETE" else "Available rows imported with explicit gaps")
+        + '</h2><p>Exact symbol: <strong>' + _e(report.get("symbol") or "XAUUSD") + '</strong> · Timeframe: M1 · '
+        + _e(report.get("requested_range", {}).get("start") or coverage.get("requested_start") or "") + ' → '
+        + _e(report.get("requested_range", {}).get("end") or coverage.get("requested_end") or "") + ' UTC (end exclusive)</p>'
+        '<dl class="facts">'
+        '<div><dt>M1 bars</dt><dd>' + _e(bars.get("received") or 0) + ' received / ' + _e(bars.get("expected") or 0) + ' expected · missing ' + _e(bars.get("missing") or 0) + '</dd></div>'
+        '<div><dt>Bid/ask ticks</dt><dd>' + _e(ticks.get("received") or 0) + ' received · ' + _e(ticks.get("minutes_with_ticks") or 0) + ' minutes with ticks</dd></div>'
+        '<div><dt>Broker</dt><dd>' + _e(broker.get("company") or "not reported") + ' · ' + _e(broker.get("server") or "not reported") + '</dd></div>'
+        '<div><dt>Account fingerprint</dt><dd>' + _e(broker.get("account_fingerprint") or "not reported") + '</dd></div>'
+        '<div><dt>Symbol</dt><dd>' + _e(symbol.get("name") or "XAUUSD") + ' · ' + _e(symbol.get("description") or "") + '</dd></div>'
+        '<div><dt>Output</dt><dd>' + _e(report.get("output_directory") or "local history directory") + '</dd></div>'
+        '</dl></section>'
+        '<section class="grid two"><article class="panel"><p class="eyebrow">M1 BAR COVERAGE</p><h2>Missing UTC intervals</h2>' + gap_list(bars.get("gaps")) + '</article>'
+        '<article class="panel"><p class="eyebrow">TICK COVERAGE</p><h2>Minutes with no ticks returned</h2>' + gap_list(ticks.get("gaps")) + '<p class="muted">' + _e(ticks.get("interpretation") or "") + '</p></article></section>'
+        '<section class="panel"><p class="eyebrow">LOCAL DIGESTS</p><h2>Verify these exact files</h2><dl class="facts">' + file_rows
+        + '<div><dt>Combined dataset</dt><dd>SHA-256 ' + _e(digest.get("dataset") or "") + '</dd></div></dl>'
+        '<p class="muted">Combined digest input: ' + _e(digest.get("dataset_input") or "") + '. Files: m1_bars.csv, ticks.csv, manifest.json.</p></section>'
+        '<section class="panel"><p class="eyebrow">INCOMPLETE DATA / MANUAL FALLBACK</p><h2>Export the same range directly from MT5</h2><p>' + _e(report.get("manual_export") or "Use MetaTrader 5 to export exact XAUUSD M1 bars and bid/ask ticks for the same UTC range.") + '</p>'
+        '<p class="muted">M1 bars are BID_ONLY. Ticks retain separate bid and ask values. Strategy performance is UNVALIDATED; no profitability or order-submission verification is claimed.</p></section>'
+    )
+    return '<section class="page-head"><p class="eyebrow">LOCAL HISTORY · READ ONLY</p><h1>Import XAUUSD history</h1><p>Available rows, exact coverage, broker/symbol provenance, and local SHA-256 digests.</p></section><section class="panel">' + form + '</section>' + report_html
+
+
 def _render_activity(app: WorkstationApp) -> str:
     events = list(reversed(app.activity))
     rows = ''.join(f'<li><span>{_e(item.get("at"))}</span><strong>{_e(item.get("event"))}</strong></li>' for item in events)
@@ -2139,6 +2280,8 @@ def _render_document(app: WorkstationApp, title: str, page: str, feedback: Mappi
         content = _render_live(app, view)
     elif page == "strategy":
         content = _render_strategy(app, view)
+    elif page == "history":
+        content = _render_history(app)
     elif page == "activity":
         content = _render_activity(app)
     else:
@@ -2167,7 +2310,7 @@ def _render_document(app: WorkstationApp, title: str, page: str, feedback: Mappi
 
 
 _STYLES = r'''
-:root{--bg:#081018;--surface:#101b27;--surface2:#152334;--line:#273b4f;--text:#edf3f9;--muted:#9db0c4;--accent:#44d7a8;--amber:#f6bd60;--danger:#ff6b73;--blue:#77b7ff;font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--text);background:var(--bg)}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 90% 0,#14283d 0,transparent 35rem),var(--bg);font-size:15px;line-height:1.5}.app{min-height:100vh;display:grid;grid-template-columns:252px minmax(0,1fr)}aside{border-right:1px solid var(--line);padding:25px 16px;background:rgba(7,14,22,.82);display:flex;flex-direction:column;gap:32px}.brand{display:grid;grid-template-columns:36px auto;column-gap:10px;align-items:center;color:var(--text);text-decoration:none;letter-spacing:.07em}.brand span{grid-row:span 2;width:34px;height:34px;display:grid;place-items:center;background:var(--accent);color:#07221b;font-weight:900;border-radius:9px}.brand b{font-size:17px}.brand small{font-size:9px;color:var(--muted);font-weight:700}nav{display:grid;gap:5px}nav a{padding:10px 12px;border-radius:8px;color:var(--muted);font-weight:650;text-decoration:none}nav a:hover,nav a.active{background:var(--surface2);color:var(--text)}.side-note{margin-top:auto;border:1px solid var(--line);padding:14px;border-radius:10px;display:grid;gap:3px;background:var(--surface)}.side-note span,.eyebrow,.crumb{color:var(--muted);font-size:10px;font-weight:800;letter-spacing:.1em;text-transform:uppercase}.side-note strong{font-size:12px;margin-bottom:8px;color:var(--accent)}main{width:min(1320px,100%);padding:0 42px 52px;margin:0 auto}.topbar{height:75px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;margin-bottom:34px}.top-actions{display:flex;align-items:center;gap:18px}.top-actions a,.text-link{color:var(--blue);text-decoration:none;font-weight:700}.action-form{margin:14px 0}.top-actions .action-form{margin:0}.button{border:0;border-radius:8px;padding:10px 14px;background:var(--accent);color:#06231b;font-weight:800;cursor:pointer;font:inherit}.button:hover{filter:brightness(1.08)}.button.secondary{background:var(--blue);color:#071a2d}.button.quiet,.button.top-quiet{background:transparent;color:var(--muted);border:1px solid var(--line)}.button.danger{background:var(--danger);color:#2b0810}.button.top-quiet{padding:7px 10px;font-size:12px}.hero{display:flex;justify-content:space-between;align-items:stretch;gap:24px;padding:38px;border:1px solid #295168;border-radius:16px;background:linear-gradient(120deg,#0f2434,#102136 62%,#163748)}h1{font-size:clamp(29px,4vw,46px);letter-spacing:-.045em;line-height:1.08;margin:8px 0 15px;max-width:760px}h2{font-size:20px;letter-spacing:-.025em;margin:4px 0 9px}.hero p,.page-head>p{max-width:800px;color:#c8d6e3;margin:0}.hero-status{min-width:240px;display:grid;align-content:center;border-left:1px solid rgba(255,255,255,.15);padding-left:26px}.hero-status span,.state-banner span{font-size:10px;color:var(--muted);font-weight:800;text-transform:uppercase;letter-spacing:.09em}.hero-status strong{font-size:24px;color:var(--accent);margin:4px 0}.hero-status small{color:var(--muted)}.stage-list{display:grid;gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:27px 0}.stage{background:var(--surface);padding:16px 18px;color:var(--text);text-decoration:none;display:grid;grid-template-columns:37px 1fr auto;align-items:center;gap:14px}.stage:hover{background:var(--surface2)}.stage-no{width:29px;height:29px;border:1px solid var(--line);border-radius:50%;display:grid;place-items:center;color:var(--muted);font-size:12px;font-weight:800}.stage.complete .stage-no{background:var(--accent);color:#09251e;border-color:var(--accent)}.stage small{display:block;color:var(--muted);margin-top:2px}.stage em{font-style:normal;font-size:11px;font-weight:800;color:var(--amber)}.stage.complete em{color:var(--accent)}.grid{display:grid;gap:18px;margin:24px 0}.grid.two{grid-template-columns:repeat(2,minmax(0,1fr))}.grid.three{grid-template-columns:repeat(3,minmax(0,1fr))}.panel{background:rgba(16,27,39,.9);border:1px solid var(--line);border-radius:12px;padding:23px}.panel.wide{min-width:0}.page-head{margin-bottom:24px}.state-banner{border:1px solid #31526c;background:#0d1c2a;border-radius:10px;display:grid;grid-template-columns:repeat(3,1fr);padding:15px 20px;gap:14px}.state-banner strong{display:block;margin-top:3px;color:var(--accent);font-size:16px}.facts{display:grid;gap:10px;margin:16px 0}.facts div{display:flex;justify-content:space-between;gap:16px;padding-bottom:9px;border-bottom:1px solid rgba(157,176,196,.15)}.facts dt{color:var(--muted)}.facts dd{margin:0;text-align:right;font-weight:700;overflow-wrap:anywhere}.terminal-list,.blockers,.activity{list-style:none;padding:0;margin:16px 0}.terminal{display:flex;justify-content:space-between;align-items:center;gap:15px;border-top:1px solid rgba(157,176,196,.14);padding:13px 0}.terminal:first-child{border-top:0}.terminal small{display:block;color:var(--muted)}.terminal .action-form{margin:0}.terminal.selected strong{color:var(--accent)}.unavailable,.muted,.empty{color:var(--muted)}.blockers li{border-left:3px solid var(--amber);background:#201f1a;padding:10px 12px;margin:8px 0}.blockers strong{display:block;font-size:12px;color:var(--amber)}.blockers span,.blockers small{display:block;margin-top:3px}.blockers small{color:var(--muted)}label{display:grid;gap:6px;margin:11px 0;font-weight:700;font-size:13px}input,select{border:1px solid var(--line);background:#071018;color:var(--text);border-radius:7px;padding:10px;font:inherit;width:100%}.guided-field{margin:18px 0;padding-bottom:14px;border-bottom:1px solid rgba(157,176,196,.14)}.guided-field p{margin:4px 0}.check{display:flex;align-items:flex-start;gap:9px;font-weight:500;color:#c9d7e4}.check input{width:auto;margin-top:4px}.next-action{display:flex;flex-direction:column;gap:5px;border:1px solid #31526c;border-left:4px solid var(--accent);background:#0d1c2a;padding:15px 18px;border-radius:10px;margin:24px 0}.next-action span{font-size:10px;font-weight:800;letter-spacing:.1em;color:var(--muted)}.next-action strong{font-size:16px}.next-action a{align-self:flex-start;margin-top:5px}.emergency-panel{display:flex;justify-content:space-between;gap:20px;align-items:center;border:1px solid #6b3540;background:#251419;padding:16px 20px;border-radius:10px;margin:18px 0}.emergency-panel h2{margin:3px 0}.emergency-panel p{margin:0;color:#d8c3c7}.emergency-panel .action-form{margin:0 0 8px}.rules{padding-left:20px;color:#c8d6e3}.rules li{margin:9px 0}code{color:var(--blue);overflow-wrap:anywhere}.notice{border:1px solid var(--line);border-left:4px solid var(--blue);background:var(--surface);padding:12px 16px;margin-bottom:21px;border-radius:8px}.notice p{margin:3px 0 0}.notice.warn{border-left-color:var(--amber)}.notice.error{border-left-color:var(--danger)}.step-card{display:flex;flex-direction:column}.step-card .action-form:last-child{margin-top:auto}.activity li{display:flex;gap:15px;padding:12px 0;border-bottom:1px solid rgba(157,176,196,.15)}.activity span{color:var(--muted);font-size:12px;min-width:90px}@media(max-width:900px){.app{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line);padding:15px;gap:15px}.brand{width:max-content}nav{grid-template-columns:repeat(5,1fr);overflow:auto}.side-note{display:none}main{padding:0 18px 35px}.hero{padding:26px;display:block}.hero-status{margin-top:25px;border-left:0;border-top:1px solid rgba(255,255,255,.15);padding:18px 0 0}.grid.two,.grid.three{grid-template-columns:1fr}.state-banner{grid-template-columns:1fr}.topbar{margin-bottom:23px}.terminal{align-items:flex-start;flex-direction:column}}@media(max-width:560px){nav a{font-size:12px;padding:7px}.topbar{height:auto;padding:15px 0;gap:12px}.top-actions{gap:9px}.stage{grid-template-columns:30px 1fr}.stage em{display:none}.facts div{display:block}.facts dd{text-align:left;margin-top:2px}}
+:root{--bg:#081018;--surface:#101b27;--surface2:#152334;--line:#273b4f;--text:#edf3f9;--muted:#9db0c4;--accent:#44d7a8;--amber:#f6bd60;--danger:#ff6b73;--blue:#77b7ff;font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--text);background:var(--bg)}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 90% 0,#14283d 0,transparent 35rem),var(--bg);font-size:15px;line-height:1.5}.app{min-height:100vh;display:grid;grid-template-columns:252px minmax(0,1fr)}aside{border-right:1px solid var(--line);padding:25px 16px;background:rgba(7,14,22,.82);display:flex;flex-direction:column;gap:32px}.brand{display:grid;grid-template-columns:36px auto;column-gap:10px;align-items:center;color:var(--text);text-decoration:none;letter-spacing:.07em}.brand span{grid-row:span 2;width:34px;height:34px;display:grid;place-items:center;background:var(--accent);color:#07221b;font-weight:900;border-radius:9px}.brand b{font-size:17px}.brand small{font-size:9px;color:var(--muted);font-weight:700}nav{display:grid;gap:5px}nav a{padding:10px 12px;border-radius:8px;color:var(--muted);font-weight:650;text-decoration:none}nav a:hover,nav a.active{background:var(--surface2);color:var(--text)}.side-note{margin-top:auto;border:1px solid var(--line);padding:14px;border-radius:10px;display:grid;gap:3px;background:var(--surface)}.side-note span,.eyebrow,.crumb{color:var(--muted);font-size:10px;font-weight:800;letter-spacing:.1em;text-transform:uppercase}.side-note strong{font-size:12px;margin-bottom:8px;color:var(--accent)}main{width:min(1320px,100%);padding:0 42px 52px;margin:0 auto}.topbar{height:75px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;margin-bottom:34px}.top-actions{display:flex;align-items:center;gap:18px}.top-actions a,.text-link{color:var(--blue);text-decoration:none;font-weight:700}.action-form{margin:14px 0}.top-actions .action-form{margin:0}.button{border:0;border-radius:8px;padding:10px 14px;background:var(--accent);color:#06231b;font-weight:800;cursor:pointer;font:inherit}.button:hover{filter:brightness(1.08)}.button.secondary{background:var(--blue);color:#071a2d}.button.quiet,.button.top-quiet{background:transparent;color:var(--muted);border:1px solid var(--line)}.button.danger{background:var(--danger);color:#2b0810}.button.top-quiet{padding:7px 10px;font-size:12px}.hero{display:flex;justify-content:space-between;align-items:stretch;gap:24px;padding:38px;border:1px solid #295168;border-radius:16px;background:linear-gradient(120deg,#0f2434,#102136 62%,#163748)}h1{font-size:clamp(29px,4vw,46px);letter-spacing:-.045em;line-height:1.08;margin:8px 0 15px;max-width:760px}h2{font-size:20px;letter-spacing:-.025em;margin:4px 0 9px}.hero p,.page-head>p{max-width:800px;color:#c8d6e3;margin:0}.hero-status{min-width:240px;display:grid;align-content:center;border-left:1px solid rgba(255,255,255,.15);padding-left:26px}.hero-status span,.state-banner span{font-size:10px;color:var(--muted);font-weight:800;text-transform:uppercase;letter-spacing:.09em}.hero-status strong{font-size:24px;color:var(--accent);margin:4px 0}.hero-status small{color:var(--muted)}.stage-list{display:grid;gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:27px 0}.stage{background:var(--surface);padding:16px 18px;color:var(--text);text-decoration:none;display:grid;grid-template-columns:37px 1fr auto;align-items:center;gap:14px}.stage:hover{background:var(--surface2)}.stage-no{width:29px;height:29px;border:1px solid var(--line);border-radius:50%;display:grid;place-items:center;color:var(--muted);font-size:12px;font-weight:800}.stage.complete .stage-no{background:var(--accent);color:#09251e;border-color:var(--accent)}.stage small{display:block;color:var(--muted);margin-top:2px}.stage em{font-style:normal;font-size:11px;font-weight:800;color:var(--amber)}.stage.complete em{color:var(--accent)}.grid{display:grid;gap:18px;margin:24px 0}.grid.two{grid-template-columns:repeat(2,minmax(0,1fr))}.grid.three{grid-template-columns:repeat(3,minmax(0,1fr))}.panel{background:rgba(16,27,39,.9);border:1px solid var(--line);border-radius:12px;padding:23px}.panel.wide{min-width:0}.page-head{margin-bottom:24px}.state-banner{border:1px solid #31526c;background:#0d1c2a;border-radius:10px;display:grid;grid-template-columns:repeat(3,1fr);padding:15px 20px;gap:14px}.state-banner strong{display:block;margin-top:3px;color:var(--accent);font-size:16px}.facts{display:grid;gap:10px;margin:16px 0}.facts div{display:flex;justify-content:space-between;gap:16px;padding-bottom:9px;border-bottom:1px solid rgba(157,176,196,.15)}.facts dt{color:var(--muted)}.facts dd{margin:0;text-align:right;font-weight:700;overflow-wrap:anywhere}.terminal-list,.blockers,.activity{list-style:none;padding:0;margin:16px 0}.terminal{display:flex;justify-content:space-between;align-items:center;gap:15px;border-top:1px solid rgba(157,176,196,.14);padding:13px 0}.terminal:first-child{border-top:0}.terminal small{display:block;color:var(--muted)}.terminal .action-form{margin:0}.terminal.selected strong{color:var(--accent)}.unavailable,.muted,.empty{color:var(--muted)}.blockers li{border-left:3px solid var(--amber);background:#201f1a;padding:10px 12px;margin:8px 0}.blockers strong{display:block;font-size:12px;color:var(--amber)}.blockers span,.blockers small{display:block;margin-top:3px}.blockers small{color:var(--muted)}label{display:grid;gap:6px;margin:11px 0;font-weight:700;font-size:13px}input,select{border:1px solid var(--line);background:#071018;color:var(--text);border-radius:7px;padding:10px;font:inherit;width:100%}.guided-field{margin:18px 0;padding-bottom:14px;border-bottom:1px solid rgba(157,176,196,.14)}.guided-field p{margin:4px 0}.check{display:flex;align-items:flex-start;gap:9px;font-weight:500;color:#c9d7e4}.check input{width:auto;margin-top:4px}.next-action{display:flex;flex-direction:column;gap:5px;border:1px solid #31526c;border-left:4px solid var(--accent);background:#0d1c2a;padding:15px 18px;border-radius:10px;margin:24px 0}.next-action span{font-size:10px;font-weight:800;letter-spacing:.1em;color:var(--muted)}.next-action strong{font-size:16px}.next-action a{align-self:flex-start;margin-top:5px}.emergency-panel{display:flex;justify-content:space-between;gap:20px;align-items:center;border:1px solid #6b3540;background:#251419;padding:16px 20px;border-radius:10px;margin:18px 0}.emergency-panel h2{margin:3px 0}.emergency-panel p{margin:0;color:#d8c3c7}.emergency-panel .action-form{margin:0 0 8px}.rules{padding-left:20px;color:#c8d6e3}.rules li{margin:9px 0}code{color:var(--blue);overflow-wrap:anywhere}.notice{border:1px solid var(--line);border-left:4px solid var(--blue);background:var(--surface);padding:12px 16px;margin-bottom:21px;border-radius:8px}.notice p{margin:3px 0 0}.notice.warn{border-left-color:var(--amber)}.notice.error{border-left-color:var(--danger)}.step-card{display:flex;flex-direction:column}.step-card .action-form:last-child{margin-top:auto}.activity li{display:flex;gap:15px;padding:12px 0;border-bottom:1px solid rgba(157,176,196,.15)}.activity span{color:var(--muted);font-size:12px;min-width:90px}@media(max-width:900px){.app{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line);padding:15px;gap:15px}.brand{width:max-content}nav{grid-template-columns:repeat(6,1fr);overflow:auto}.side-note{display:none}main{padding:0 18px 35px}.hero{padding:26px;display:block}.hero-status{margin-top:25px;border-left:0;border-top:1px solid rgba(255,255,255,.15);padding:18px 0 0}.grid.two,.grid.three{grid-template-columns:1fr}.state-banner{grid-template-columns:1fr}.topbar{margin-bottom:23px}.terminal{align-items:flex-start;flex-direction:column}}@media(max-width:560px){nav a{font-size:12px;padding:7px}.topbar{height:auto;padding:15px 0;gap:12px}.top-actions{gap:9px}.stage{grid-template-columns:30px 1fr}.stage em{display:none}.facts div{display:block}.facts dd{text-align:left;margin-top:2px}}
 '''
 
 
